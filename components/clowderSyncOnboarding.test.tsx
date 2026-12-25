@@ -76,7 +76,7 @@ const { createRoot } = await import('react-dom/client');
 const { I18nProvider } = await import('../application/i18n/I18nProvider.tsx');
 const { TooltipProvider } = await import('./ui/tooltip.tsx');
 const { SyncSetupWizard } = await import('./projects/SyncSetupWizard.tsx');
-const { GitHubQuickSetupCard, slugifyGitHubRepoName } = await import('./projects/GitHubQuickSetupCard.tsx');
+const { GitHubQuickSetupCard, parseGitHubRepoTarget, slugifyGitHubRepoName } = await import('./projects/GitHubQuickSetupCard.tsx');
 const { ProjectsTab } = await import('./projects/ProjectsTab.tsx');
 const {
   TeamSyncButton,
@@ -169,6 +169,11 @@ function createFakeGitHubBridge(overrides: Partial<NetcattyGitHubRepoBridge> = {
       ok: true,
       status: 'authorized',
       account: { id: 42, login: 'alice', name: 'Alice Dev' },
+    }),
+    signInWithToken: async () => ({
+      ok: true,
+      account: { id: 42, login: 'alice', name: 'Alice Dev' },
+      authMethod: 'pat',
     }),
     getAuthStatus: async () => ({
       ok: true,
@@ -959,4 +964,111 @@ test('k4 layout invariants: long names wrap cleanly and all onboarding action bu
 
   // No deprecated break-words in the wizard markup.
   assert.doesNotMatch(wizard.innerHTML, /\bbreak-words\b/);
+});
+
+test('GitHubQuickSetupCard: shows OAuth scope transparency note and supports Fine-grained PAT + 1-repo connect', async () => {
+  assert.deepEqual(parseGitHubRepoTarget('alice/my-vault'), { owner: 'alice', repo: 'my-vault' });
+  assert.deepEqual(parseGitHubRepoTarget('https://github.com/alice/my-vault.git'), { owner: 'alice', repo: 'my-vault' });
+  assert.deepEqual(parseGitHubRepoTarget('my-vault', 'alice'), { owner: 'alice', repo: 'my-vault' });
+  assert.equal(parseGitHubRepoTarget('bad/repo/extra'), null);
+
+  let receivedToken = '';
+  let createdRecord: { owner: string; repo: string } | null = null;
+  const bridge = createFakeGitHubBridge({
+    signInWithToken: async ({ token }) => {
+      receivedToken = token;
+      return {
+        ok: true,
+        account: { id: 42, login: 'alice', name: 'Alice Dev' },
+        authMethod: 'pat',
+      };
+    },
+  });
+
+  const view = await mount(
+    <GitHubQuickSetupCard
+      bridge={bridge}
+      onProjectCreated={(_id, record) => {
+        createdRecord = { owner: record.owner, repo: record.repo };
+      }}
+    />,
+  );
+  await flush();
+
+  const note = view.container.querySelector('[data-github-oauth-note="true"]');
+  assert.ok(note?.textContent?.includes('Fine-grained PAT'));
+
+  await click(view.container.querySelector('[data-github-pat-toggle="true"]')!);
+  const tokenInput = view.container.querySelector<HTMLInputElement>('[data-github-pat-input="true"]')!;
+  const repoInput = view.container.querySelector<HTMLInputElement>('[data-github-pat-repo-input="true"]')!;
+  assert.equal(tokenInput.type, 'password');
+
+  await typeInto(tokenInput, 'github_pat_single_repo_secret');
+  await typeInto(repoInput, 'alice/only-clowder');
+  await click(view.container.querySelector('[data-github-pat-submit="true"]')!);
+  await flush();
+
+  assert.equal(receivedToken, 'github_pat_single_repo_secret');
+  assert.deepEqual(createdRecord, { owner: 'alice', repo: 'only-clowder' });
+  const accountBadge = view.container.querySelector('[data-github-account="alice"]');
+  assert.equal(accountBadge?.getAttribute('data-github-auth-method'), 'pat');
+});
+
+test('GitHubQuickSetupCard: Connect Existing Private Repo refuses public repos and already-initialized vaults', async () => {
+  const publicBridge = createFakeGitHubBridge({
+    getAuthStatus: async () => ({
+      ok: true,
+      authenticated: true,
+      account: { id: 42, login: 'alice' },
+      authMethod: 'pat',
+    }),
+    getRepoInfo: async ({ owner, repo }) => ({
+      ok: true,
+      repo: {
+        id: 2001,
+        owner,
+        repo,
+        fullName: `${owner}/${repo}`,
+        private: false,
+        defaultBranch: 'main',
+        htmlUrl: `https://github.com/${owner}/${repo}`,
+        role: 'admin',
+        clowderRole: 'owner',
+      },
+    }),
+  });
+
+  const view1 = await mount(<GitHubQuickSetupCard bridge={publicBridge} />);
+  await flush();
+  await click(view1.container.querySelector('[data-github-action="connect-existing"]')!);
+  await typeInto(view1.container.querySelector<HTMLInputElement>('[data-github-existing-repo-input="true"]')!, 'alice/public-repo');
+  await click(view1.container.querySelector('[data-github-existing-submit="true"]')!);
+  await flush();
+  assert.match(view1.container.querySelector('[data-github-error="true"]')?.textContent ?? '', /public/i);
+
+  const existingVaultBridge = createFakeGitHubBridge({
+    getAuthStatus: async () => ({
+      ok: true,
+      authenticated: true,
+      account: { id: 42, login: 'alice' },
+      authMethod: 'pat',
+    }),
+    getFile: async ({ path }) => ({
+      ok: true,
+      exists: path === '.clowder/meta.enc',
+      path,
+      sha: 'abc1234',
+      content: '{}',
+      encoding: 'utf8',
+      size: 2,
+    }),
+  });
+
+  const view2 = await mount(<GitHubQuickSetupCard bridge={existingVaultBridge} />);
+  await flush();
+  await click(view2.container.querySelector('[data-github-action="connect-existing"]')!);
+  await typeInto(view2.container.querySelector<HTMLInputElement>('[data-github-existing-repo-input="true"]')!, 'alice/already-encrypted');
+  await click(view2.container.querySelector('[data-github-existing-submit="true"]')!);
+  await flush();
+  assert.match(view2.container.querySelector('[data-github-error="true"]')?.textContent ?? '', /invite code/i);
 });

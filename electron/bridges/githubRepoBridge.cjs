@@ -288,6 +288,32 @@ function registerHandlers(
     return { ok: true, cancelled: false };
   });
 
+  handle("signInWithToken", async (input) => {
+    tokenStore.ready();
+    const token = requireString(input, "token", { max: 512 });
+    if (/\s/.test(token)) {
+      throw new BridgeInputError("bad_input", "GitHub personal access token must not contain whitespace");
+    }
+    const tempClient = createGitHubApiClient({
+      token,
+      apiBaseUrl: input?.apiBaseUrl || apiBaseUrl,
+      fetchImpl: effectiveFetch,
+    });
+    const account = await tempClient.getViewer();
+    const saved = tokenStore.save({
+      accessToken: token,
+      tokenType: "bearer",
+      scope: "pat",
+      authMethod: "pat",
+      account,
+    });
+    return {
+      ok: true,
+      account: saved.account,
+      authMethod: "pat",
+    };
+  });
+
   handle("getAuthStatus", async () => {
     const status = tokenStore.getStatus();
     return {
@@ -295,6 +321,7 @@ function registerHandlers(
       authenticated: status.authenticated,
       account: status.account,
       scopes: status.scopes,
+      ...(status.authenticated && status.authMethod ? { authMethod: status.authMethod } : {}),
       storageBackend: status.storageBackend,
     };
   });

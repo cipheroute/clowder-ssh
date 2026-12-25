@@ -85,6 +85,7 @@ export interface GitHubRepoAuthStatus {
   authenticated: boolean;
   account: GitHubRepoAccount | null;
   scopes?: string[];
+  authMethod?: "oauth" | "pat";
   storageBackend?: string;
 }
 
@@ -196,6 +197,10 @@ export interface NetcattyGitHubRepoBridge {
     pollId?: string;
     clientId?: string;
   }): Promise<GitHubRepoResult<GitHubRepoDeviceAuthPoll>>;
+
+  signInWithToken?(input: {
+    token: string;
+  }): Promise<GitHubRepoResult<{ account: GitHubRepoAccount; authMethod?: "oauth" | "pat" }>>;
 
   getAuthStatus(): Promise<GitHubRepoResult<GitHubRepoAuthStatus>>;
 

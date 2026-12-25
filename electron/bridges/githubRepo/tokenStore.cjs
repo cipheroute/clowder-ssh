@@ -133,7 +133,7 @@ function createTokenStore({ dir, safeStorage }) {
       return true;
     },
 
-    save({ accessToken, tokenType = "bearer", scope = "", viewer, account }) {
+    save({ accessToken, tokenType = "bearer", scope = "", authMethod = "oauth", viewer, account }) {
       requireSafeStorage();
       const profile = account || viewer;
       if (typeof accessToken !== "string" || !accessToken.trim()) {
@@ -172,6 +172,7 @@ function createTokenStore({ dir, safeStorage }) {
         throw new GitHubTokenStoreError("store_write", "failed to encrypt GitHub token with safeStorage");
       }
 
+      const normalizedAuthMethod = authMethod === "pat" ? "pat" : "oauth";
       const meta = {
         v: 1,
         id: numericId,
@@ -181,6 +182,7 @@ function createTokenStore({ dir, safeStorage }) {
         ...(typeof profile.avatarUrl === "string" && profile.avatarUrl ? { avatarUrl: profile.avatarUrl } : {}),
         ...(typeof profile.email === "string" && profile.email ? { email: profile.email } : {}),
         scopes,
+        authMethod: normalizedAuthMethod,
         connectedAt: Date.now(),
         needsReauth: false,
       };
@@ -192,6 +194,7 @@ function createTokenStore({ dir, safeStorage }) {
       return {
         account: acc,
         scopes: meta.scopes,
+        authMethod: meta.authMethod,
         connectedAt: meta.connectedAt,
       };
     },
@@ -250,6 +253,7 @@ function createTokenStore({ dir, safeStorage }) {
         authenticated: tokenOk && !meta?.needsReauth,
         account,
         scopes: Array.isArray(meta?.scopes) ? meta.scopes : [],
+        authMethod: meta?.authMethod === "pat" ? "pat" : "oauth",
         storageBackend,
         safeStorageAvailable,
         needsReauth,

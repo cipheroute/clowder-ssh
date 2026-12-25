@@ -84,7 +84,7 @@ Most SSH managers force a tradeoff between per-seat SaaS subscriptions and maint
 
 Free team and personal sync with zero servers to buy or maintain.
 
-- **Device Flow login (RFC 8628):** Sign in with a one-time code in your browser. No backend relay, no embedded `client_secret`, and your OAuth token stays inside Electron `safeStorage` in the main process.
+- **Device Flow login (RFC 8628) or Fine-grained PAT:** Sign in in 1 click with a browser code (GitHub OAuth requires the `repo` scope to auto-create private repos; your token stays strictly local in Electron `safeStorage` with zero Clowder backend), **or** paste a **Fine-grained Personal Access Token** scoped to a single pre-created private repository (`Contents: Read and write`).
 - **Instant private vaults:** Auto-creates a private repository per project (or `clowder-personal-vault` for personal sync) and stores encrypted per-item envelopes under `.clowder/`.
 - **GitHub-enforced roles:** Collaborator permissions map directly to **Lead / Admin** (`admin` — invite/remove members, change roles, rotate keys, restore snapshots), **Editor** (`write` — push changes and restore commits), and **View Only** (`read` — connect to shared hosts with writes blocked at both client and GitHub layers).
 - **Commit history & rollback:** Every sync push creates a Git commit. Inspect revision history and restore any project snapshot straight from Settings.

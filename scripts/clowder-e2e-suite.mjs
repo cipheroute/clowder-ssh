@@ -46,6 +46,7 @@ const EXPECTED_GITHUB_REPO_METHODS = Object.freeze([
   "startDeviceAuth",
   "pollDeviceAuth",
   "cancelDeviceAuth",
+  "signInWithToken",
   "getAuthStatus",
   "signOut",
   "createPrivateRepo",
@@ -1821,8 +1822,8 @@ async function runOrchestrator() {
 
     const uiProfile = await launchProfile("ui-smoke");
 
-    // B1: Verify preload exposes exact 29 githubRepo methods, 6 vpsDeploy methods, and clowderServer methods
-    await runCheck("B1. Preload exposes window.netcatty.githubRepo (29 methods), vpsDeploy (6 methods), & clowderServer*", async () => {
+    // B1: Verify preload exposes exact 30 githubRepo methods, 6 vpsDeploy methods, and clowderServer methods
+    await runCheck("B1. Preload exposes window.netcatty.githubRepo (30 methods), vpsDeploy (6 methods), & clowderServer*", async () => {
       const apiSurface = await uiProfile.eval(`
         const gh = window.netcatty?.githubRepo;
         const vps = window.netcatty?.vpsDeploy;
@@ -1834,7 +1835,7 @@ async function runOrchestrator() {
         return { ghKeys, vpsKeys, srvCount: srvKeys.length };
       `);
 
-      assert.equal(apiSurface.ghKeys.length, 29, `expected 29 githubRepo methods, got ${apiSurface.ghKeys.length}: ${apiSurface.ghKeys.join(", ")}`);
+      assert.equal(apiSurface.ghKeys.length, 30, `expected 30 githubRepo methods, got ${apiSurface.ghKeys.length}: ${apiSurface.ghKeys.join(", ")}`);
       assert.deepEqual([...apiSurface.ghKeys].sort(), [...EXPECTED_GITHUB_REPO_METHODS].sort());
 
       assert.equal(apiSurface.vpsKeys.length, 6, `expected 6 vpsDeploy methods, got ${apiSurface.vpsKeys.length}: ${apiSurface.vpsKeys.join(", ")}`);

@@ -1277,6 +1277,7 @@ function createPreloadApi(ctx) {
     startDeviceAuth: (options) => ipcRenderer.invoke("clowder:githubRepo:startDeviceAuth", options),
     pollDeviceAuth: (input) => ipcRenderer.invoke("clowder:githubRepo:pollDeviceAuth", input),
     cancelDeviceAuth: (input) => ipcRenderer.invoke("clowder:githubRepo:cancelDeviceAuth", input),
+    signInWithToken: (input) => ipcRenderer.invoke("clowder:githubRepo:signInWithToken", input),
     getAuthStatus: () => ipcRenderer.invoke("clowder:githubRepo:getAuthStatus"),
     signOut: () => ipcRenderer.invoke("clowder:githubRepo:signOut"),
     createPrivateRepo: (input) => ipcRenderer.invoke("clowder:githubRepo:createPrivateRepo", input),

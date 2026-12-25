@@ -5,6 +5,7 @@ import {
   FolderGit2,
   Github,
   KeyRound,
+  Link2,
   Loader2,
   LogOut,
   Plus,
@@ -83,6 +84,33 @@ export function slugifyGitHubRepoName(raw: string): string {
   return cleaned;
 }
 
+const GITHUB_FINE_GRAINED_PAT_NEW_URL = 'https://github.com/settings/personal-access-tokens/new';
+
+export function parseGitHubRepoTarget(
+  raw: string,
+  defaultOwner?: string,
+): { owner: string; repo: string } | null {
+  let cleaned = raw.trim();
+  if (!cleaned) return null;
+  cleaned = cleaned
+    .replace(/^https?:\/\/(?:www\.)?github\.com\//i, '')
+    .replace(/\.git$/i, '')
+    .replace(/^\/+|\/+$/g, '');
+  const parts = cleaned.split('/').filter(Boolean);
+  if (parts.length === 1) {
+    const owner = (defaultOwner ?? '').trim();
+    const repo = parts[0];
+    if (!owner || !isValidGitHubRepoName(owner) || !isValidGitHubRepoName(repo)) return null;
+    return { owner, repo };
+  }
+  if (parts.length === 2) {
+    const [owner, repo] = parts;
+    if (!isValidGitHubRepoName(owner) || !isValidGitHubRepoName(repo)) return null;
+    return { owner, repo };
+  }
+  return null;
+}
+
 const GROUP_NONE_VALUE = '__clowder_gh_no_group__';
 const WRAP_BUTTON = 'h-auto min-h-8 max-w-full whitespace-normal py-1.5 text-center [overflow-wrap:anywhere]';
 
@@ -101,7 +129,7 @@ export interface GitHubQuickSetupCardProps {
   pollIntervalOverrideMs?: number;
 }
 
-type ActivePanel = 'none' | 'create' | 'invite';
+type ActivePanel = 'none' | 'create' | 'existing' | 'invite';
 
 const LOCAL_STORAGE_CHANGED_EVENT = 'netcatty:local-storage-adapter-changed';
 
@@ -190,19 +218,26 @@ export const GitHubQuickSetupCard: React.FC<GitHubQuickSetupCardProps> = ({
 
   const [checkingAuth, setCheckingAuth] = useState(Boolean(activeBridge));
   const [account, setAccount] = useState<GitHubRepoAccount | null>(null);
+  const [authMethod, setAuthMethod] = useState<'oauth' | 'pat'>('oauth');
   const [deviceFlow, setDeviceFlow] = useState<GitHubRepoDeviceAuthStart | null>(null);
   const [startingAuth, setStartingAuth] = useState(false);
   const [isPolling, setIsPolling] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [showPatPanel, setShowPatPanel] = useState(false);
+  const [patToken, setPatToken] = useState('');
+  const [patRepoInput, setPatRepoInput] = useState('');
+  const [signingInWithPat, setSigningInWithPat] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [activePanel, setActivePanel] = useState<ActivePanel>('none');
   const [projectName, setProjectName] = useState('');
   const [repoName, setRepoName] = useState('');
   const [repoNameEdited, setRepoNameEdited] = useState(false);
+  const [existingRepoInput, setExistingRepoInput] = useState('');
+  const [existingProjectName, setExistingProjectName] = useState('');
   const [selectedGroup, setSelectedGroup] = useState('');
   const [inviteCode, setInviteCode] = useState('');
-  const [busyAction, setBusyAction] = useState<'create' | 'personal' | 'invite' | 'signOut' | null>(null);
+  const [busyAction, setBusyAction] = useState<'create' | 'existing' | 'personal' | 'invite' | 'signOut' | null>(null);
 
   const unmountedRef = useRef(false);
   const pollSessionRef = useRef(0);
@@ -240,8 +275,10 @@ export const GitHubQuickSetupCard: React.FC<GitHubQuickSetupCardProps> = ({
         if (cancelled || unmountedRef.current) return;
         if (res.ok && res.authenticated && res.account) {
           setAccount(res.account);
+          setAuthMethod(res.authMethod === 'pat' ? 'pat' : 'oauth');
         } else {
           setAccount(null);
+          setAuthMethod('oauth');
         }
       })
       .catch(() => {
@@ -318,6 +355,7 @@ export const GitHubQuickSetupCard: React.FC<GitHubQuickSetupCardProps> = ({
               setError(null);
               if (resolvedAccount) {
                 setAccount(resolvedAccount);
+                setAuthMethod('oauth');
                 toast.success(
                   tr(t, 'syncWizard.github.signedInAs', 'Signed in as @{login}', { login: resolvedAccount.login }),
                 );
@@ -394,9 +432,7 @@ export const GitHubQuickSetupCard: React.FC<GitHubQuickSetupCardProps> = ({
     }
   }, [deviceFlow]);
 
-  const handleOpenVerificationUri = useCallback(async () => {
-    if (!deviceFlow) return;
-    const url = deviceFlow.verificationUriComplete || deviceFlow.verificationUri;
+  const openExternalUrl = useCallback(async (url: string) => {
     try {
       if (onOpenExternal) {
         await onOpenExternal(url);
@@ -406,7 +442,199 @@ export const GitHubQuickSetupCard: React.FC<GitHubQuickSetupCardProps> = ({
     } catch {
       window.open(url, '_blank', 'noopener,noreferrer');
     }
-  }, [deviceFlow, onOpenExternal, openExternalDefault]);
+  }, [onOpenExternal, openExternalDefault]);
+
+  const handleOpenVerificationUri = useCallback(async () => {
+    if (!deviceFlow) return;
+    const url = deviceFlow.verificationUriComplete || deviceFlow.verificationUri;
+    await openExternalUrl(url);
+  }, [deviceFlow, openExternalUrl]);
+
+  const connectExistingPrivateRepo = useCallback(async (
+    targetAccount: GitHubRepoAccount,
+    rawRepo: string,
+    optionalProjectName?: string,
+    groupPath?: string | null,
+  ): Promise<boolean> => {
+    if (!activeBridge) return false;
+    const parsed = parseGitHubRepoTarget(rawRepo, targetAccount.login);
+    if (!parsed) {
+      setError(
+        tr(t, 'syncWizard.github.existingRepoInvalid', 'Enter a valid repository name or owner/repo.'),
+      );
+      return false;
+    }
+    const infoRes = await activeBridge.getRepoInfo({ owner: parsed.owner, repo: parsed.repo });
+    if (unmountedRef.current) return false;
+    if (infoRes.ok === false) {
+      setError(infoRes.error.message || infoRes.error.code);
+      return false;
+    }
+    const repoInfo = infoRes.repo;
+    if (repoInfo.private !== true) {
+      setError(
+        tr(
+          t,
+          'syncWizard.github.existingRepoNotPrivate',
+          'Refused: {owner}/{repo} is public. Clowder only syncs to private repositories.',
+          { owner: repoInfo.owner, repo: repoInfo.repo },
+        ),
+      );
+      return false;
+    }
+    const branch = repoInfo.defaultBranch || GITHUB_REPO_DEFAULT_BRANCH;
+    const existingRead = readClowderProjectsRegistry(browserRegistryStorage);
+    if (existingRead.status === 'ok') {
+      const duplicate = listClowderGitHubProjects(existingRead.registry).find(
+        (entry) =>
+          entry.owner.toLowerCase() === repoInfo.owner.toLowerCase()
+          && entry.repo.toLowerCase() === repoInfo.repo.toLowerCase()
+          && entry.branch === branch,
+      );
+      if (duplicate) {
+        toast.success(
+          tr(t, 'syncWizard.github.connectedToast', 'Connected GitHub project "{name}"', {
+            name: duplicate.name,
+          }),
+        );
+        onProjectCreated?.(duplicate.id, duplicate);
+        return true;
+      }
+    }
+    if (typeof activeBridge.getFile === 'function') {
+      const metaCheck = await activeBridge.getFile({
+        owner: repoInfo.owner,
+        repo: repoInfo.repo,
+        path: '.clowder/meta.enc',
+        branch,
+      });
+      if (unmountedRef.current) return false;
+      if (metaCheck.ok && metaCheck.exists) {
+        setError(
+          tr(
+            t,
+            'syncWizard.github.existingAlreadyInitialized',
+            'This repository already contains an encrypted Clowder vault. Use "Join with invite code" from your other device or project Lead so the encryption key matches.',
+          ),
+        );
+        return false;
+      }
+    }
+    const displayName = (optionalProjectName ?? '').trim() || repoInfo.repo;
+    const localId = generateClowderProjectId();
+    let keyVersion = 1;
+    if (typeof activeBridge.initProjectKey === 'function') {
+      const initRes = await activeBridge.initProjectKey({
+        projectId: localId,
+        owner: repoInfo.owner,
+        repo: repoInfo.repo,
+        githubLogin: targetAccount.login,
+        displayName: targetAccount.name,
+      });
+      if (unmountedRef.current) return false;
+      if (initRes.ok === false) {
+        setError(initRes.error.message || initRes.error.code);
+        return false;
+      }
+      keyVersion = initRes.keyVersion;
+    }
+    const registered = registerGitHubProjectInLocalRegistry(
+      {
+        id: localId,
+        uid: localId,
+        projectId: localId,
+        name: displayName,
+        createdAt: Date.now(),
+        owner: repoInfo.owner,
+        repo: repoInfo.repo,
+        branch,
+        githubLogin: normalizeGitHubLogin(targetAccount.login),
+        role: repoInfo.role || 'admin',
+        keyVersion,
+        isPersonal: false,
+        syncCategories: { ...DEFAULT_NEW_PROJECT_SYNC_CATEGORIES },
+      },
+      groupPath || null,
+    );
+    if (registered.ok === false) {
+      setError(
+        registered.reason === 'unreadable'
+          ? tr(t, 'syncWizard.github.registryUnreadable', 'Could not save the project because the local projects registry is unreadable.')
+          : registered.message || 'Failed to save GitHub project',
+      );
+      return false;
+    }
+    toast.success(
+      tr(t, 'syncWizard.github.connectedToast', 'Connected GitHub project "{name}"', { name: displayName }),
+    );
+    onProjectCreated?.(localId, registered.record);
+    return true;
+  }, [activeBridge, onProjectCreated, t]);
+
+  const handlePatSignIn = useCallback(async () => {
+    if (!activeBridge?.signInWithToken || signingInWithPat) return;
+    const trimmed = patToken.trim();
+    if (!trimmed || /\s/.test(trimmed)) {
+      setError(tr(t, 'syncWizard.github.patInvalid', 'Paste a valid GitHub personal access token (no spaces).'));
+      return;
+    }
+    const optionalRepo = patRepoInput.trim();
+    setSigningInWithPat(true);
+    setError(null);
+    try {
+      const res = await activeBridge.signInWithToken({ token: trimmed });
+      if (unmountedRef.current) return;
+      if (res.ok === false) {
+        setError(res.error.message || res.error.code);
+        return;
+      }
+      setPatToken('');
+      setAccount(res.account);
+      setAuthMethod('pat');
+      setShowPatPanel(false);
+      toast.success(
+        tr(t, 'syncWizard.github.signedInAs', 'Signed in as @{login}', { login: res.account.login }),
+      );
+      if (optionalRepo) {
+        setPatRepoInput('');
+        const connected = await connectExistingPrivateRepo(res.account, optionalRepo);
+        if (!connected && !unmountedRef.current) {
+          setExistingRepoInput(optionalRepo);
+          setActivePanel('existing');
+        }
+      } else {
+        setActivePanel('existing');
+      }
+    } catch (err) {
+      if (!unmountedRef.current) setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (!unmountedRef.current) setSigningInWithPat(false);
+    }
+  }, [activeBridge, connectExistingPrivateRepo, patRepoInput, patToken, signingInWithPat, t]);
+
+  const handleConnectExistingRepo = useCallback(async () => {
+    if (!activeBridge || !account || busyAction) return;
+    setBusyAction('existing');
+    setError(null);
+    try {
+      const connected = await connectExistingPrivateRepo(
+        account,
+        existingRepoInput,
+        existingProjectName,
+        selectedGroup || null,
+      );
+      if (connected && !unmountedRef.current) {
+        setExistingRepoInput('');
+        setExistingProjectName('');
+        setSelectedGroup('');
+        setActivePanel('none');
+      }
+    } catch (err) {
+      if (!unmountedRef.current) setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (!unmountedRef.current) setBusyAction(null);
+    }
+  }, [account, activeBridge, busyAction, connectExistingPrivateRepo, existingProjectName, existingRepoInput, selectedGroup]);
 
   const handleSignOut = useCallback(async () => {
     if (!activeBridge || busyAction) return;
@@ -421,6 +649,7 @@ export const GitHubQuickSetupCard: React.FC<GitHubQuickSetupCardProps> = ({
         return;
       }
       setAccount(null);
+      setAuthMethod('oauth');
       setActivePanel('none');
     } catch (err) {
       if (!unmountedRef.current) setError(err instanceof Error ? err.message : String(err));
@@ -726,10 +955,16 @@ export const GitHubQuickSetupCard: React.FC<GitHubQuickSetupCardProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <span
               data-github-account={account.login}
+              data-github-auth-method={authMethod}
               className="inline-flex min-w-0 items-center gap-1.5 rounded-full border border-border bg-muted/50 px-2.5 py-1 text-xs font-medium [overflow-wrap:anywhere]"
             >
               <UserCheck size={13} className="shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
               <span>@{account.login}</span>
+              {authMethod === 'pat' ? (
+                <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                  {tr(t, 'syncWizard.github.authMethodPat', 'Fine-grained PAT')}
+                </Badge>
+              ) : null}
             </span>
             <Button
               type="button"
@@ -756,14 +991,14 @@ export const GitHubQuickSetupCard: React.FC<GitHubQuickSetupCardProps> = ({
           <span>{tr(t, 'syncWizard.github.checkingAuth', 'Checking GitHub connection…')}</span>
         </div>
       ) : !account && !deviceFlow ? (
-        <div className="space-y-2">
+        <div className="space-y-2.5">
           <div className="flex flex-wrap items-center gap-2">
             <Button
               type="button"
               size="sm"
               className={`gap-2 ${WRAP_BUTTON}`}
               data-github-signin-btn="true"
-              disabled={startingAuth}
+              disabled={startingAuth || signingInWithPat}
               onClick={() => void handleStartSignIn()}
             >
               {startingAuth ? (
@@ -775,7 +1010,132 @@ export const GitHubQuickSetupCard: React.FC<GitHubQuickSetupCardProps> = ({
                 ? tr(t, 'syncWizard.github.startingAuth', 'Starting GitHub sign-in…')
                 : tr(t, 'syncWizard.github.signIn', 'Sign in with GitHub')}
             </Button>
+            {typeof activeBridge.signInWithToken === 'function' ? (
+              <Button
+                type="button"
+                size="sm"
+                variant={showPatPanel ? 'secondary' : 'outline'}
+                className={`gap-1.5 ${WRAP_BUTTON}`}
+                data-github-pat-toggle="true"
+                disabled={startingAuth || signingInWithPat}
+                onClick={() => {
+                  setError(null);
+                  setShowPatPanel((current) => !current);
+                }}
+              >
+                <KeyRound size={13} className="shrink-0" aria-hidden="true" />
+                {tr(t, 'syncWizard.github.patToggle', 'Use Fine-grained PAT (1 repo)')}
+              </Button>
+            ) : null}
           </div>
+          <p
+            data-github-oauth-note="true"
+            className="text-xs text-muted-foreground [overflow-wrap:anywhere]"
+          >
+            {tr(
+              t,
+              'syncWizard.github.oauthScopeNote',
+              'GitHub OAuth requires the repo scope to auto-create a private repo. Your token stays local in your OS keychain (Clowder has no server). Prefer single-repo access? Use a Fine-grained PAT, or sync via your own VPS / S3.',
+            )}
+          </p>
+          {showPatPanel && typeof activeBridge.signInWithToken === 'function' ? (
+            <div
+              data-github-pat-panel="true"
+              className="space-y-3 rounded-md border border-border bg-muted/30 p-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="min-w-0 flex-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                  {tr(
+                    t,
+                    'syncWizard.github.patHint',
+                    'Create a Fine-grained PAT scoped to "Only select repositories" with Repository permissions → Contents: Read and write.',
+                  )}
+                </p>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className={`gap-1.5 shrink-0 ${WRAP_BUTTON}`}
+                  data-github-pat-create-link="true"
+                  onClick={() => void openExternalUrl(GITHUB_FINE_GRAINED_PAT_NEW_URL)}
+                >
+                  <ExternalLink size={13} className="shrink-0" aria-hidden="true" />
+                  {tr(t, 'syncWizard.github.patCreateLink', 'Create token on GitHub')}
+                </Button>
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="min-w-0 space-y-1.5">
+                  <Label htmlFor="clowder-gh-pat-token">
+                    {tr(t, 'syncWizard.github.patInputLabel', 'Fine-grained Personal Access Token')}
+                  </Label>
+                  <Input
+                    id="clowder-gh-pat-token"
+                    type="password"
+                    autoComplete="off"
+                    spellCheck={false}
+                    data-github-pat-input="true"
+                    value={patToken}
+                    disabled={signingInWithPat}
+                    placeholder={tr(t, 'syncWizard.github.patInputPlaceholder', 'github_pat_…')}
+                    onChange={(event) => {
+                      setError(null);
+                      setPatToken(event.target.value);
+                    }}
+                  />
+                </div>
+                <div className="min-w-0 space-y-1.5">
+                  <Label htmlFor="clowder-gh-pat-repo">
+                    {tr(t, 'syncWizard.github.patRepoOptionalLabel', 'Private repository to connect now (optional)')}
+                  </Label>
+                  <Input
+                    id="clowder-gh-pat-repo"
+                    spellCheck={false}
+                    data-github-pat-repo-input="true"
+                    value={patRepoInput}
+                    disabled={signingInWithPat}
+                    placeholder={tr(t, 'syncWizard.github.connectExistingRepoPlaceholder', 'owner/my-clowder-vault')}
+                    onChange={(event) => {
+                      setError(null);
+                      setPatRepoInput(event.target.value);
+                    }}
+                  />
+                </div>
+              </div>
+              <div className="flex flex-wrap justify-end gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className={WRAP_BUTTON}
+                  disabled={signingInWithPat}
+                  onClick={() => {
+                    setShowPatPanel(false);
+                    setPatToken('');
+                    setError(null);
+                  }}
+                >
+                  {t('common.cancel')}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  className={`gap-1.5 ${WRAP_BUTTON}`}
+                  data-github-pat-submit="true"
+                  disabled={signingInWithPat || !patToken.trim()}
+                  onClick={() => void handlePatSignIn()}
+                >
+                  {signingInWithPat ? (
+                    <Loader2 size={14} className="shrink-0 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <KeyRound size={14} className="shrink-0" aria-hidden="true" />
+                  )}
+                  {signingInWithPat
+                    ? tr(t, 'syncWizard.github.patSigningIn', 'Verifying token…')
+                    : tr(t, 'syncWizard.github.patSignInSubmit', 'Sign in with Token')}
+                </Button>
+              </div>
+            </div>
+          ) : null}
           <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
             {tr(
               t,
@@ -889,6 +1249,21 @@ export const GitHubQuickSetupCard: React.FC<GitHubQuickSetupCardProps> = ({
               {busyAction === 'personal'
                 ? tr(t, 'syncWizard.github.enablingPersonal', 'Setting up personal repo…')
                 : tr(t, 'syncWizard.github.enablePersonalAction', 'Enable Personal GitHub Sync')}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={activePanel === 'existing' ? 'secondary' : 'outline'}
+              className={`gap-1.5 ${WRAP_BUTTON}`}
+              data-github-action="connect-existing"
+              disabled={busyAction !== null}
+              onClick={() => {
+                setError(null);
+                setActivePanel((current) => (current === 'existing' ? 'none' : 'existing'));
+              }}
+            >
+              <Link2 size={14} className="shrink-0" aria-hidden="true" />
+              {tr(t, 'syncWizard.github.connectExistingAction', 'Connect Existing Private Repo')}
             </Button>
             <Button
               type="button"
@@ -1015,6 +1390,100 @@ export const GitHubQuickSetupCard: React.FC<GitHubQuickSetupCardProps> = ({
                   {busyAction === 'create'
                     ? tr(t, 'syncWizard.github.creating', 'Creating repository…')
                     : tr(t, 'syncWizard.github.createSubmit', 'Create Private Repo')}
+                </Button>
+              </div>
+            </div>
+          ) : null}
+
+          {activePanel === 'existing' ? (
+            <div
+              data-github-existing-panel="true"
+              className="space-y-3 rounded-md border border-border bg-muted/30 p-3"
+            >
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="min-w-0 space-y-1.5">
+                  <Label htmlFor="clowder-gh-existing-repo">
+                    {tr(t, 'syncWizard.github.connectExistingRepoLabel', 'Private repository (owner/repo)')}
+                  </Label>
+                  <Input
+                    id="clowder-gh-existing-repo"
+                    spellCheck={false}
+                    data-github-existing-repo-input="true"
+                    value={existingRepoInput}
+                    maxLength={200}
+                    disabled={busyAction !== null}
+                    placeholder={tr(t, 'syncWizard.github.connectExistingRepoPlaceholder', 'owner/my-clowder-vault')}
+                    onChange={(event) => {
+                      setError(null);
+                      setExistingRepoInput(event.target.value);
+                    }}
+                  />
+                </div>
+                <div className="min-w-0 space-y-1.5">
+                  <Label htmlFor="clowder-gh-existing-name">
+                    {tr(t, 'syncWizard.github.projectNameLabel', 'Project name')}
+                  </Label>
+                  <Input
+                    id="clowder-gh-existing-name"
+                    value={existingProjectName}
+                    maxLength={100}
+                    disabled={busyAction !== null}
+                    placeholder={tr(t, 'syncWizard.github.projectNamePlaceholder', 'e.g. Infra Production')}
+                    onChange={(event) => setExistingProjectName(event.target.value)}
+                  />
+                </div>
+              </div>
+              {groupPaths.length > 0 ? (
+                <div className="min-w-0 space-y-1.5">
+                  <Label>{tr(t, 'syncWizard.github.groupLabel', 'Host group (optional)')}</Label>
+                  <Select
+                    value={selectedGroup || GROUP_NONE_VALUE}
+                    disabled={busyAction !== null}
+                    onValueChange={(value) => setSelectedGroup(value === GROUP_NONE_VALUE ? '' : value)}
+                  >
+                    <SelectTrigger className="min-w-0">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent className="max-w-[min(var(--radix-select-content-available-width),calc(100vw-2rem))]">
+                      <SelectItem value={GROUP_NONE_VALUE}>
+                        {tr(t, 'syncWizard.github.groupNone', 'Choose later')}
+                      </SelectItem>
+                      {groupPaths.map((group) => (
+                        <SelectItem key={group} value={group} className="whitespace-normal [overflow-wrap:anywhere]">
+                          {group}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              ) : null}
+              <div className="flex flex-wrap justify-end gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className={WRAP_BUTTON}
+                  disabled={busyAction !== null}
+                  onClick={() => setActivePanel('none')}
+                >
+                  {t('common.cancel')}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  className={`gap-1.5 ${WRAP_BUTTON}`}
+                  data-github-existing-submit="true"
+                  disabled={busyAction !== null || !existingRepoInput.trim()}
+                  onClick={() => void handleConnectExistingRepo()}
+                >
+                  {busyAction === 'existing' ? (
+                    <Loader2 size={14} className="shrink-0 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Link2 size={14} className="shrink-0" aria-hidden="true" />
+                  )}
+                  {busyAction === 'existing'
+                    ? tr(t, 'syncWizard.github.connecting', 'Connecting repository…')
+                    : tr(t, 'syncWizard.github.connectExistingSubmit', 'Connect Private Repo')}
                 </Button>
               </div>
             </div>

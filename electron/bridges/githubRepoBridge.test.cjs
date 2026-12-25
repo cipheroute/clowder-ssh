@@ -485,6 +485,7 @@ test("bridge registers all NetcattyGitHubRepoBridge IPC channels", () => {
     "clowder:githubRepo:removeCollaborator",
     "clowder:githubRepo:rotateProjectKey",
     "clowder:githubRepo:setCollaboratorRole",
+    "clowder:githubRepo:signInWithToken",
     "clowder:githubRepo:signOut",
     "clowder:githubRepo:startDeviceAuth",
     "clowder:githubRepo:verifyPin",
@@ -1101,4 +1102,48 @@ test("real crypto.cjs + pins.cjs full IPC E2E: init -> meta/item -> invite/accep
   assert.equal(noKcKeys.ok, false);
   assert.equal(noKcKeys.error.code, "secure_storage_unavailable");
   assert.equal(fs.existsSync(path.join(noKeychain.userData, "clowder_github_keys_v1")), false);
+});
+
+test("signInWithToken validates Fine-grained PAT, stores encrypted in safeStorage with zero leakage, and rejects invalid tokens", async (t) => {
+  const mock = await startFullMockGitHubServer(t);
+  const harness = createBridgeHarness({ baseUrl: mock.baseUrl });
+
+  // Reject whitespace / empty token without contacting GitHub
+  const badWs = await harness.call("signInWithToken", { token: "github_pat_bad token" });
+  assert.equal(badWs.ok, false);
+  assert.equal(badWs.error.code, "bad_input");
+
+  const badEmpty = await harness.call("signInWithToken", { token: "   " });
+  assert.equal(badEmpty.ok, false);
+  assert.equal(badEmpty.error.code, "bad_input");
+
+  // Reject invalid/unauthorized token from GitHub API
+  const badAuth = await harness.call("signInWithToken", { token: "github_pat_unknown_token" });
+  assert.equal(badAuth.ok, false);
+  assert.equal(badAuth.error.code, "auth_expired");
+
+  // Valid token authenticates, saves encrypted, and reports authMethod: "pat"
+  const signedIn = await harness.call("signInWithToken", { token: "gho_bridge_admin_secret_token" });
+  assert.equal(signedIn.ok, true);
+  assert.equal(signedIn.account.login, "alice");
+  assert.equal(signedIn.authMethod, "pat");
+
+  const status = await harness.call("getAuthStatus");
+  assert.equal(status.ok, true);
+  assert.equal(status.authenticated, true);
+  assert.equal(status.account.login, "alice");
+  assert.equal(status.authMethod, "pat");
+
+  // App Lock blocks signInWithToken
+  harness.state.locked = true;
+  const lockedRes = await harness.call("signInWithToken", { token: "gho_bridge_admin_secret_token" });
+  assert.equal(lockedRes.ok, false);
+  assert.equal(lockedRes.error.code, "app_locked");
+  harness.state.locked = false;
+
+  // Token never echoed back over IPC or written in plaintext on disk
+  const allResponses = JSON.stringify(harness.responses);
+  assert.equal(allResponses.includes("gho_bridge_admin_secret_token"), false);
+  const rawTokenFile = fs.readFileSync(path.join(harness.userData, "clowder_github_token_v1"), "utf8");
+  assert.equal(rawTokenFile.includes("gho_bridge_admin_secret_token"), false);
 });

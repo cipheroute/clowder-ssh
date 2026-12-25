@@ -11,7 +11,7 @@
 const nodeCrypto = require("node:crypto");
 
 // Public GitHub OAuth App Client ID (override via CLOWDER_GITHUB_OAUTH_CLIENT_ID).
-const CLOWDER_GITHUB_CLIENT_ID = "Ov23liCLOWDERPLACEHOLDER";
+const CLOWDER_GITHUB_CLIENT_ID = "Ov23liRzK8OVTYbZJ3Fu";
 const DEFAULT_OAUTH_BASE_URL = "https://github.com";
 const DEFAULT_SCOPE = "repo read:user";
 const DEFAULT_TIMEOUT_MS = 30_000;

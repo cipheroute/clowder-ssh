@@ -5,7 +5,7 @@
  * This bridge proxies GitHub Device Flow endpoints via the main process.
  */
 
-const GITHUB_CLIENT_ID = process.env.VITE_SYNC_GITHUB_CLIENT_ID || "";
+const GITHUB_CLIENT_ID = process.env.VITE_SYNC_GITHUB_CLIENT_ID || "Ov23liRzK8OVTYbZJ3Fu";
 const GITHUB_DEVICE_CODE_URL = "https://github.com/login/device/code";
 const GITHUB_ACCESS_TOKEN_URL = "https://github.com/login/oauth/access_token";
 const GITHUB_GIST_RAW_ORIGIN = "https://gist.githubusercontent.com";

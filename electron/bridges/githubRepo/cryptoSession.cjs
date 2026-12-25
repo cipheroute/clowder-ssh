@@ -1,0 +1,707 @@
+"use strict";
+
+/**
+ * Main-process safeStorage-backed session adapter bridging `githubRepoBridge.cjs`
+ * to stateless `crypto.cjs` primitives and `pins.cjs` anti-rollback pins.
+ *
+ * - Persists the device X25519/Ed25519 identity keypair and per-project AES-256 keys
+ *   keyed by `(projectId, keyVersion)` encrypted via Electron `safeStorage` in
+ *   `clowder_github_keys_v1` (atomic 0600 writes).
+ * - Strictly refuses plaintext fallback when `safeStorage` is unavailable
+ *   (`secure_storage_unavailable`).
+ * - Enforces anti-rollback via `pins.cjs` before encrypting, decrypting, accepting invites,
+ *   or rotating keys.
+ * - Never returns raw symmetric project keys or private identity keys across IPC.
+ */
+
+const fs = require("node:fs");
+const path = require("node:path");
+const nodeCrypto = require("node:crypto");
+
+const KEYS_FILE = "clowder_github_keys_v1";
+
+class GitHubCryptoSessionError extends Error {
+  constructor(code, message, extra) {
+    super(message || code);
+    this.name = "GitHubCryptoSessionError";
+    this.code = code;
+    if (extra && typeof extra === "object") Object.assign(this, extra);
+  }
+}
+
+function createCryptoSession({
+  dir,
+  safeStorage,
+  cryptoMod,
+  pinsStore,
+  apiClient,
+  getAccount,
+}) {
+  if (typeof dir !== "string" || !dir) {
+    throw new GitHubCryptoSessionError("bad_input", "userData directory is required");
+  }
+  const keysPath = path.join(dir, KEYS_FILE);
+
+  function requireSafeStorage() {
+    if (!safeStorage?.isEncryptionAvailable?.()) {
+      throw new GitHubCryptoSessionError(
+        "secure_storage_unavailable",
+        "secure storage is not available on this system (Linux requires an unlocked Secret Service / keyring)",
+      );
+    }
+  }
+
+  function writeAtomic(filePath, data) {
+    const tmp = `${filePath}.${process.pid}.${nodeCrypto.randomBytes(4).toString("hex")}.tmp`;
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.writeFileSync(tmp, data, { mode: 0o600 });
+      fs.renameSync(tmp, filePath);
+    } catch {
+      fs.rmSync(tmp, { force: true });
+      throw new GitHubCryptoSessionError("store_write", "failed to save GitHub encryption keys on this device");
+    }
+  }
+
+  function readState() {
+    let encoded;
+    try {
+      encoded = fs.readFileSync(keysPath, "utf8");
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        return { v: 1, identity: null, projects: {} };
+      }
+      throw new GitHubCryptoSessionError("store_unreadable", "GitHub key store cannot be read");
+    }
+    requireSafeStorage();
+    try {
+      const decrypted = safeStorage.decryptString(Buffer.from(encoded.trim(), "base64"));
+      const parsed = JSON.parse(decrypted);
+      if (parsed && parsed.v === 1 && parsed.projects && typeof parsed.projects === "object" && !Array.isArray(parsed.projects)) {
+        return parsed;
+      }
+    } catch {
+      // Never silently wipe an undecryptable key store.
+    }
+    throw new GitHubCryptoSessionError("store_unreadable", "GitHub key store cannot be decrypted on this device");
+  }
+
+  function writeState(state) {
+    requireSafeStorage();
+    let encrypted;
+    try {
+      encrypted = safeStorage.encryptString(JSON.stringify(state));
+    } catch {
+      throw new GitHubCryptoSessionError("store_write", "failed to encrypt GitHub key store with safeStorage");
+    }
+    writeAtomic(keysPath, encrypted.toString("base64"));
+  }
+
+  function deserializeIdentity(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    return {
+      boxPub: cryptoMod.fromB64u(raw.boxPub),
+      boxPriv: cryptoMod.fromB64u(raw.boxPriv),
+      signPub: cryptoMod.fromB64u(raw.signPub),
+      signPriv: cryptoMod.fromB64u(raw.signPriv),
+    };
+  }
+
+  function serializeIdentity(keys) {
+    return {
+      boxPub: cryptoMod.b64u(keys.boxPub),
+      boxPriv: cryptoMod.b64u(keys.boxPriv),
+      signPub: cryptoMod.b64u(keys.signPub),
+      signPriv: cryptoMod.b64u(keys.signPriv),
+    };
+  }
+
+  function ensureIdentity(state) {
+    if (state.identity) {
+      return deserializeIdentity(state.identity);
+    }
+    const generated = cryptoMod.generateIdentityKeyPair();
+    state.identity = serializeIdentity(generated);
+    writeState(state);
+    return generated;
+  }
+
+  function getAccountSafe() {
+    try {
+      return typeof getAccount === "function" ? getAccount() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function getStoredProjectKey(proj, keyVersion) {
+    const raw = proj?.keys?.[String(keyVersion)];
+    if (typeof raw !== "string" || !raw) return null;
+    return cryptoMod.fromB64u(raw);
+  }
+
+  function enforcePinMatches({ projectId, keyVersion, projectKey, owner, repo }) {
+    if (!pinsStore) return;
+    const keyPin = cryptoMod.projectKeyFingerprint({ projectKey, projectId, keyVersion });
+    const res = pinsStore.verifyPin({
+      projectId,
+      keyVersion,
+      keyPin,
+      ...(owner ? { owner } : {}),
+      ...(repo ? { repo } : {}),
+    });
+    if (!res.ok) {
+      throw new GitHubCryptoSessionError(
+        res.error?.code || res.verificationStatus || "project_key_changed",
+        res.error?.message || "project key pin verification failed",
+        res.error,
+      );
+    }
+  }
+
+  async function tryUnwrapRotatedKeyFromRepo({ state, projectId, targetKeyVersion, owner, repo }) {
+    if (!apiClient || !state.identity) return null;
+    const account = getAccountSafe();
+    const login = account?.login;
+    if (!login || !owner || !repo) return null;
+
+    const normLogin = cryptoMod.normalizeGitHubLogin(login);
+    const wrapPath = `.clowder/key_wraps/${normLogin}.enc`;
+    let file;
+    try {
+      file = await apiClient.getFile(owner, repo, wrapPath, undefined, { allowMissing: true });
+    } catch {
+      return null;
+    }
+    if (!file?.exists || typeof file.content !== "string") return null;
+
+    let wrapEnvelope;
+    try {
+      wrapEnvelope = JSON.parse(file.content);
+    } catch {
+      return null;
+    }
+    if (!wrapEnvelope || wrapEnvelope.keyVersion !== targetKeyVersion) return null;
+
+    const identity = deserializeIdentity(state.identity);
+    const existingPin = pinsStore?.getPin?.(projectId) || null;
+    const unwrapped = cryptoMod.unwrapProjectKeyForMember({
+      envelope: wrapEnvelope,
+      projectId,
+      keyVersion: targetKeyVersion,
+      recipientLogin: normLogin,
+      recipientBoxPriv: identity.boxPriv,
+      trustedOwners: existingPin?.owners?.length ? existingPin.owners : undefined,
+    });
+
+    if (pinsStore) {
+      pinsStore.assertAndPin({
+        projectId,
+        keyVersion: unwrapped.keyVersion,
+        keyPin: unwrapped.keyPin,
+        owner,
+        repo,
+        owners: unwrapped.owners,
+        endorsement: unwrapped.endorsement,
+      });
+    }
+
+    const prevProj = state.projects[projectId] || { owner, repo, currentKeyVersion: 0, keys: {}, owners: [], endorsements: {} };
+    state.projects[projectId] = {
+      ...prevProj,
+      owner,
+      repo,
+      currentKeyVersion: Math.max(prevProj.currentKeyVersion || 0, unwrapped.keyVersion),
+      keys: {
+        ...(prevProj.keys || {}),
+        [String(unwrapped.keyVersion)]: cryptoMod.b64u(unwrapped.projectKey),
+      },
+      owners: cryptoMod.ownersToJson(unwrapped.owners),
+      endorsements: {
+        ...(prevProj.endorsements || {}),
+        [String(unwrapped.keyVersion)]: unwrapped.endorsement,
+      },
+    };
+    writeState(state);
+    return unwrapped.projectKey;
+  }
+
+  async function resolveProjectKey(state, projectId, requestedKeyVersion, { allowRepoUnwrap = false } = {}) {
+    const proj = state.projects[projectId];
+    const kv = requestedKeyVersion ?? proj?.currentKeyVersion;
+    if (!Number.isSafeInteger(kv) || kv < 1) {
+      throw new GitHubCryptoSessionError("key_missing", `no project key stored for ${projectId}`);
+    }
+    let projectKey = getStoredProjectKey(proj, kv);
+    if (!projectKey && allowRepoUnwrap) {
+      const existingPin = pinsStore?.getPin?.(projectId) || null;
+      const owner = proj?.owner || existingPin?.owner;
+      const repo = proj?.repo || existingPin?.repo;
+      projectKey = await tryUnwrapRotatedKeyFromRepo({
+        state,
+        projectId,
+        targetKeyVersion: kv,
+        owner,
+        repo,
+      });
+    }
+    if (!projectKey) {
+      throw new GitHubCryptoSessionError("key_missing", `project key v${kv} is not available on this device`);
+    }
+    return {
+      project: state.projects[projectId],
+      keyVersion: kv,
+      projectKey,
+    };
+  }
+
+  function resolveSignerLogin({ state, proj, identity, recipients }) {
+    const account = getAccountSafe();
+    if (account?.login) return cryptoMod.normalizeGitHubLogin(account.login);
+
+    const mySignPubB64u = cryptoMod.b64u(identity.signPub);
+    const ownerMatch = Array.isArray(proj?.owners)
+      ? proj.owners.find((o) => o?.signPub === mySignPubB64u)
+      : null;
+    if (ownerMatch?.githubLogin) return cryptoMod.normalizeGitHubLogin(ownerMatch.githubLogin);
+
+    const recipMatch = Array.isArray(recipients)
+      ? recipients.find((r) => r?.signPub === mySignPubB64u)
+      : null;
+    if (recipMatch?.githubLogin) return cryptoMod.normalizeGitHubLogin(recipMatch.githubLogin);
+
+    throw new GitHubCryptoSessionError("bad_input", "cannot determine signer GitHub login");
+  }
+
+  return {
+    getDevicePublicKeys() {
+      const state = readState();
+      const identity = ensureIdentity(state);
+      return cryptoMod.publicIdentityOf(identity);
+    },
+
+    initProjectKey({ projectId, owner, repo, githubLogin, displayName }) {
+      const state = readState();
+      const identity = ensureIdentity(state);
+      const normOwner = cryptoMod.normalizeGitHubLogin(owner);
+      const normLogin = cryptoMod.normalizeGitHubLogin(githubLogin);
+
+      const init = cryptoMod.initProjectCrypto({
+        projectId,
+        githubLogin: normLogin,
+        displayName,
+        keys: identity,
+      });
+
+      if (pinsStore) {
+        pinsStore.assertAndPin({
+          projectId: init.projectId,
+          keyVersion: init.keyVersion,
+          keyPin: init.keyPin,
+          owner: normOwner,
+          repo,
+          owners: init.ownersJson,
+          endorsement: init.endorsement,
+          memberFingerprints: {
+            [normLogin]: init.memberRecord.fingerprint,
+          },
+        });
+      }
+
+      const account = getAccountSafe();
+      const memberRecord = {
+        ...init.memberRecord,
+        ...(account?.id && cryptoMod.normalizeGitHubLogin(account.login) === normLogin
+          ? { githubUserId: account.id }
+          : {}),
+      };
+
+      state.projects[init.projectId] = {
+        owner: normOwner,
+        repo,
+        currentKeyVersion: init.keyVersion,
+        keys: {
+          [String(init.keyVersion)]: cryptoMod.b64u(init.projectKey),
+        },
+        owners: init.ownersJson,
+        endorsements: {
+          [String(init.keyVersion)]: init.endorsement,
+        },
+      };
+      writeState(state);
+
+      return {
+        keyVersion: init.keyVersion,
+        keyPin: init.keyPin,
+        memberRecord,
+        keyWrap: init.keyWrap,
+      };
+    },
+
+    async encryptItem({ projectId, itemId, revision, keyVersion, plaintext, updatedBy, updatedAt, isTombstone }) {
+      const state = readState();
+      const { project, keyVersion: kv, projectKey } = await resolveProjectKey(state, projectId, keyVersion);
+      enforcePinMatches({
+        projectId,
+        keyVersion: kv,
+        projectKey,
+        owner: project?.owner,
+        repo: project?.repo,
+      });
+      const tombstone = isTombstone === true;
+      const envelope = cryptoMod.encryptItem({
+        projectId,
+        itemId,
+        revision,
+        keyVersion: kv,
+        projectKey,
+        plaintext,
+        kind: plaintext?.kind,
+        isTombstone: tombstone,
+        ...(tombstone
+          ? { deletedBy: updatedBy, deletedAt: updatedAt }
+          : { updatedBy, updatedAt }),
+      });
+      return { envelope, keyVersion: kv };
+    },
+
+    async decryptItem({ projectId, envelope, isTombstone }) {
+      if (!envelope || typeof envelope !== "object") {
+        throw new GitHubCryptoSessionError("bad_input", "envelope is required");
+      }
+      if (pinsStore && Number.isSafeInteger(envelope.keyVersion) && envelope.keyVersion >= 1) {
+        const preCheck = pinsStore.verifyPin({ projectId, keyVersion: envelope.keyVersion });
+        if (!preCheck.ok && preCheck.verificationStatus === "project_key_rollback") {
+          throw new GitHubCryptoSessionError("project_key_rollback", preCheck.error?.message || "project key rollback refused", preCheck.error);
+        }
+      }
+      const state = readState();
+      const { project, keyVersion: kv, projectKey } = await resolveProjectKey(state, projectId, envelope.keyVersion, {
+        allowRepoUnwrap: true,
+      });
+      enforcePinMatches({
+        projectId,
+        keyVersion: kv,
+        projectKey,
+        owner: project?.owner,
+        repo: project?.repo,
+      });
+      const opened = cryptoMod.decryptItem({
+        envelope,
+        projectId,
+        projectKey,
+        isTombstone,
+      });
+      return { plaintext: opened.plaintext, keyVersion: opened.keyVersion };
+    },
+
+    async encryptMeta({ projectId, revision, keyVersion, meta, updatedBy, updatedAt }) {
+      const state = readState();
+      const { project, keyVersion: kv, projectKey } = await resolveProjectKey(state, projectId, keyVersion);
+      enforcePinMatches({
+        projectId,
+        keyVersion: kv,
+        projectKey,
+        owner: project?.owner,
+        repo: project?.repo,
+      });
+      const envelope = cryptoMod.encryptMeta({
+        projectId,
+        revision,
+        keyVersion: kv,
+        projectKey,
+        meta,
+        updatedBy,
+        updatedAt,
+      });
+      return { envelope, keyVersion: kv };
+    },
+
+    async decryptMeta({ projectId, envelope }) {
+      if (!envelope || typeof envelope !== "object") {
+        throw new GitHubCryptoSessionError("bad_input", "envelope is required");
+      }
+      if (pinsStore && Number.isSafeInteger(envelope.keyVersion) && envelope.keyVersion >= 1) {
+        const preCheck = pinsStore.verifyPin({ projectId, keyVersion: envelope.keyVersion });
+        if (!preCheck.ok && preCheck.verificationStatus === "project_key_rollback") {
+          throw new GitHubCryptoSessionError("project_key_rollback", preCheck.error?.message || "project key rollback refused", preCheck.error);
+        }
+      }
+      const state = readState();
+      const { project, keyVersion: kv, projectKey } = await resolveProjectKey(state, projectId, envelope.keyVersion, {
+        allowRepoUnwrap: true,
+      });
+      enforcePinMatches({
+        projectId,
+        keyVersion: kv,
+        projectKey,
+        owner: project?.owner,
+        repo: project?.repo,
+      });
+      const opened = cryptoMod.decryptMeta({
+        envelope,
+        projectId,
+        projectKey,
+      });
+      return { meta: opened.meta, keyVersion: opened.keyVersion };
+    },
+
+    async createInvite({ owner, repo, projectId, role, invitedLogin, upload = true }) {
+      const state = readState();
+      const identity = ensureIdentity(state);
+      const { project, keyVersion: kv, projectKey } = await resolveProjectKey(state, projectId, undefined);
+      enforcePinMatches({
+        projectId,
+        keyVersion: kv,
+        projectKey,
+        owner,
+        repo,
+      });
+      const signerLogin = resolveSignerLogin({ state, proj: project, identity });
+      const created = cryptoMod.createInvite({
+        owner,
+        repo,
+        projectId,
+        keyVersion: kv,
+        projectKey,
+        role,
+        invitedLogin,
+        owners: project.owners,
+        signer: { githubLogin: signerLogin, signPriv: identity.signPriv },
+        endorsement: project.endorsements?.[String(kv)],
+      });
+
+      if (upload && apiClient) {
+        try {
+          await apiClient.putFile(
+            owner,
+            repo,
+            created.invitePath,
+            created.wrappedInviteKey,
+            `Add Clowder invite wrap (${created.inviteId})`,
+            undefined,
+            { encoding: "utf8" },
+          );
+        } catch (err) {
+          // Allow local/offline invite creation when not signed into GitHub yet;
+          // surface real API errors (403, network, etc.) when authenticated.
+          if (err?.code !== "not_authenticated") throw err;
+        }
+      }
+
+      return {
+        inviteCode: created.inviteCode,
+        payload: created.payload,
+        keyVersion: created.keyVersion,
+        wrappedInviteKey: created.wrappedInviteKey,
+      };
+    },
+
+    async acceptInvite({ inviteCode, githubLogin, expectedOwner, expectedRepo, wrappedInviteKey, inviteBlob }) {
+      const state = readState();
+      const identity = ensureIdentity(state);
+      const decoded = cryptoMod.decodeInviteCode(inviteCode);
+
+      const account = getAccountSafe();
+      const rawLogin = githubLogin || account?.login || decoded.invitedLogin;
+      if (!rawLogin) {
+        throw new GitHubCryptoSessionError("bad_input", "githubLogin is required to accept an invite");
+      }
+      const normLogin = cryptoMod.normalizeGitHubLogin(rawLogin);
+
+      let resolvedBlob = inviteBlob !== undefined ? inviteBlob : wrappedInviteKey;
+      if (resolvedBlob === undefined) {
+        if (!apiClient) {
+          throw new GitHubCryptoSessionError("invalid_invite", "invite wrap is unavailable");
+        }
+        const invitePath = `.clowder/key_wraps/invite-${decoded.inviteId}.enc`;
+        const fetched = await apiClient.getFile(decoded.owner, decoded.repo, invitePath, undefined, {
+          allowMissing: true,
+        });
+        if (!fetched?.exists || typeof fetched.content !== "string") {
+          throw new GitHubCryptoSessionError("invalid_invite", "invite wrap was not found in the repository");
+        }
+        resolvedBlob = fetched.content;
+      }
+
+      const existingPin = pinsStore?.getPin?.(decoded.projectId) || null;
+      const accepted = cryptoMod.acceptInvite({
+        inviteCode,
+        inviteBlob: resolvedBlob,
+        accepterLogin: normLogin,
+        trustedOwners: existingPin?.owners?.length ? existingPin.owners : undefined,
+        expectedOwner,
+        expectedRepo,
+      });
+
+      if (pinsStore) {
+        pinsStore.assertAndPin({
+          projectId: accepted.projectId,
+          keyVersion: accepted.keyVersion,
+          keyPin: accepted.keyPin,
+          owner: accepted.owner,
+          repo: accepted.repo,
+          owners: accepted.owners || undefined,
+          endorsement: accepted.endorsement || undefined,
+        });
+      }
+
+      const prevProj = state.projects[accepted.projectId] || {
+        owner: accepted.owner,
+        repo: accepted.repo,
+        currentKeyVersion: 0,
+        keys: {},
+        owners: [],
+        endorsements: {},
+      };
+      state.projects[accepted.projectId] = {
+        ...prevProj,
+        owner: accepted.owner,
+        repo: accepted.repo,
+        currentKeyVersion: Math.max(prevProj.currentKeyVersion || 0, accepted.keyVersion),
+        keys: {
+          ...(prevProj.keys || {}),
+          [String(accepted.keyVersion)]: cryptoMod.b64u(accepted.projectKey),
+        },
+        owners: accepted.owners ? cryptoMod.ownersToJson(accepted.owners) : prevProj.owners || [],
+        endorsements: {
+          ...(prevProj.endorsements || {}),
+          ...(accepted.endorsement ? { [String(accepted.keyVersion)]: accepted.endorsement } : {}),
+        },
+      };
+      writeState(state);
+
+      const pub = cryptoMod.publicIdentityOf(identity);
+      const memberRecord = {
+        githubLogin: normLogin,
+        ...(account?.id && cryptoMod.normalizeGitHubLogin(account.login) === normLogin
+          ? { githubUserId: account.id }
+          : {}),
+        ...(account?.name && cryptoMod.normalizeGitHubLogin(account.login) === normLogin
+          ? { displayName: account.name }
+          : {}),
+        role: accepted.role,
+        boxPub: pub.boxPub,
+        signPub: pub.signPub,
+        fingerprint: pub.fingerprint,
+        addedAt: Date.now(),
+        keyVersion: accepted.keyVersion,
+      };
+
+      return {
+        projectId: accepted.projectId,
+        owner: accepted.owner,
+        repo: accepted.repo,
+        role: accepted.role,
+        keyVersion: accepted.keyVersion,
+        keyPin: accepted.keyPin,
+        memberRecord,
+      };
+    },
+
+    async rotateProjectKey({ projectId, owner, repo, recipients, removedLogin, excludedLogins, items, tombstones, meta, metaEnvelope }) {
+      const state = readState();
+      const identity = ensureIdentity(state);
+      const { project, keyVersion: currentKeyVersion, projectKey: currentProjectKey } = await resolveProjectKey(
+        state,
+        projectId,
+        undefined,
+      );
+      const signerLogin = resolveSignerLogin({ state, proj: project, identity, recipients });
+
+      const rotated = cryptoMod.rotateProjectKey({
+        projectId,
+        currentKeyVersion,
+        currentProjectKey,
+        signer: { githubLogin: signerLogin, signPriv: identity.signPriv },
+        recipients,
+        removedLogin,
+        excludedLogins,
+        items,
+        tombstones,
+        meta,
+        metaEnvelope,
+      });
+
+      const normOwner = cryptoMod.normalizeGitHubLogin(owner);
+      if (pinsStore) {
+        pinsStore.assertAndPin({
+          projectId: rotated.projectId,
+          keyVersion: rotated.keyVersion,
+          keyPin: rotated.keyPin,
+          owner: normOwner,
+          repo,
+          owners: rotated.ownersJson,
+          endorsement: rotated.endorsement,
+        });
+      }
+
+      state.projects[rotated.projectId] = {
+        ...project,
+        owner: normOwner,
+        repo,
+        currentKeyVersion: rotated.keyVersion,
+        keys: {
+          ...(project.keys || {}),
+          [String(rotated.keyVersion)]: cryptoMod.b64u(rotated.projectKey),
+        },
+        owners: rotated.ownersJson,
+        endorsements: {
+          ...(project.endorsements || {}),
+          [String(rotated.keyVersion)]: rotated.endorsement,
+        },
+      };
+      writeState(state);
+
+      return {
+        keyVersion: rotated.keyVersion,
+        previousKeyVersion: rotated.previousKeyVersion,
+        keyPin: rotated.keyPin,
+        keyWraps: rotated.keyWrapsByLogin,
+        owners: rotated.ownersJson,
+        ...(Array.isArray(items) && items.length > 0
+          ? { reencryptedItems: rotated.reencryptedItems, secretsToChange: rotated.secretsToChange }
+          : {}),
+        ...(rotated.metaEnvelope ? { metaEnvelope: rotated.metaEnvelope } : {}),
+      };
+    },
+
+    getPin(projectId) {
+      if (!pinsStore) {
+        throw new GitHubCryptoSessionError("bridge_unavailable", "GitHub repo pin store is not available");
+      }
+      const raw = pinsStore.getPin(projectId);
+      if (!raw) return null;
+      return {
+        projectId: raw.projectId,
+        owner: raw.owner,
+        repo: raw.repo,
+        keyVersion: raw.keyVersion,
+        keyPin: raw.keyPin,
+        owners: raw.owners,
+        memberFingerprints: raw.memberFingerprints || {},
+        updatedAt: raw.updatedAt,
+      };
+    },
+
+    verifyPin(input) {
+      if (!pinsStore) {
+        throw new GitHubCryptoSessionError("bridge_unavailable", "GitHub repo pin store is not available");
+      }
+      const res = pinsStore.verifyPin(input);
+      const status = res.verificationStatus || (res.ok ? "verified" : res.error?.code || "project_key_changed");
+      return {
+        status,
+        ...(res.pinnedKeyVersion !== undefined ? { pinnedKeyVersion: res.pinnedKeyVersion } : {}),
+        ...(res.pinnedKeyPin !== undefined ? { pinnedKeyPin: res.pinnedKeyPin } : {}),
+        ...(res.reason ? { reason: res.reason } : {}),
+      };
+    },
+  };
+}
+
+module.exports = {
+  KEYS_FILE,
+  GitHubCryptoSessionError,
+  createCryptoSession,
+};

@@ -1,0 +1,98 @@
+{
+ "no projects / list root": {
+  "sha256": "9dfd00a005cb0369f997fc64d31b2d64681637cd760f4d91c93380730ad7ac1f",
+  "length": 47701
+ },
+ "no projects / grid root": {
+  "sha256": "a3f024564746ecb11c2f5e0b3e18947a6028fa94e1ccf6d9ae27ada25c5b54d5",
+  "length": 48495
+ },
+ "no projects / list by group": {
+  "sha256": "27e331718064a39d7a65379ad57916c4903219164ef151c537b67ae958cc420c",
+  "length": 53181
+ },
+ "no projects / grid by group": {
+  "sha256": "5ab640354ca68ae1483a2b57b8b8eea58ff0634240d53d153867616116ae4777",
+  "length": 54824
+ },
+ "no projects / list search": {
+  "sha256": "8582d1d8353b6281d73a7613e74ffef0af04dcf56573aaae06fc4208171193f2",
+  "length": 11539
+ },
+ "no projects / list tag": {
+  "sha256": "5b1cdb555b9a192e4efa1c87ce2743544f3e4dae252e2c5eda053d4fb6890582",
+  "length": 13899
+ },
+ "no projects / list only ungrouped at root": {
+  "sha256": "00df54a2b80dbc605c75676f7efcf2d168d2428484d8beef1c997f319df5b976",
+  "length": 31978
+ },
+ "no projects / list inside Freedom": {
+  "sha256": "2ef8952e437fab99fc95c33498a1bbd2ab67daae2a3235ba6549e931180bb1d8",
+  "length": 15678
+ },
+ "no projects / list inside Freedom/db": {
+  "sha256": "0a410c192d8e0f58fe03997a24f4554d814977ff3216040099894a05d61cd532",
+  "length": 5439
+ },
+ "no projects / tree": {
+  "sha256": "04d94ff3362fde9e35daa150359992edcdf15dc847f07b894a9a17f9f65c0e7f",
+  "length": 34586
+ },
+ "no projects / tree search": {
+  "sha256": "eb24ee1ffef8ea4df114668e61ff4ce3aad713988227264186127775741531f0",
+  "length": 19391
+ },
+ "no projects / sidebar": {
+  "sha256": "3d6644ccbdc0cc82ddf561bcf9df791a6f283971dce56644b03ab9c654152a60",
+  "length": 18990
+ },
+ "Freedom before migration / list root": {
+  "sha256": "934a74d045131f03a0b77a307ba241d43e4462f3cf46c90a686cf8c11de1c580",
+  "length": 54397
+ },
+ "Freedom before migration / grid root": {
+  "sha256": "e2c8fd14351f735bd57063ebe4331dc1c3bb47bf64e4564a1a827266ff55ac32",
+  "length": 55191
+ },
+ "Freedom before migration / list by group": {
+  "sha256": "b76271285898d9511eb82214a751653b0e408434aada88a9c974f248b90b1106",
+  "length": 66573
+ },
+ "Freedom before migration / grid by group": {
+  "sha256": "0ddab8686f257c640a4bbe00a9e632f513564ffeb3ae2ba05efc4d6eb10e1c85",
+  "length": 68216
+ },
+ "Freedom before migration / list search": {
+  "sha256": "d2689b2da8fdb383ce7865a9bec8f811c52e163d4ad2e75070ad74c63053482d",
+  "length": 18235
+ },
+ "Freedom before migration / list tag": {
+  "sha256": "b43aecf15170bfd906115975dc2ebf4029c36fe1ac464d212a593063e2a21e08",
+  "length": 20595
+ },
+ "Freedom before migration / list only ungrouped at root": {
+  "sha256": "d37e50efa731066bbdde9508719ff5d33e331c3cb6423f3243023ae671ab101a",
+  "length": 38674
+ },
+ "Freedom before migration / list inside Freedom": {
+  "sha256": "2ef8952e437fab99fc95c33498a1bbd2ab67daae2a3235ba6549e931180bb1d8",
+  "length": 15678
+ },
+ "Freedom before migration / list inside Freedom/db": {
+  "sha256": "0a410c192d8e0f58fe03997a24f4554d814977ff3216040099894a05d61cd532",
+  "length": 5439
+ },
+ "Freedom before migration / tree": {
+  "sha256": "12d75070a720e8f75d9a20f9966a80019ed67ec420ad5bdba3f5df6760b8764d",
+  "length": 41290
+ },
+ "Freedom before migration / tree search": {
+  "sha256": "20705b3903af9b1e8de5aa7558d7f91c111f4ab0eed99ac3b0eb5c295851902b",
+  "length": 26095
+ },
+ "Freedom before migration / sidebar": {
+  "sha256": "a98a11e5aa807655cf580ff753dc7d87b6188900a600d2387c185d295233558e",
+  "length": 25687
+ }
+}

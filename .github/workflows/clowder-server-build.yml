@@ -1,0 +1,108 @@
+name: clowder-server-build
+
+# Clowder server release build workflow for cipheroute/clowder-ssh.
+#
+# Runs on demand via "Run workflow" (workflow_dispatch) to test and build
+# static Linux amd64/arm64 clowder-server binaries, install.sh, RELEASE, and
+# SHA256SUMS as a downloadable workflow artifact (clowder-server-<version>).
+# Signing and publishing remain offline on the maintainer's machine via
+# server/scripts/release.sh so no release signing key ever enters GitHub
+# Actions. See server/README.md for the full release procedure.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Server version X.Y.Z (release tag server-vX.Y.Z)"
+        type: string
+        required: true
+
+# One run per ref at a time; a second click queues.
+concurrency:
+  group: clowder-server-build-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+    working-directory: server
+
+jobs:
+  build:
+    name: test and build clowder-server
+    # Pinned: ubuntu-latest moves to 26.04 from 2026-10-19 (new shellcheck,
+    # OpenSSL 3.5); the build itself is static Go either way.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # The input only ever reaches the shell through this variable.
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: Check version
+        run: |
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version must be X.Y.Z, got '${VERSION}'"
+            exit 1
+          fi
+        working-directory: .
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: server/go.mod
+          # No Actions cache: another workflow could have written it (R2-10).
+          cache: false
+
+      # A build that trusts no key is no release: install.sh would refuse it.
+      - name: Release key is set
+        run: |
+          key="$(sed -n 's/^RELEASE_PUBKEY="\([A-Za-z0-9+/=]*\)"$/\1/p' install.sh)"
+          if [[ -z "$key" ]]; then
+            echo "::error::no release key yet: run server/scripts/release.sh keygen on the owner's computer and commit install.sh and internal/release/key.go"
+            exit 1
+          fi
+          echo "Release key: $(printf '%s' "$key" | openssl base64 -d -A | sha256sum | cut -d' ' -f1)"
+
+      # UTF-8 locale so ShellCheck formats non-ASCII diagnostics cleanly.
+      - name: ShellCheck
+        env:
+          LC_ALL: C.UTF-8
+        run: shellcheck install.sh scripts/*.sh
+
+      - name: Tests
+        run: make test
+
+      - name: Build
+        run: make dist VERSION="$VERSION"
+
+      - name: Check the build
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c SHA256SUMS
+          [[ "$(./clowder-server-linux-amd64 version)" == "$VERSION" ]]
+          grep -qx "version=${VERSION}" RELEASE
+          grep -qx "commit=${GITHUB_SHA}" RELEASE
+          key="$(sed -n 's/^RELEASE_PUBKEY="\([A-Za-z0-9+/=]*\)"$/\1/p' install.sh)"
+          for f in clowder-server-linux-amd64 clowder-server-linux-arm64; do
+            LC_ALL=C grep -a -q -F "$key" "$f"
+          done
+          cat RELEASE SHA256SUMS
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: clowder-server-${{ inputs.version }}
+          path: |
+            server/dist/clowder-server-linux-amd64
+            server/dist/clowder-server-linux-arm64
+            server/dist/install.sh
+            server/dist/RELEASE
+            server/dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30

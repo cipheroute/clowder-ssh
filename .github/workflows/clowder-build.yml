@@ -1,0 +1,509 @@
+name: clowder-build
+
+# Clowder release build workflow for cipheroute/clowder-ssh.
+#
+# Runs on demand via "Run workflow" (workflow_dispatch) so multi-OS installer
+# packaging runs only when building a release candidate or public release.
+# Automatic push/PR verification lives in .github/workflows/ci.yml.
+#
+# What it builds (unsigned / ad-hoc signed, no external signing secrets):
+#   - Windows x64 NSIS installer. SmartScreen warns once on first run:
+#     "More info" -> "Run anyway".
+#   - macOS arm64 dmg + zip. scripts/afterPackMacUuid.cjs patches LC_UUID and
+#     ad-hoc signs the bundle ("codesign --sign -"); electron-builder finds no
+#     Developer ID (CSC_IDENTITY_AUTO_DISCOVERY=false), skips signing and
+#     never notarizes. The ad-hoc signature is verified below.
+#   - Linux x64 AppImage + tar.gz.
+# Install guide: docs/build-and-install.md.
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "Platforms to build"
+        type: choice
+        options:
+          - all
+          - both
+          - windows
+          - mac
+          - linux
+        default: all
+      publish_release:
+        description: "Publish a GitHub Release v<package.json version> with the installers"
+        type: boolean
+        default: false
+      release_tag:
+        description: "Release tag (empty: v<package.json version>)"
+        type: string
+        default: ""
+      release_title:
+        description: "Release title (empty: Clowder <version>)"
+        type: string
+        default: ""
+      prerelease:
+        description: "Mark the release as a prerelease"
+        type: boolean
+        default: false
+
+# One run per ref at a time; a second dispatch queues instead of cancelling an
+# in-progress multi-platform build.
+concurrency:
+  group: clowder-build-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # npm retries only transient registry fetches.
+  NPM_CONFIG_FETCH_RETRIES: "4"
+  NPM_CONFIG_FETCH_RETRY_FACTOR: "2"
+  NPM_CONFIG_FETCH_RETRY_MINTIMEOUT: "1000"
+  NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT: "10000"
+  # Bundled mosh-client / et come from upstream's public binary releases.
+  # Without ET_BIN_OWNER the et resolver would derive the owner from
+  # GITHUB_REPOSITORY and look for cipheroute/Netcatty-et-bin.
+  MOSH_BIN_OWNER: binaricat
+  MOSH_BIN_REPO: MoshCatty
+  ET_BIN_OWNER: binaricat
+  ET_BIN_REPO: Netcatty-et-bin
+  # Pinned releases: the fetch scripts download them directly, with no GitHub
+  # API lookup (--resolve-release only runs when these are empty). The fetch
+  # still verifies SHA256SUMS and fails the job when a download fails so every
+  # installer ships working Mosh and Eternal Terminal clients.
+  # moshcatty-0.1.8 is the minimum fetch-mosh-binaries.cjs accepts.
+  MOSH_BIN_RELEASE: moshcatty-0.1.8
+  ET_BIN_RELEASE: et-bin-6.2.10-1
+
+jobs:
+  test:
+    name: test (clowder sync + lint)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Read version
+        id: meta
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if [[ -z "$version" ]]; then
+            echo "::error::package.json has no version"
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "Clowder ${version}, ${GITHUB_REF_NAME} @ ${GITHUB_SHA::7}"
+
+      - name: Install deps
+        run: npm ci
+
+      - name: Build plugin runtime packages
+        run: npm run build:plugin-runtime-deps
+
+      # Sync engine, Clowder project/GitHub/VPS sync suites, preload/bridges,
+      # disabled auto-update, and property-based invariants.
+      - name: Clowder sync and unit tests
+        run: >-
+          node --test --import tsx
+          domain/convergentSync/*.test.ts
+          domain/sync*.test.ts
+          domain/clowder*.test.ts
+          domain/clowderServer/*.test.ts
+          domain/githubRepo*.test.ts
+          domain/project*.test.ts
+          domain/teamSync.test.ts
+          application/syncPayload.test.ts
+          application/state/useCloudSync.masterKey.test.ts
+          application/i18n/locales/*.test.ts
+          application/state/*.test.ts
+          application/state/projects/*.test.ts
+          application/state/clowderServer/*.test.ts
+          components/cloud-sync/*.test.tsx
+          components/clowder*.test.ts
+          components/clowder*.test.tsx
+          components/ClowderServerAccounts.test.tsx
+          components/settings/SettingsApplicationTab.fork.test.tsx
+          components/vault/*.test.tsx
+          electron/preload/*.test.cjs
+          electron/bridges/cloudSyncBridge*.test.cjs
+          electron/bridges/clowderServerBridge.test.cjs
+          electron/bridges/clowderServer/*.test.cjs
+          electron/bridges/githubRepoBridge.test.cjs
+          electron/bridges/githubRepo/*.test.cjs
+          electron/bridges/autoUpdateBridge.test.cjs
+          electron/plugins/hostService*.test.cjs
+          infrastructure/services/cloudSync/*.test.ts
+          infrastructure/services/adapters/*.test.ts
+
+      - name: Workflow and release guards
+        run: >-
+          node --test
+          scripts/clowder-build-workflow.test.cjs
+          scripts/clowder-release.test.cjs
+          scripts/clowder-mac-scripts.test.cjs
+          scripts/github-workflow-ci.test.cjs
+          scripts/github-workflow-build.test.cjs
+
+      - name: Lint
+        run: npm run lint
+
+  windows:
+    name: windows x64 (NSIS, unsigned)
+    needs: test
+    if: inputs.platform == 'windows' || inputs.platform == 'both' || inputs.platform == 'all'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    # PowerShell, as upstream: under bash GitHub puts Git's /usr/bin first in
+    # PATH, where its `link` shadows the MSVC link.exe that msvc-dev-cmd sets
+    # up. beforePack then cannot link the Windows Hello helper and the build
+    # fails. Only the fetch and checksum steps below use bash.
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      # cl.exe for the Windows Hello helper that beforePack
+      # (scripts/beforePackCursorSdk.cjs) compiles.
+      - name: Set up MSVC developer command prompt
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Restore Electron download cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/AppData/Local/electron/Cache
+            ~/AppData/Local/electron-builder/Cache
+          key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            electron-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install deps
+        run: npm ci
+
+      # bash: stops at the first failing command (pwsh would not).
+      - name: Fetch bundled mosh-client and et
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          npm run fetch:mosh -- --platform=win32 --arch=x64 --resolve-release
+          npm run fetch:et -- --platform=win32 --arch=x64 --resolve-release
+
+      # Optional OAuth client ids from repository *variables* (not secrets).
+      - name: Build renderer
+        env:
+          CLOWDER_GITHUB_OAUTH_CLIENT_ID: ${{ vars.CLOWDER_GITHUB_OAUTH_CLIENT_ID }}
+          VITE_SYNC_GITHUB_CLIENT_ID: ${{ vars.VITE_SYNC_GITHUB_CLIENT_ID }}
+          VITE_SYNC_GOOGLE_CLIENT_ID: ${{ vars.VITE_SYNC_GOOGLE_CLIENT_ID }}
+          VITE_SYNC_GOOGLE_CLIENT_SECRET: ${{ vars.VITE_SYNC_GOOGLE_CLIENT_SECRET }}
+          VITE_SYNC_ONEDRIVE_CLIENT_ID: ${{ vars.VITE_SYNC_ONEDRIVE_CLIENT_ID }}
+        run: npm run build
+
+      # No signing config in electron-builder.config.cjs and no CSC_LINK /
+      # WIN_CSC_LINK here, so electron-builder skips Authenticode signing.
+      - name: Package NSIS installer
+        env:
+          npm_config_arch: x64
+          ELECTRON_BUILDER_PUBLISH: never
+          NODE_OPTIONS: --disable-warning=DEP0190
+        run: npx electron-builder --config electron-builder.config.cjs --win nsis --x64 --publish never
+
+      - name: Checksums
+        shell: bash
+        working-directory: release
+        run: |
+          sha256sum -- *-win-x64.exe | tee SHA256SUMS-windows.txt
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: clowder-windows-x64-${{ needs.test.outputs.version }}-${{ needs.test.outputs.short_sha }}
+          path: |
+            release/*-win-x64.exe
+            release/SHA256SUMS-windows.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  mac:
+    name: macOS arm64 (dmg + zip, ad-hoc signed)
+    needs: test
+    if: inputs.platform == 'mac' || inputs.platform == 'both' || inputs.platform == 'all'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Require an Apple Silicon runner
+        run: |
+          arch="$(uname -m)"
+          if [[ "$arch" != "arm64" ]]; then
+            echo "::error::macos-latest is ${arch}; this job builds natives for arm64 only"
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Restore Electron download cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/Library/Caches/electron
+            ~/Library/Caches/electron-builder
+          key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            electron-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install deps
+        run: npm ci
+
+      - name: Fetch bundled mosh-client and et
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          npm run fetch:mosh -- --platform=darwin --arch=universal --resolve-release
+          npm run fetch:et -- --platform=darwin --arch=universal --resolve-release
+
+      # Optional OAuth client ids from repository *variables* (not secrets).
+      - name: Build renderer
+        env:
+          CLOWDER_GITHUB_OAUTH_CLIENT_ID: ${{ vars.CLOWDER_GITHUB_OAUTH_CLIENT_ID }}
+          VITE_SYNC_GITHUB_CLIENT_ID: ${{ vars.VITE_SYNC_GITHUB_CLIENT_ID }}
+          VITE_SYNC_GOOGLE_CLIENT_ID: ${{ vars.VITE_SYNC_GOOGLE_CLIENT_ID }}
+          VITE_SYNC_GOOGLE_CLIENT_SECRET: ${{ vars.VITE_SYNC_GOOGLE_CLIENT_SECRET }}
+          VITE_SYNC_ONEDRIVE_CLIENT_ID: ${{ vars.VITE_SYNC_ONEDRIVE_CLIENT_ID }}
+        run: npm run build
+
+      # Explicit targets + --arm64 build only arm64 (the config also lists
+      # x64; CLI targets override it). afterPack ad-hoc signs the app; with no
+      # identity electron-builder skips signing, so mac.notarize never runs.
+      - name: Package dmg and zip
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          ELECTRON_BUILDER_PUBLISH: never
+          NODE_OPTIONS: --disable-warning=DEP0190
+        run: npx electron-builder --config electron-builder.config.cjs --mac dmg zip --arm64 --publish never
+
+      # Apple Silicon refuses to run code with a missing or broken signature
+      # ("damaged"). Check the built app and the copy inside the dmg.
+      - name: Verify ad-hoc signature and architecture
+        run: |
+          set -euo pipefail
+          app="release/mac-arm64/Clowder.app"
+          test -d "$app"
+          exe_archs="$(lipo -archs "$app/Contents/MacOS/Clowder")"
+          echo "Main executable archs: ${exe_archs}"
+          [[ "$exe_archs" == "arm64" ]]
+          codesign --verify --deep --strict --verbose=2 "$app"
+          details="$(codesign -dv "$app" 2>&1)"
+          echo "$details"
+          grep -q '^Signature=adhoc' <<<"$details"
+          dmgs=(release/*-mac-arm64.dmg)
+          [[ ${#dmgs[@]} -eq 1 && -f "${dmgs[0]}" ]]
+          mnt="$(mktemp -d)"
+          for attempt in 1 2 3; do
+            if hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$mnt" "${dmgs[0]}"; then
+              break
+            fi
+            if [[ "$attempt" -eq 3 ]]; then
+              echo "::error::could not mount ${dmgs[0]}"
+              exit 1
+            fi
+            sleep 5
+          done
+          codesign --verify --deep --strict --verbose=2 "$mnt/Clowder.app"
+          hdiutil detach "$mnt" || hdiutil detach -force "$mnt"
+
+      - name: Checksums
+        working-directory: release
+        run: |
+          shasum -a 256 -- *-mac-arm64.dmg *-mac-arm64.zip | tee SHA256SUMS-mac.txt
+
+      - name: Upload dmg and zip
+        uses: actions/upload-artifact@v7
+        with:
+          name: clowder-mac-arm64-${{ needs.test.outputs.version }}-${{ needs.test.outputs.short_sha }}
+          path: |
+            release/*-mac-arm64.dmg
+            release/*-mac-arm64.zip
+            release/SHA256SUMS-mac.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  linux:
+    name: linux x64 (AppImage + tar.gz)
+    needs: test
+    if: inputs.platform == 'linux' || inputs.platform == 'all'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Restore Electron download cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/electron
+            ~/.cache/electron-builder
+          key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            electron-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install deps
+        run: npm ci
+
+      - name: Fetch bundled mosh-client and et
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          npm run fetch:mosh -- --platform=linux --arch=x64 --resolve-release
+          npm run fetch:et -- --platform=linux --arch=x64 --resolve-release
+
+      # Optional OAuth client ids from repository *variables* (not secrets).
+      - name: Build renderer
+        env:
+          CLOWDER_GITHUB_OAUTH_CLIENT_ID: ${{ vars.CLOWDER_GITHUB_OAUTH_CLIENT_ID }}
+          VITE_SYNC_GITHUB_CLIENT_ID: ${{ vars.VITE_SYNC_GITHUB_CLIENT_ID }}
+          VITE_SYNC_GOOGLE_CLIENT_ID: ${{ vars.VITE_SYNC_GOOGLE_CLIENT_ID }}
+          VITE_SYNC_GOOGLE_CLIENT_SECRET: ${{ vars.VITE_SYNC_GOOGLE_CLIENT_SECRET }}
+          VITE_SYNC_ONEDRIVE_CLIENT_ID: ${{ vars.VITE_SYNC_ONEDRIVE_CLIENT_ID }}
+        run: npm run build
+
+      - name: Prepare native modules for Linux
+        run: |
+          bash scripts/ensure-node-pty-linux.sh prepare x64
+          bash scripts/ensure-node-pty-linux.sh verify x64
+
+      - name: Package AppImage and tar.gz
+        env:
+          npm_config_arch: x64
+          ELECTRON_BUILDER_PUBLISH: never
+          NODE_OPTIONS: --disable-warning=DEP0190
+        run: npx electron-builder --config electron-builder.config.cjs --linux AppImage tar.gz --x64 --publish never
+
+      - name: Checksums
+        working-directory: release
+        run: |
+          sha256sum -- *-linux-*.AppImage *-linux-*.tar.gz | tee SHA256SUMS-linux.txt
+
+      - name: Upload AppImage and tar.gz
+        uses: actions/upload-artifact@v7
+        with:
+          name: clowder-linux-x64-${{ needs.test.outputs.version }}-${{ needs.test.outputs.short_sha }}
+          path: |
+            release/*-linux-*.AppImage
+            release/*-linux-*.tar.gz
+            release/SHA256SUMS-linux.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: publish GitHub Release
+    needs: [test, windows, mac, linux]
+    if: >-
+      ${{ !cancelled()
+      && inputs.publish_release
+      && needs.test.result == 'success'
+      && (needs.windows.result == 'success' || needs.windows.result == 'skipped')
+      && (needs.mac.result == 'success' || needs.mac.result == 'skipped')
+      && (needs.linux.result == 'success' || needs.linux.result == 'skipped')
+      && (needs.windows.result == 'success' || needs.mac.result == 'success' || needs.linux.result == 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.test.outputs.version }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      RELEASE_TITLE: ${{ inputs.release_title }}
+      PRERELEASE: ${{ inputs.prerelease }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Download installers
+        uses: actions/download-artifact@v8
+        with:
+          pattern: clowder-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        run: |
+          set -euo pipefail
+          [[ -n "$VERSION" ]]
+          ls -la artifacts
+          tag="${RELEASE_TAG:-v${VERSION}}"
+          title="${RELEASE_TITLE:-Clowder ${VERSION}}"
+          pre_flag="--prerelease"
+          [[ "$PRERELEASE" == "true" ]] || pre_flag="--prerelease=false"
+          notes="${RUNNER_TEMP}/release-notes.md"
+          {
+            echo "## Clowder ${VERSION}"
+            echo
+            echo "Free, open-source, end-to-end encrypted SSH & SFTP client with 1-click GitHub & VPS team sync (fork of Netcatty)."
+            echo
+            echo "Built from \`${GITHUB_REF_NAME}\` at commit \`${GITHUB_SHA::7}\`."
+            echo "Public installers are unsigned on Windows and ad-hoc signed on macOS; in-app auto-update is disabled."
+            echo
+            echo "### Downloads & Installation"
+            echo
+            echo "- **Windows x64** (\`*-win-x64.exe\`): close Netcatty/Clowder and run the NSIS installer. On SmartScreen, click **More info -> Run anyway**. Existing Netcatty data is migrated automatically from \`%APPDATA%\\netcatty\` to \`%APPDATA%\\Clowder\` on first launch."
+            echo "- **macOS Apple Silicon** (\`*-mac-arm64.dmg\` / \`.zip\`): ad-hoc signed bundle. Clear the Gatekeeper quarantine attribute (or run \`scripts/clowder/install-mac.sh\`) before launching; data migrates automatically from \`~/Library/Application Support/netcatty\`."
+            echo "- **Linux x64** (\`*-linux-*.AppImage\` / \`.tar.gz\`): run \`chmod +x\` on the AppImage or extract the tarball. On tiling WMs (Hyprland, Sway, i3), launch with \`--password-store=gnome-libsecret\` (or \`kwallet6\`) with a Secret Service daemon running."
+            echo
+            echo "### Documentation & Checksums"
+            echo
+            echo "- Build & installation guide: [docs/build-and-install.md](https://github.com/cipheroute/clowder-ssh/blob/main/docs/build-and-install.md)"
+            echo "- Sync & E2E cryptography architecture: [docs/sync-and-security.md](https://github.com/cipheroute/clowder-ssh/blob/main/docs/sync-and-security.md)"
+            echo "- SHA-256 checksums are attached in \`SHA256SUMS-*.txt\`."
+          } > "$notes"
+          existing_sha="$(gh api "repos/${GH_REPO}/git/ref/tags/${tag}" --jq '.object.sha' 2>/dev/null || true)"
+          [[ "$existing_sha" =~ ^[0-9a-f]{40}$ ]] || existing_sha=""
+          if gh release view "$tag" >/dev/null 2>&1 && [[ -n "$existing_sha" && "$existing_sha" != "$GITHUB_SHA" ]]; then
+            echo "Release ${tag} points to ${existing_sha::7}; recreating it at ${GITHUB_SHA::7}."
+            gh release delete "$tag" --cleanup-tag --yes
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" "$pre_flag" --title "$title" --notes-file "$notes"
+            gh release upload "$tag" artifacts/* --clobber
+          else
+            gh release create "$tag" artifacts/* "$pre_flag" --target "$GITHUB_SHA" \
+              --title "$title" --notes-file "$notes"
+          fi
+          gh release view "$tag" --json url --jq '.url'

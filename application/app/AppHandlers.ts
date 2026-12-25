@@ -11,6 +11,7 @@ import { getTerminalPassthroughActions } from '../state/useGlobalHotkeys';
 import { tabShortcutDigitFromEvent } from '../../domain/models/keyBindings';
 import { buildNumberShortcutTabTargets } from './tabShortcutTargets';
 import { captureInheritedCwd } from '../state/inheritedCwd';
+import { closeInWindowSettings, isInWindowSettingsOpen } from '../state/inWindowSettingsStore';
 
 type AppContextGetter = () => Record<string, any>;
 const TERMINAL_PASSTHROUGH_ACTIONS = getTerminalPassthroughActions();
@@ -763,6 +764,10 @@ export function executeHotkeyActionImpl(getCtx: AppContextGetter, action: string
         break;
       }
       case 'closeTab': {
+        if (isInWindowSettingsOpen()) {
+          closeInWindowSettings();
+          break;
+        }
         const currentId = activeTabStore.getActiveTabId();
         if (!currentId || currentId === 'vault' || currentId === 'sftp') break;
         if (closeTabInFlightRef.current) break;
@@ -931,7 +936,11 @@ export function executeHotkeyActionImpl(getCtx: AppContextGetter, action: string
         break;
       }
       case 'openSettings':
-        handleOpenSettingsRef.current();
+        if (isInWindowSettingsOpen()) {
+          closeInWindowSettings();
+        } else {
+          handleOpenSettingsRef.current();
+        }
         break;
       case 'splitHorizontal': {
         const currentId = activeTabStore.getActiveTabId();

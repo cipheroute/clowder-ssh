@@ -1,6 +1,7 @@
 export type WindowCommandCloseIntent =
   | { kind: 'forwardShortcut' }
   | { kind: 'closeDialog' }
+  | { kind: 'closeInWindowSettings' }
   | { kind: 'closeTab' }
   | { kind: 'closeLogView'; tabId: string }
   | { kind: 'closeWindow' };
@@ -34,6 +35,7 @@ interface ResolveWindowCommandCloseIntentInput {
   pluginViewTabIds?: string[];
   closeTabShortcutEnabled?: boolean;
   hasOpenDialog?: boolean;
+  hasInWindowSettingsOpen?: boolean;
 }
 
 export function resolveWindowCommandCloseIntent({
@@ -45,6 +47,7 @@ export function resolveWindowCommandCloseIntent({
   pluginViewTabIds = [],
   closeTabShortcutEnabled = true,
   hasOpenDialog = false,
+  hasInWindowSettingsOpen = false,
 }: ResolveWindowCommandCloseIntentInput): WindowCommandCloseIntent {
   if (!closeTabShortcutEnabled) {
     return { kind: 'forwardShortcut' };
@@ -52,6 +55,10 @@ export function resolveWindowCommandCloseIntent({
 
   if (hasOpenDialog) {
     return { kind: 'closeDialog' };
+  }
+
+  if (hasInWindowSettingsOpen) {
+    return { kind: 'closeInWindowSettings' };
   }
 
   if (!activeTabId) {

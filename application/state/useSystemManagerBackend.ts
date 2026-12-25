@@ -7,6 +7,7 @@ import type {
   TmuxManageAction,
 } from '../../domain/systemManager/types';
 import { netcattyBridge } from '../../infrastructure/services/netcattyBridge';
+import { getAppSessionRuntime } from './appRuntimeBridge';
 
 export function useSystemManagerBackend() {
   const probeSystemCapabilities = useCallback(async (sessionId: string) => {
@@ -195,6 +196,15 @@ export function useSystemManagerBackend() {
   const openTerminalPopup = useCallback(async (
     payload: Parameters<NonNullable<NetcattyBridge['openTerminalPopup']>>[0],
   ) => {
+    const sessionRuntime = getAppSessionRuntime();
+    if (sessionRuntime?.createSessionFromCloneSource && payload.sourceSession) {
+      const sessionId = sessionRuntime.createSessionFromCloneSource(payload.sourceSession, {
+        customName: payload.title,
+        startupCommand: payload.startupCommand,
+        insertAfterTabId: payload.parentSessionId,
+      });
+      return { success: true as const, popupId: sessionId };
+    }
     const bridge = netcattyBridge.get();
     if (!bridge?.openTerminalPopup) {
       return { success: false as const, error: 'openTerminalPopup unavailable' };

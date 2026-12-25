@@ -5,7 +5,9 @@
 import { AppWindow, Cloud, FileType, HardDrive, Keyboard, Palette, Puzzle, Sparkles, TerminalSquare, X } from "lucide-react";
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { useAISettingsState } from "../application/state/useAISettingsState";
+import { useAppVaultRuntime } from "../application/state/appRuntimeBridge";
 import { useAvailableFonts } from "../application/state/fontStore";
+import { useNotesStore } from "../application/state/notesStore";
 import { usePortForwardingState } from "../application/state/usePortForwardingState";
 import { useVaultState } from "../application/state/useVaultState";
 import { useWindowControls } from "../application/state/useWindowControls";
@@ -237,7 +239,28 @@ const SettingsAITabContainer: React.FC = () => {
     );
 };
 
-const SettingsSyncTabWithVault: React.FC<{ onSettingsApplied?: () => void }> = ({ onSettingsApplied }) => {
+type SettingsSyncTabVaultSource = {
+    isInitialized: boolean;
+    hosts: ReturnType<typeof useVaultState>["hosts"];
+    keys: ReturnType<typeof useVaultState>["keys"];
+    identities: ReturnType<typeof useVaultState>["identities"];
+    proxyProfiles: ReturnType<typeof useVaultState>["proxyProfiles"];
+    snippets: ReturnType<typeof useVaultState>["snippets"];
+    customGroups: ReturnType<typeof useVaultState>["customGroups"];
+    snippetPackages: ReturnType<typeof useVaultState>["snippetPackages"];
+    notes: ReturnType<typeof useVaultState>["notes"];
+    noteGroups: ReturnType<typeof useVaultState>["noteGroups"];
+    knownHosts: ReturnType<typeof useVaultState>["knownHosts"];
+    groupConfigs: ReturnType<typeof useVaultState>["groupConfigs"];
+    importDataFromString: ReturnType<typeof useVaultState>["importDataFromString"];
+    clearVaultData: ReturnType<typeof useVaultState>["clearVaultData"];
+    updateCustomGroups: ReturnType<typeof useVaultState>["updateCustomGroups"];
+};
+
+const SettingsSyncTabBridge: React.FC<{
+    source: SettingsSyncTabVaultSource;
+    onSettingsApplied?: () => void;
+}> = ({ source, onSettingsApplied }) => {
     const {
         isInitialized,
         hosts,
@@ -253,11 +276,11 @@ const SettingsSyncTabWithVault: React.FC<{ onSettingsApplied?: () => void }> = (
         groupConfigs,
         importDataFromString,
         clearVaultData,
-        updateCustomGroups, // Fork (clowder projects, 1.2 «Новая группа…»)
-    } = useVaultState();
-    // Fork (clowder projects, 1.2): «Создать проект» → «Новая группа…» adds the top-level group once the project exists.
+        updateCustomGroups,
+    } = source;
+
     const addCustomGroup = useCallback((groupPath: string) => {
-        if (!isInitialized) return; // not loaded yet: the write would replace the stored groups
+        if (!isInitialized) return;
         updateCustomGroups((current) => (current.includes(groupPath) ? current : [...current, groupPath]));
     }, [isInitialized, updateCustomGroups]);
 
@@ -306,26 +329,46 @@ const SettingsSyncTabWithVault: React.FC<{ onSettingsApplied?: () => void }> = (
             importPortForwardingRules={importPortForwardingRules}
             clearVaultData={clearVaultData}
             onSettingsApplied={onSettingsApplied}
-            // Fork (Clowder team sync): team actions wait for this window's vault.
             vaultReady={isInitialized}
             onCreateGroup={addCustomGroup}
         />
     );
 };
 
-const SettingsPageContent: React.FC<{ settings: SettingsState; appLock?: AppLockState }> = ({ settings, appLock }) => {
-    const { t } = useI18n();
-    const { request, clearFocus, openSearch } = useSettingsFocus();
-    const { notifyRendererReady, closeSettingsWindow, onWindowCommandCloseRequested, hideWindowControls } = useWindowControls();
-    const { updateState, checkNow, installUpdate, openReleasePage, startDownload, isUpdateDemoMode } = useUpdateCheck({
-        autoUpdateEnabled: settings.autoUpdateEnabled,
-        // Install blocked by unsaved editors in the main window — surface a toast
-        // here so a click from the Settings window isn't a silent no-op (#1215).
-        onNeedsSave: () => toast.warning(t('update.needsSave.message'), t('update.needsSave.title')),
-    });
-    const [activeTab, setActiveTab] = useState("application");
-    const [mountedTabs, setMountedTabs] = useState(() => new Set(["application"]));
-    const { available: pluginRuntimeAvailable } = usePluginContributions();
+const EmbeddedSettingsSyncTab: React.FC<{ onSettingsApplied?: () => void }> = ({ onSettingsApplied }) => {
+    const vaultRuntime = useAppVaultRuntime();
+    const { notes, noteGroups } = useNotesStore();
+    const source = useMemo<SettingsSyncTabVaultSource>(() => ({
+        isInitialized: vaultRuntime.isInitialized,
+        hosts: vaultRuntime.hosts,
+        keys: vaultRuntime.keys,
+        identities: vaultRuntime.identities,
+        proxyProfiles: vaultRuntime.proxyProfiles,
+        snippets: vaultRuntime.snippets,
+        customGroups: vaultRuntime.customGroups,
+        snippetPackages: vaultRuntime.snippetPackages,
+        notes,
+        noteGroups,
+        knownHosts: vaultRuntime.knownHosts,
+        groupConfigs: vaultRuntime.groupConfigs,
+        importDataFromString: vaultRuntime.importDataFromString,
+        clearVaultData: vaultRuntime.clearVaultData,
+        updateCustomGroups: vaultRuntime.updateCustomGroups,
+    }), [vaultRuntime, notes, noteGroups]);
+
+    return <SettingsSyncTabBridge source={source} onSettingsApplied={onSettingsApplied} />;
+};
+
+const StandaloneSettingsSyncTab: React.FC<{ onSettingsApplied?: () => void }> = ({ onSettingsApplied }) => {
+    const vaultState = useVaultState();
+    return <SettingsSyncTabBridge source={vaultState} onSettingsApplied={onSettingsApplied} />;
+};
+
+const StandaloneSettingsRuntime: React.FC<{
+    settings: SettingsState;
+    onClose: () => void;
+}> = ({ settings, onClose }) => {
+    const { notifyRendererReady, onWindowCommandCloseRequested } = useWindowControls();
     const closeTabKeyStr = useMemo(() => {
         if (settings.hotkeyScheme === "disabled") return null;
         const binding = settings.keyBindings.find((item) => item.action === "closeTab");
@@ -337,17 +380,6 @@ const SettingsPageContent: React.FC<{ settings: SettingsState; appLock?: AppLock
     useEffect(() => {
         notifyRendererReady();
     }, [notifyRendererReady]);
-
-    useEffect(() => {
-        const onKeyDown = (event: KeyboardEvent) => {
-            const isFind = (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f";
-            if (!isFind) return;
-            event.preventDefault();
-            openSearch();
-        };
-        window.addEventListener("keydown", onKeyDown);
-        return () => window.removeEventListener("keydown", onKeyDown);
-    }, [openSearch]);
 
     useEffect(() => {
         return setupMcpApprovalBridge();
@@ -367,10 +399,71 @@ const SettingsPageContent: React.FC<{ settings: SettingsState; appLock?: AppLock
                 }));
                 return;
             }
-            void closeSettingsWindow();
+            onClose();
         });
         return () => unsubscribe?.();
-    }, [closeSettingsWindow, nativeCommandWClosesSettings, onWindowCommandCloseRequested]);
+    }, [nativeCommandWClosesSettings, onClose, onWindowCommandCloseRequested]);
+
+    return (
+        <>
+            <ExternalMcpApprovalsHost />
+            <PluginContributionHost locale={settings.uiLanguage} theme={settings.resolvedTheme} />
+        </>
+    );
+};
+
+const SettingsPageContent: React.FC<{
+    settings: SettingsState;
+    appLock?: AppLockState;
+    embedded?: boolean;
+    onClose?: () => void;
+}> = ({ settings, appLock, embedded = false, onClose }) => {
+    const { t } = useI18n();
+    const { request, clearFocus, openSearch } = useSettingsFocus();
+    const { closeSettingsWindow, hideWindowControls } = useWindowControls();
+    const { updateState, checkNow, installUpdate, openReleasePage, startDownload, isUpdateDemoMode } = useUpdateCheck({
+        autoUpdateEnabled: settings.autoUpdateEnabled,
+        // Install blocked by unsaved editors in the main window — surface a toast
+        // here so a click from the Settings window isn't a silent no-op (#1215).
+        onNeedsSave: () => toast.warning(t('update.needsSave.message'), t('update.needsSave.title')),
+    });
+    const [activeTab, setActiveTab] = useState("application");
+    const [mountedTabs, setMountedTabs] = useState(() => new Set(["application"]));
+    const { available: pluginRuntimeAvailable } = usePluginContributions();
+
+    useEffect(() => {
+        const onKeyDown = (event: KeyboardEvent) => {
+            const isFind = (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f";
+            if (!isFind) return;
+            event.preventDefault();
+            openSearch();
+        };
+        window.addEventListener("keydown", onKeyDown);
+        return () => window.removeEventListener("keydown", onKeyDown);
+    }, [openSearch]);
+
+    const handleClose = useCallback(() => {
+        if (onClose) {
+            onClose();
+            return;
+        }
+        void closeSettingsWindow();
+    }, [closeSettingsWindow, onClose]);
+
+    useEffect(() => {
+        if (!embedded) return;
+        const onEscape = (event: KeyboardEvent) => {
+            if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+            if (settings.isHotkeyRecording) return;
+            if (document.querySelector('[role="dialog"][data-state="open"], [data-radix-popper-content-wrapper]')) {
+                return;
+            }
+            event.preventDefault();
+            handleClose();
+        };
+        window.addEventListener("keydown", onEscape);
+        return () => window.removeEventListener("keydown", onEscape);
+    }, [embedded, handleClose, settings.isHotkeyRecording]);
 
     useEffect(() => {
         setMountedTabs((prev) => {
@@ -413,24 +506,32 @@ const SettingsPageContent: React.FC<{ settings: SettingsState; appLock?: AppLock
         setActiveTab(tab);
     }, [clearFocus]);
 
-    const handleClose = useCallback(() => {
-        closeSettingsWindow();
-    }, [closeSettingsWindow]);
+    const showCloseButton = embedded || (!isMac && !hideWindowControls);
 
     return (
         <>
-        <div className="settings-window h-screen flex flex-col bg-background text-foreground font-sans">
-            <div className="shrink-0 border-b border-border app-drag">
-                <div className="flex items-center justify-between px-4 pt-3">
-                    {isMac && <div className="h-6" />}
-                </div>
-                <div className="flex items-center justify-between px-4 py-2">
+        <div
+            className={
+                embedded
+                    ? "settings-window h-full flex flex-col bg-background text-foreground font-sans border-t border-border"
+                    : "settings-window h-screen flex flex-col bg-background text-foreground font-sans"
+            }
+            data-in-window-settings={embedded ? "true" : undefined}
+        >
+            <div className={embedded ? "shrink-0 border-b border-border" : "shrink-0 border-b border-border app-drag"}>
+                {!embedded && (
+                    <div className="flex items-center justify-between px-4 pt-3">
+                        {isMac && <div className="h-6" />}
+                    </div>
+                )}
+                <div className={embedded ? "flex items-center justify-between px-4 py-2.5" : "flex items-center justify-between px-4 py-2"}>
                     <h1 className="text-lg font-semibold">{t("settings.title")}</h1>
-                    {!isMac && !hideWindowControls && (
+                    {showCloseButton && (
                         // No tooltip: on Windows the primary-colored tooltip sits in a
                         // drag titlebar region, can stick open, and blocks the real X.
                         <button
                             type="button"
+                            data-settings-close="true"
                             onClick={handleClose}
                             aria-label={t("common.close")}
                             className="app-no-drag w-8 h-8 flex items-center justify-center rounded-md hover:bg-destructive/20 hover:text-destructive transition-colors text-muted-foreground"
@@ -646,7 +747,11 @@ const SettingsPageContent: React.FC<{ settings: SettingsState; appLock?: AppLock
 
                     {mountedTabs.has("sync") && (
                         <SettingsLazyTab value="sync">
-                            <SettingsSyncTabWithVault onSettingsApplied={settings.rehydrateAllFromStorage} />
+                            {embedded ? (
+                                <EmbeddedSettingsSyncTab onSettingsApplied={settings.rehydrateAllFromStorage} />
+                            ) : (
+                                <StandaloneSettingsSyncTab onSettingsApplied={settings.rehydrateAllFromStorage} />
+                            )}
                         </SettingsLazyTab>
                     )}
 
@@ -712,8 +817,9 @@ const SettingsPageContent: React.FC<{ settings: SettingsState; appLock?: AppLock
                 </div>
             </Tabs>
         </div>
-        <ExternalMcpApprovalsHost />
-        <PluginContributionHost locale={settings.uiLanguage} theme={settings.resolvedTheme} />
+        {!embedded && (
+            <StandaloneSettingsRuntime settings={settings} onClose={handleClose} />
+        )}
         </>
     );
 };
@@ -721,15 +827,28 @@ const SettingsPageContent: React.FC<{ settings: SettingsState; appLock?: AppLock
 export default function SettingsPage({
     settings,
     appLock,
+    embedded = false,
+    onClose,
 }: {
     settings: SettingsState;
     appLock: AppLockState;
+    embedded?: boolean;
+    onClose?: () => void;
 }) {
+    const content = (
+        <SettingsFocusProvider>
+            <SettingsPageContent
+                settings={settings}
+                appLock={appLock}
+                embedded={embedded}
+                onClose={onClose}
+            />
+        </SettingsFocusProvider>
+    );
+    if (embedded) return content;
     return (
         <I18nProvider locale={settings.uiLanguage}>
-            <SettingsFocusProvider>
-                <SettingsPageContent settings={settings} appLock={appLock} />
-            </SettingsFocusProvider>
+            {content}
         </I18nProvider>
     );
 }

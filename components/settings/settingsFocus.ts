@@ -18,6 +18,7 @@ export type SettingsFocusTarget = {
  * localStorage; the settings window takes it on mount or on the storage event.
  */
 export const PENDING_SETTINGS_FOCUS_KEY = "clowder_pending_settings_focus_v1";
+export const PENDING_SETTINGS_FOCUS_EVENT = "clowder:pending-settings-focus";
 const PENDING_SETTINGS_FOCUS_TTL_MS = 10_000;
 
 export function queueSettingsFocus(target: SettingsFocusTarget, storage: Storage | undefined = globalThis.localStorage): void {
@@ -25,6 +26,13 @@ export function queueSettingsFocus(target: SettingsFocusTarget, storage: Storage
     storage?.setItem(PENDING_SETTINGS_FOCUS_KEY, JSON.stringify({ target, at: Date.now() }));
   } catch {
     // storage unavailable: settings simply open on their last tab
+  }
+  if (typeof window !== "undefined") {
+    try {
+      window.dispatchEvent(new Event(PENDING_SETTINGS_FOCUS_EVENT));
+    } catch {
+      // ignore in restricted environments
+    }
   }
 }
 

@@ -886,26 +886,18 @@ function createTray() {
     // Build and set initial context menu
     updateTrayMenu();
 
-    // Click on tray icon behaviors depending on platform conventions
+    // Single-window mode: tray clicks always show/focus the main Clowder window
+    // instead of spawning a separate floating tray popup window.
     if (process.platform === "win32") {
-      // Windows: Left-click opens/focuses main window, Right-click toggles custom tray panel
       tray.on("click", () => {
         openMainWindow();
       });
-      tray.on("right-click", (_event, bounds) => {
-        toggleTrayPanel(bounds);
-      });
-    } else if (process.platform === "linux") {
-      // Linux: GtkStatusIcon left-click can toggle the custom panel; StatusNotifier
-      // activation shows the native context menu set via setContextMenu() (there is
-      // no right-click / popUpContextMenu API on Linux — see Electron Tray docs).
-      tray.on("click", (_event, bounds) => {
-        toggleTrayPanel(bounds);
+      tray.on("right-click", () => {
+        tray?.popUpContextMenu?.();
       });
     } else {
-      // macOS: Click toggles custom tray panel
-      tray.on("click", (_event, bounds) => {
-        toggleTrayPanel(bounds);
+      tray.on("click", () => {
+        openMainWindow();
       });
     }
 

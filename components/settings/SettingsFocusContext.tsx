@@ -1,5 +1,10 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { PENDING_SETTINGS_FOCUS_KEY, takePendingSettingsFocus, type SettingsFocusTarget } from "./settingsFocus";
+import {
+  PENDING_SETTINGS_FOCUS_EVENT,
+  PENDING_SETTINGS_FOCUS_KEY,
+  takePendingSettingsFocus,
+  type SettingsFocusTarget,
+} from "./settingsFocus";
 
 export type SettingsFocusRequest = SettingsFocusTarget & {
   nonce: number;
@@ -39,7 +44,11 @@ export function SettingsFocusProvider({ children }: { children: React.ReactNode 
       if (event.key === PENDING_SETTINGS_FOCUS_KEY && event.newValue) takePending();
     };
     window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
+    window.addEventListener(PENDING_SETTINGS_FOCUS_EVENT, takePending);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener(PENDING_SETTINGS_FOCUS_EVENT, takePending);
+    };
   }, [requestFocus]);
 
   const clearFocus = useCallback(() => {

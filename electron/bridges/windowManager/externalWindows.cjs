@@ -212,79 +212,23 @@ function createExternalWindowApi(ctx) {
     }
     
     function createAppWindowOpenHandler(shell, { backgroundColor, appIcon, getAppIcon }) {
-      const allowedPopupHosts = new Set([
-        // OAuth (PKCE loopback)
-        "accounts.google.com",
-        "login.microsoftonline.com",
-        "login.live.com",
-      ]);
-    
-      const isAllowedInAppPopupUrl = (rawUrl) => {
-        try {
-          const u = new URL(String(rawUrl));
-          if (u.protocol === "https:") {
-            return allowedPopupHosts.has(u.hostname);
-          }
-          if (u.protocol === "http:") {
-            // Allow ONLY the loopback OAuth callback page, and only while an
-            // OAuth flow is actively prepared — the acceptable port matches
-            // whatever oauthBridge just bound for this session.
-            const isLoopback =
-              u.hostname === "127.0.0.1" || u.hostname === "localhost";
-            if (!isLoopback || u.pathname !== "/oauth/callback") return false;
-            const activePort = oauthBridge.getActiveOAuthPort?.();
-            return activePort != null && u.port === String(activePort);
-          }
-          return false;
-        } catch {
-          return false;
-        }
-      };
-    
       return (details) => {
         const targetUrl = details?.url;
         const currentIcon = resolveAppIconFromOptions({ appIcon, getAppIcon });
         if (!targetUrl || typeof targetUrl !== "string" || !/^https?:/i.test(targetUrl)) {
           return { action: "deny" };
         }
-    
-        // Default: open in system browser to reduce remote-content attack surface.
-        if (!isAllowedInAppPopupUrl(targetUrl)) {
-          // Try system browser first, fall back to an in-app BrowserWindow when
-          // the OS has no handler for the URL (see tryOpenExternalWithFallback).
-          tryOpenExternalWithFallback(shell, targetUrl, {
-            backgroundColor,
-            appIcon: currentIcon,
-            getAppIcon,
-          }).catch((err) => {
-            console.warn("[windowManager] tryOpenExternalWithFallback threw:", err?.message || err);
-          });
-          return { action: "deny" };
-        }
-    
-        const size = parseWindowOpenFeatures(details?.features);
-        return {
-          action: "allow",
-          overrideBrowserWindowOptions: {
-            width: size.width || OAUTH_DEFAULT_WIDTH,
-            height: size.height || OAUTH_DEFAULT_HEIGHT,
-            minWidth: 420,
-            minHeight: 560,
-            backgroundColor,
-            icon: currentIcon,
-            autoHideMenuBar: true,
-            menuBarVisible: false,
-            title: "Netcatty Authorization",
-            webPreferences: {
-              contextIsolation: true,
-              nodeIntegration: false,
-              // Sandboxed because this window renders remote content and does not need a preload bridge.
-              sandbox: true,
-          spellcheck: false,
-              v8CacheOptions: V8_CACHE_OPTIONS,
-            },
-          },
-        };
+
+        // Single-window mode: open every external / OAuth URL in the user's
+        // default system browser instead of spawning an extra Electron popup.
+        tryOpenExternalWithFallback(shell, targetUrl, {
+          backgroundColor,
+          appIcon: currentIcon,
+          getAppIcon,
+        }).catch((err) => {
+          console.warn("[windowManager] tryOpenExternalWithFallback threw:", err?.message || err);
+        });
+        return { action: "deny" };
       };
     }
 

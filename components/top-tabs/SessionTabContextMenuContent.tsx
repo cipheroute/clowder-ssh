@@ -30,7 +30,7 @@ export function SessionTabContextMenuContent({
   onCloseSession,
   onCopySession,
   onDuplicateSession,
-  onCopySessionToNewWindow,
+  onCopySessionToNewWindow: _onCopySessionToNewWindow,
   onDetachSession,
   onReconnectSession,
   sessionStatus,
@@ -65,11 +65,6 @@ export function SessionTabContextMenuContent({
       {onDuplicateSession && (
         <ContextMenuItem onClick={() => onDuplicateSession(sessionId)}>
           {t('tabs.duplicateSession')}
-        </ContextMenuItem>
-      )}
-      {onCopySessionToNewWindow && (
-        <ContextMenuItem onClick={() => onCopySessionToNewWindow(sessionId)}>
-          {t('tabs.copyTabToNewWindow')}
         </ContextMenuItem>
       )}
       {onDetachSession && (

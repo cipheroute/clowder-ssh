@@ -1245,6 +1245,9 @@ export const useSessionState = ({
 
   const createSessionFromCloneSource = useCallback((sourceSession: TerminalSession, options?: {
     localShellType?: TerminalSession['shellType'];
+    customName?: string;
+    startupCommand?: string;
+    insertAfterTabId?: string;
   }) => {
     const newSessionId = crypto.randomUUID();
     const newSession = createCopiedTerminalSessionClone(sourceSession, {
@@ -1252,15 +1255,34 @@ export const useSessionState = ({
       localShellType: options?.localShellType,
     });
     delete newSession.workspaceId;
+    if (options?.customName) {
+      newSession.customName = options.customName;
+    }
+    if (options?.startupCommand !== undefined) {
+      newSession.startupCommand = options.startupCommand;
+    }
+    if (sourceSession.reuseConnectionFromSessionId) {
+      newSession.reuseConnectionFromSessionId = sourceSession.reuseConnectionFromSessionId;
+    }
 
     setSessions(prevSessions => {
       if (prevSessions.some(session => session.id === newSessionId)) return prevSessions;
       return [...prevSessions, newSession];
     });
-    setTabOrder(prevTabOrder => [...prevTabOrder, newSessionId]);
+    setTabOrder(prevTabOrder => {
+      if (options?.insertAfterTabId) {
+        const allTabIds = [
+          ...orphanSessions.map(s => s.id),
+          ...workspaces.map(w => w.id),
+          ...logViews.map(lv => lv.id),
+        ];
+        return insertCopiedTabOrderIdOnce(prevTabOrder, options.insertAfterTabId, newSessionId, allTabIds);
+      }
+      return [...prevTabOrder, newSessionId];
+    });
     setActiveTabId(newSessionId);
     return newSessionId;
-  }, [setActiveTabId]);
+  }, [orphanSessions, workspaces, logViews, setActiveTabId]);
 
   // Toggle broadcast mode for a workspace
   const toggleBroadcast = useCallback((workspaceId: string) => {

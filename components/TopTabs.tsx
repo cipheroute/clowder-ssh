@@ -21,6 +21,7 @@ import {
 } from '../application/state/terminalHostTreeStore';
 import type { LogView } from '../application/state/logViewState';
 import { useWindowControls } from '../application/state/useWindowControls';
+import { closeInWindowSettings, useInWindowSettingsOpen } from '../application/state/inWindowSettingsStore';
 import { useSettingsChromeStore } from '../application/state/settingsChromeStore';
 import { useI18n } from '../application/i18n/I18nProvider';
 import { Host, TerminalSession, Workspace } from '../types';
@@ -56,6 +57,48 @@ const dragRegionStyle = { WebkitAppRegion: 'drag' } as React.CSSProperties;
 const dragRegionNoSelect = { WebkitAppRegion: 'drag', userSelect: 'none' } as React.CSSProperties;
 const noDragRegionStyle = { WebkitAppRegion: 'no-drag' } as React.CSSProperties;
 const emptyTabStyle: React.CSSProperties = {};
+
+const TopTabsSettingsButton: React.FC<{ onOpenSettings: () => void }> = memo(({ onOpenSettings }) => {
+  const { t } = useI18n();
+  const isSettingsOpen = useInWindowSettingsOpen();
+
+  const handleClick = useCallback(() => {
+    if (isSettingsOpen) {
+      closeInWindowSettings();
+      return;
+    }
+    onOpenSettings();
+  }, [isSettingsOpen, onOpenSettings]);
+
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label={isSettingsOpen ? t('common.close') : t('topTabs.openSettings')}
+          aria-pressed={isSettingsOpen}
+          data-clowder-settings-button="true"
+          data-state={isSettingsOpen ? 'active' : 'inactive'}
+          className={cn(
+            'h-7 w-7 shrink-0 app-no-drag top-tab-utility-btn',
+            isSettingsOpen && 'bg-background/80 shadow-sm',
+          )}
+          style={{
+            color: isSettingsOpen
+              ? 'var(--top-tabs-fg, hsl(var(--foreground)))'
+              : 'var(--top-tabs-muted, hsl(var(--muted-foreground)))',
+          }}
+          onClick={handleClick}
+        >
+          <Settings size={16} />
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent>{t('topTabs.openSettings')}</TooltipContent>
+    </Tooltip>
+  );
+});
+TopTabsSettingsButton.displayName = 'TopTabsSettingsButton';
 
 export function computeHostTreeTabGutter(hostTreeLayoutWidth: number, toggleRight: number): number {
   return Math.max(0, hostTreeLayoutWidth - toggleRight);
@@ -1236,20 +1279,7 @@ const TopTabsInner: React.FC<TopTabsProps> = ({
             style={{ color: 'var(--top-tabs-muted, hsl(var(--muted-foreground)))' }}
           />
 
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-7 w-7 shrink-0 app-no-drag top-tab-utility-btn"
-                style={{ color: 'var(--top-tabs-muted, hsl(var(--muted-foreground)))' }}
-                onClick={onOpenSettings}
-              >
-                <Settings size={16} />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>{t('topTabs.openSettings')}</TooltipContent>
-          </Tooltip>
+          <TopTabsSettingsButton onOpenSettings={onOpenSettings} />
           {showWindowControls && <WindowControls />}
         </div>
         {/* Small drag shim to the right edge (macOS only – on Windows the close button should touch the edge) */}

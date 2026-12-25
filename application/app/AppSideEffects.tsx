@@ -29,6 +29,7 @@ import {
 import { getNotesSnapshot } from '../state/notesStore';
 import { useVaultAgentBridge } from '../state/useVaultAgentBridge';
 import { useWindowControls } from '../state/useWindowControls';
+import { closeInWindowSettings, isInWindowSettingsOpen } from '../state/inWindowSettingsStore';
 import { useTerminalKeyboardFocus } from '../state/useTerminalKeyboardFocus';
 import { useEditorTabChromeList } from '../state/editorTabStore';
 import {
@@ -1171,6 +1172,7 @@ export function AppSideEffects() {
       logViewIds: logViews.map((logView) => logView.id),
       pluginViewTabIds: pluginViewTabs.map((tab) => tab.id),
       hasOpenDialog: Boolean(topmostDialogClose),
+      hasInWindowSettingsOpen: isInWindowSettingsOpen(),
       closeTabShortcutEnabled: isPrimaryModifierWBinding(closeTabKeyStr, matchesKeyBinding, true),
     });
 
@@ -1190,6 +1192,11 @@ export function AppSideEffects() {
 
     if (intent.kind === 'closeDialog') {
       topmostDialogClose?.click();
+      return;
+    }
+
+    if (intent.kind === 'closeInWindowSettings') {
+      closeInWindowSettings();
       return;
     }
 

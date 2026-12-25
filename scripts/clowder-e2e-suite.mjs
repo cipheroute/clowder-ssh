@@ -1843,8 +1843,8 @@ async function runOrchestrator() {
       assert.ok(apiSurface.srvCount >= 20, `expected >= 20 clowderServer preload methods, got ${apiSurface.srvCount}`);
     });
 
-    // B2: Main window TeamSyncButton (cat button) renders & queues 3-tier wizard focus on click
-    await runCheck("B2. Built dist/index.html renders TeamSyncButton (cat button) & queues Sync->Projects wizard focus", async () => {
+    // B2: Main window TeamSyncButton (cat button) opens in-window Settings directly to Sync->Projects 3-tier wizard
+    await runCheck("B2. Built dist/index.html opens in-window Settings on TeamSyncButton & toggles cleanly", async () => {
       const catCheck = await uiProfile.eval(`
         const waitForSelector = async (sel, maxMs = 15000) => {
           const deadline = Date.now() + maxMs;
@@ -1860,24 +1860,61 @@ async function runOrchestrator() {
         const beforeConfigured = btn.getAttribute("data-configured");
         const beforeState = btn.getAttribute("data-state");
         btn.click();
+        const embeddedRoot = await waitForSelector('[data-in-window-settings="true"]');
+        const wizard = await waitForSelector('[data-sync-setup-wizard="true"]');
+        const closeBtn = embeddedRoot?.querySelector('[data-settings-close="true"]') || null;
+        const tiers = wizard
+          ? Array.from(wizard.querySelectorAll("[data-sync-tier]")).map((el) => el.getAttribute("data-sync-tier"))
+          : [];
+        const openAfterCat = Boolean(embeddedRoot);
+        closeBtn?.click();
         await new Promise((r) => setTimeout(r, 100));
-        const queuedRaw = localStorage.getItem("clowder_pending_settings_focus_v1");
+        const closedAfterX = !document.querySelector('[data-in-window-settings="true"]');
+
+        const gearBtn = document.querySelector('button[data-clowder-settings-button="true"]');
+        gearBtn?.click();
+        const reopenedByGear = Boolean(await waitForSelector('[data-in-window-settings="true"]'));
+        const gearActiveState = gearBtn?.getAttribute("data-state");
+        document.querySelector('[data-tab-id="vault"]')?.click();
+        await new Promise((r) => setTimeout(r, 100));
+        const closedAfterTabClick = !document.querySelector('[data-in-window-settings="true"]');
+
         return {
           found: true,
           beforeConfigured,
           beforeState,
-          queuedFocus: queuedRaw ? JSON.parse(queuedRaw) : null,
+          openAfterCat,
+          hasWizard: Boolean(wizard),
+          tiers,
+          hasCloseBtn: Boolean(closeBtn),
+          closedAfterX,
+          reopenedByGear,
+          gearActiveState,
+          closedAfterTabClick,
         };
       `);
       assert.equal(catCheck.found, true, "TeamSyncButton did not render in built dist/index.html");
       assert.equal(catCheck.beforeConfigured, "false");
       assert.equal(catCheck.beforeState, "idle");
-      assert.equal(catCheck.queuedFocus?.target?.tab, "sync");
-      assert.equal(catCheck.queuedFocus?.target?.syncSubTab, "team");
+      assert.equal(catCheck.openAfterCat, true, "Clicking TeamSyncButton did not open in-window Settings");
+      assert.equal(catCheck.hasWizard, true, "In-window Settings did not jump to 3-tier SyncSetupWizard");
+      assert.deepEqual(catCheck.tiers, ["github_repo", "server", "bucket"], "In-window 3-tier order mismatch");
+      assert.equal(catCheck.hasCloseBtn, true, "In-window Settings Close button missing");
+      assert.equal(catCheck.closedAfterX, true, "In-window Settings Close button did not close Settings");
+      assert.equal(catCheck.reopenedByGear, true, "TopTabs gear button did not open in-window Settings");
+      assert.equal(catCheck.gearActiveState, "active", "TopTabs gear button did not show active state");
+      assert.equal(catCheck.closedAfterTabClick, true, "Clicking active Vaults tab did not close in-window Settings");
     });
 
-    // B3: Settings window renders 3-tier SyncSetupWizard (GitHub #1, VPS SSH #2, Other Clouds #3 collapsed -> expandable)
+    // B3: Standalone #/settings route still renders 3-tier SyncSetupWizard (backward compatibility)
     await runCheck("B3. Settings window renders 3-tier SyncSetupWizard (GitHub #1, VPS SSH #2, Other Clouds #3 collapsed)", async () => {
+      await uiProfile.eval(`
+        localStorage.setItem(
+          "clowder_pending_settings_focus_v1",
+          JSON.stringify({ target: { tab: "sync", syncSubTab: "team", anchorId: "sync-team" }, at: Date.now() }),
+        );
+        return true;
+      `);
       await uiProfile.openWindow("settings", "#/settings");
       const wizardCheck = await uiProfile.eval(
         `

@@ -75,6 +75,7 @@ declare global {
     // Settings window
     openSettingsWindow?(): Promise<boolean>;
     closeSettingsWindow?(): Promise<void>;
+    onOpenSettingsInWindow?(cb: () => void): () => void;
 
     // Cross-window settings sync
     notifySettingsChanged?(payload: { key: string; value: unknown }): void;

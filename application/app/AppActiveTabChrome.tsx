@@ -1,10 +1,12 @@
 import { useEffect, useMemo } from 'react';
 
 import {
+  activeTabStore,
   fromEditorTabId,
   isEditorTabId,
   useActiveTabId,
 } from '../state/activeTabStore';
+import { isInWindowSettingsOpen } from '../state/inWindowSettingsStore';
 import { updateActiveChromeThemeDeps } from '../state/activeChromeThemeSync';
 import { useActiveChromeTheme } from '../state/useActiveChromeTheme';
 import { useAppearanceChromeStore } from '../state/appearanceChromeStore';
@@ -67,7 +69,11 @@ export function AppActiveTabChrome({
 
   useEffect(() => {
     if (!showSftpTab && activeTabId === 'sftp') {
-      setActiveTabId('vault');
+      if (isInWindowSettingsOpen()) {
+        activeTabStore.setActiveTabId('vault', { preserveInWindowSettings: true });
+      } else {
+        setActiveTabId('vault');
+      }
     }
   }, [showSftpTab, activeTabId, setActiveTabId]);
 

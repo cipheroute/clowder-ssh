@@ -1,5 +1,10 @@
 import { useCallback } from "react";
 import { netcattyBridge } from "../../infrastructure/services/netcattyBridge";
+import {
+  closeInWindowSettings,
+  isInWindowSettingsHostMounted,
+  openInWindowSettings,
+} from "./inWindowSettingsStore";
 
 export function subscribeWindowFullscreenChanged(
   cb: (isFullscreen: boolean) => void,
@@ -21,11 +26,19 @@ export const useWindowControls = () => {
   }, []);
 
   const closeSettingsWindow = useCallback(async () => {
+    if (isInWindowSettingsHostMounted()) {
+      closeInWindowSettings();
+      return;
+    }
     const bridge = netcattyBridge.get();
     await bridge?.closeSettingsWindow?.();
   }, []);
 
   const openSettingsWindow = useCallback(async () => {
+    if (isInWindowSettingsHostMounted()) {
+      openInWindowSettings();
+      return true;
+    }
     const bridge = netcattyBridge.get();
     return bridge?.openSettingsWindow?.();
   }, []);

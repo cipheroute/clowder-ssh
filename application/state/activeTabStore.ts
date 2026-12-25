@@ -19,6 +19,8 @@ export const fromEditorTabId = (tabId: string): string => tabId.slice(EDITOR_PRE
 type SetActiveTabOptions = {
   /** When false, keep the previous-tab pointer unchanged (used for close restore). */
   recordPrevious?: boolean;
+  /** When true, do not dismiss an open in-window Settings overlay. */
+  preserveInWindowSettings?: boolean;
 };
 
 class ActiveTabStore {
@@ -26,6 +28,7 @@ class ActiveTabStore {
   private previousActiveTabId: string | null = null;
   private listeners = new Set<Listener>();
   private syncListeners = new Set<SyncListener>();
+  private selectListeners = new Set<SyncListener>();
   private notifyRafId: number | null = null;
 
   getActiveTabId = () => this.activeTabId;
@@ -44,6 +47,9 @@ class ActiveTabStore {
   };
 
   setActiveTabId = (id: string, options?: SetActiveTabOptions) => {
+    if (!options?.preserveInWindowSettings) {
+      this.selectListeners.forEach((listener) => listener(id));
+    }
     if (this.activeTabId !== id) {
       if (options?.recordPrevious !== false) {
         this.previousActiveTabId = this.activeTabId;
@@ -64,6 +70,13 @@ class ActiveTabStore {
   subscribeSync = (listener: SyncListener) => {
     this.syncListeners.add(listener);
     return () => this.syncListeners.delete(listener);
+  };
+
+  subscribeSelect = (listener: SyncListener) => {
+    this.selectListeners.add(listener);
+    return () => {
+      this.selectListeners.delete(listener);
+    };
   };
 }
 

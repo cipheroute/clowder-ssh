@@ -1136,6 +1136,11 @@ function createPreloadApi(ctx) {
   // Settings window
   openSettingsWindow: () => ipcRenderer.invoke("netcatty:settings:open"),
   closeSettingsWindow: () => ipcRenderer.invoke("netcatty:settings:close"),
+  onOpenSettingsInWindow: (callback) => {
+    const handler = () => callback();
+    ipcRenderer.on("netcatty:settings:open-in-window", handler);
+    return () => ipcRenderer.removeListener("netcatty:settings:open-in-window", handler);
+  },
 
   // Cross-window settings sync
   notifySettingsChanged: (payload) => ipcRenderer.send("netcatty:settings:changed", payload),

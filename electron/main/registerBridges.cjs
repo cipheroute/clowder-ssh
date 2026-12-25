@@ -702,10 +702,25 @@ function createBridgeRegistrar(context) {
       }
     });
   
-    // Settings window handler
+    // Settings handler: route into the live main window so no extra window spawns.
     ipcMain.handle("netcatty:settings:open", async (event) => {
       try {
-        await getWindowManager().openSettingsWindow(electronModule, {
+        const wm = getWindowManager();
+        const mainWin = wm.getMainWindow?.();
+        if (mainWin && !mainWin.isDestroyed()) {
+          try {
+            if (mainWin.isMinimized?.()) mainWin.restore();
+            mainWin.show();
+            mainWin.focus();
+          } catch {
+            // ignore
+          }
+          if (mainWin.webContents && !mainWin.webContents.isDestroyed()) {
+            mainWin.webContents.send("netcatty:settings:open-in-window");
+            return true;
+          }
+        }
+        await wm.openSettingsWindow(electronModule, {
           preload,
           devServerUrl: effectiveDevServerUrl,
           isDev,
@@ -716,7 +731,7 @@ function createBridgeRegistrar(context) {
         });
         return true;
       } catch (err) {
-        console.error("[Main] Failed to open settings window:", err);
+        console.error("[Main] Failed to open settings:", err);
         return false;
       }
     });

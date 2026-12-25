@@ -96,6 +96,7 @@ jobs:
           components/cloud-sync/*.test.tsx
           components/settings/SettingsApplicationTab.fork.test.tsx
           infrastructure/services/adapters/GitHubRepoAdapter.test.ts
+          electron/tilingWm.test.cjs
           electron/bridges/autoUpdateBridge.test.cjs
           electron/bridges/clowderServerBridge.test.cjs
           electron/bridges/clowderServer/{account,accountStore,codes,crypto,http,project,sshDeploy}.test.cjs

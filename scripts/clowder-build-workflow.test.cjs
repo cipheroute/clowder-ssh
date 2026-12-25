@@ -106,6 +106,7 @@ test("CI workflow runs ESLint, Clowder unit/component/property suites, and Go ra
   assert.match(clientRuns, /domain\/clowderInvariants\.prop\.test\.ts/);
   assert.match(clientRuns, /electron\/bridges\/githubRepo\/cryptoInvariants\.prop\.test\.cjs/);
   assert.match(clientRuns, /electron\/bridges\/clowderServer\/sshDeployInvariants\.prop\.test\.cjs/);
+  assert.match(clientRuns, /electron\/tilingWm\.test\.cjs/);
   assert.match(clientRuns, /scripts\/clowder-build-workflow\.test\.cjs/);
   assert.match(clientRuns, /scripts\/clowder-release\.test\.cjs/);
 
@@ -192,9 +193,14 @@ test("test job runs Clowder sync suites, workflow guards, and lint on Linux", ()
     "domain/project*.test.ts",
     "domain/teamSync.test.ts",
     "application/syncPayload.test.ts",
-    "application/state/useCloudSync.masterKey.test.ts",
     "application/i18n/locales/*.test.ts",
-    "application/state/*.test.ts",
+    "application/state/autoSync*.test.ts",
+    "application/state/clowder*.test.ts",
+    "application/state/project*.test.ts",
+    "application/state/settingsStateDefaults.test.ts",
+    "application/state/teamSync*.test.ts",
+    "application/state/useCloudSync*.test.ts",
+    "application/state/useUpdateCheck.fork.test.ts",
     "application/state/projects/*.test.ts",
     "application/state/clowderServer/*.test.ts",
     "components/cloud-sync/*.test.tsx",
@@ -203,6 +209,7 @@ test("test job runs Clowder sync suites, workflow guards, and lint on Linux", ()
     "components/ClowderServerAccounts.test.tsx",
     "components/settings/SettingsApplicationTab.fork.test.tsx",
     "components/vault/*.test.tsx",
+    "electron/tilingWm.test.cjs",
     "electron/preload/*.test.cjs",
     "electron/bridges/cloudSyncBridge*.test.cjs",
     "electron/bridges/clowderServerBridge.test.cjs",
@@ -220,6 +227,7 @@ test("test job runs Clowder sync suites, workflow guards, and lint on Linux", ()
     const matches = fs.readdirSync(dir).filter((name) => pattern.test(`${path.dirname(testGlob)}/${name}`));
     assert.ok(matches.length > 0, `${testGlob} must match at least one test file`);
   }
+  assert.equal(runs.includes("application/state/*.test.ts"), false, "test job must not pull unrelated upstream state tests");
   const guard = stepNamed(job, "Workflow and release guards").run;
   for (const guardTest of [
     "scripts/clowder-build-workflow.test.cjs",

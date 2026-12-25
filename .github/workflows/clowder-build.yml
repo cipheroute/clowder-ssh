@@ -128,9 +128,14 @@ jobs:
           domain/project*.test.ts
           domain/teamSync.test.ts
           application/syncPayload.test.ts
-          application/state/useCloudSync.masterKey.test.ts
           application/i18n/locales/*.test.ts
-          application/state/*.test.ts
+          application/state/autoSync*.test.ts
+          application/state/clowder*.test.ts
+          application/state/project*.test.ts
+          application/state/settingsStateDefaults.test.ts
+          application/state/teamSync*.test.ts
+          application/state/useCloudSync*.test.ts
+          application/state/useUpdateCheck.fork.test.ts
           application/state/projects/*.test.ts
           application/state/clowderServer/*.test.ts
           components/cloud-sync/*.test.tsx
@@ -139,6 +144,7 @@ jobs:
           components/ClowderServerAccounts.test.tsx
           components/settings/SettingsApplicationTab.fork.test.tsx
           components/vault/*.test.tsx
+          electron/tilingWm.test.cjs
           electron/preload/*.test.cjs
           electron/bridges/cloudSyncBridge*.test.cjs
           electron/bridges/clowderServerBridge.test.cjs

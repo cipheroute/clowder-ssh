@@ -412,9 +412,7 @@ jobs:
         run: npm run build
 
       - name: Prepare native modules for Linux
-        run: |
-          bash scripts/ensure-node-pty-linux.sh prepare x64
-          bash scripts/ensure-node-pty-linux.sh verify x64
+        run: bash scripts/ensure-node-pty-linux.sh prepare x64
 
       - name: Package AppImage and tar.gz
         env:
@@ -422,6 +420,9 @@ jobs:
           ELECTRON_BUILDER_PUBLISH: never
           NODE_OPTIONS: --disable-warning=DEP0190
         run: npx electron-builder --config electron-builder.config.cjs --linux AppImage tar.gz --x64 --publish never
+
+      - name: Verify packaged native modules for Linux
+        run: bash scripts/ensure-node-pty-linux.sh verify x64
 
       - name: Checksums
         working-directory: release

@@ -325,6 +325,10 @@ test("linux job builds x64 AppImage and tar.gz only when asked", () => {
   assert.match(runs, /bash scripts\/ensure-node-pty-linux\.sh prepare x64/);
   assert.match(runs, /bash scripts\/ensure-node-pty-linux\.sh verify x64/);
   assert.match(runs, /electron-builder --config electron-builder\.config\.cjs --linux AppImage tar\.gz --x64 --publish never/);
+  const prepareIdx = runs.indexOf("bash scripts/ensure-node-pty-linux.sh prepare x64");
+  const packIdx = runs.indexOf("electron-builder --config electron-builder.config.cjs --linux AppImage tar.gz --x64 --publish never");
+  const verifyIdx = runs.indexOf("bash scripts/ensure-node-pty-linux.sh verify x64");
+  assert.ok(prepareIdx < packIdx && packIdx < verifyIdx, "linux verify must run after electron-builder creates release/linux-unpacked");
   assert.match(source, /fetch:mosh -- --platform=linux --arch=x64/);
   assert.match(source, /fetch:et -- --platform=linux --arch=x64/);
   assert.match(source, /retention-days: 30/);

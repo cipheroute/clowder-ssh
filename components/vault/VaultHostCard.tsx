@@ -234,12 +234,12 @@ export const VaultHostCard: React.FC<VaultHostCardProps> = ({
             "vault-drop-indicator-row group cursor-pointer relative",
             viewMode === "grid"
               ? cn(
-                "soft-card elevate rounded-xl h-[68px] px-3 py-2 will-change-transform transition-[opacity,box-shadow,border-color,background-color] duration-150",
+                "soft-card elevate rounded-xl h-[68px] px-3 py-2 will-change-transform transition-[transform,opacity,box-shadow,border-color,background-color] duration-200 active:scale-[0.985]",
                 draggingHostIds?.has(host.id) && "opacity-45",
                 hostCardFocusClassName(viewMode, isFocusSelected),
               )
               : cn(
-                "h-14 px-2 py-2 rounded-lg transition-colors",
+                "h-14 px-2 py-2 rounded-lg transition-all duration-150 active:scale-[0.99]",
                 isFocusSelected
                   ? hostCardFocusClassName("list", true)
                   : "hover:bg-secondary/60",

@@ -45,7 +45,7 @@ const InWindowSettingsContent: React.FC = () => {
     <div
       ref={containerRef}
       tabIndex={-1}
-      className="clowder-settings-enter absolute inset-0 z-[45] flex flex-col min-h-0 bg-background focus:outline-none"
+      className="absolute inset-0 z-[45] flex flex-col min-h-0 bg-background focus:outline-none"
       data-in-window-settings-layer="true"
     >
       <LazyLoadBoundary name="Settings" resetKey="in-window-settings">

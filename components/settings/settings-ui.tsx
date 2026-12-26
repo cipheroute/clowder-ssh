@@ -268,7 +268,7 @@ export const SettingsTabContent: React.FC<{
       data-settings-scroll-pane
       className="h-full overflow-y-auto overflow-x-hidden"
     >
-      <div className="p-4 sm:p-6 space-y-5 sm:space-y-6">{children}</div>
+      <div className="clowder-tab-enter p-4 sm:p-6 space-y-5 sm:space-y-6">{children}</div>
     </div>
   </TabsContent>
 );

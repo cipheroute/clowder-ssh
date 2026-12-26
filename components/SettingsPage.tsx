@@ -549,7 +549,7 @@ const SettingsPageContent: React.FC<{
         <div
             className={
                 embedded
-                    ? "settings-window h-full flex flex-col bg-background text-foreground font-sans border-t border-border"
+                    ? "settings-window clowder-settings-enter h-full flex flex-col bg-background text-foreground font-sans border-t border-border"
                     : getSettingsWindowClassName(isMac)
             }
             data-in-window-settings={embedded ? "true" : undefined}

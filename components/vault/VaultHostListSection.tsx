@@ -587,6 +587,10 @@ export function VaultHostListSection({ ctx }: { ctx: VaultHostListSectionContext
               }}
             />
           )}
+          <div
+            key={`${viewMode}:${selectedGroupPath ?? "__root__"}`}
+            className="clowder-view-enter space-y-3"
+          >
                 {viewMode !== "tree" && (
                   <section className="space-y-2 pt-2">
                     <div className="flex items-center gap-2 text-sm font-semibold">
@@ -1028,5 +1032,6 @@ export function VaultHostListSection({ ctx }: { ctx: VaultHostListSectionContext
                   )}
                 </section>
                 )}
+          </div>
         </div>;
 }

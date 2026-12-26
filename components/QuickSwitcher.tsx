@@ -542,7 +542,7 @@ const QuickSwitcherInner: React.FC<QuickSwitcherProps> = ({
     >
       <div
         ref={containerRef}
-        className="w-full max-w-2xl mx-4 bg-background border border-border rounded-xl shadow-2xl overflow-hidden max-h-[520px] flex flex-col"
+        className="clowder-palette-enter w-full max-w-2xl mx-4 bg-background border border-border rounded-xl shadow-2xl overflow-hidden max-h-[520px] flex flex-col"
         style={{ pointerEvents: "auto" }}
         onMouseMove={(event) => handlePointerHover(event.movementX, event.movementY)}
       >

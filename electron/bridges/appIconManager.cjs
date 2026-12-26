@@ -15,7 +15,6 @@ const VALID_VARIANTS = new Set([
   "white-emerald",
   "white-amber",
   "white-violet",
-  "rainbow",
 ]);
 
 const DEFAULT_VARIANT = "original";

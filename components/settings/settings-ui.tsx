@@ -27,7 +27,7 @@ export const Toggle: React.FC<ToggleProps> = ({ checked, onChange, disabled, ari
   >
     <span
       className={cn(
-        "pointer-events-none block h-4 w-4 rounded-full bg-background shadow-lg ring-0 transition-transform",
+        "pointer-events-none block h-4 w-4 rounded-full bg-background shadow-lg ring-0 transition-transform duration-150 ease-[cubic-bezier(0.16,1,0.3,1)]",
         checked ? "translate-x-4" : "translate-x-0",
       )}
     />
@@ -82,7 +82,7 @@ export const Select: React.FC<SelectProps> = ({
           <SelectPrimitive.ScrollUpButton className="flex cursor-default items-center justify-center py-1">
             <ChevronUp className="h-4 w-4" />
           </SelectPrimitive.ScrollUpButton>
-          <SelectPrimitive.Viewport className="p-1">
+          <SelectPrimitive.Viewport className="p-1 clowder-select-enter">
             {options.map((opt) => (
               <SelectPrimitive.Item
                 key={opt.value}

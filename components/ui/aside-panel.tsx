@@ -346,7 +346,7 @@ export const AsidePanel: React.FC<AsidePanelProps> = ({
         <div className={cn(
             layout === 'inline'
                 ? "relative split-panel-enter shrink-0 h-full min-h-0 max-w-full border-l border-border/60 bg-background flex flex-col app-no-drag overflow-hidden shadow-[-16px_0_32px_hsl(var(--foreground)/0.08)]"
-                : "absolute right-0 top-0 bottom-0 max-w-full border-l border-border/60 bg-background z-30 flex flex-col app-no-drag overflow-hidden",
+                : "absolute right-0 top-0 bottom-0 clowder-aside-overlay-enter max-w-full border-l border-border/60 bg-background z-30 flex flex-col app-no-drag overflow-hidden shadow-[-16px_0_32px_hsl(var(--foreground)/0.14)]",
             layout === 'overlay' && !usesPixelWidth && width,
             isResizing && 'transition-none',
             className,

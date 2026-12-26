@@ -621,7 +621,7 @@ const SftpViewInner: React.FC<SftpViewProps> = ({
         ref={rootRef}
         className={cn(
           "absolute inset-0 min-h-0 flex flex-col bg-background",
-          isActive ? "z-20" : "",
+          isActive ? "z-20 clowder-surface-enter" : "",
         )}
         style={containerStyle}
       >

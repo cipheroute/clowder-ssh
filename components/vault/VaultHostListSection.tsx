@@ -464,7 +464,7 @@ export function VaultHostListSection({ ctx }: { ctx: VaultHostListSectionContext
           className={cn(
             "relative flex-1 overflow-auto px-4 pb-4 [&>:not([data-vault-marquee])~:not([data-vault-marquee])]:mt-3",
             viewMode === "tree" ? "pt-1.5" : "pt-0",
-            !isHostsSectionActive && "hidden",
+            isHostsSectionActive ? "clowder-section-enter" : "hidden",
             marqueeRect && "select-none",
           )}
           data-section="vault-host-list"

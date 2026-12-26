@@ -992,9 +992,13 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
             className="flex-1 min-w-0 flex flex-col min-h-0 relative"
             data-section="vault-main"
           >
-            {pluginVault?.selected && <PluginVaultPage key={pluginVault.selected.key} model={pluginVault} />}
+            {pluginVault?.selected && (
+              <div key={pluginVault.selected.key} className="clowder-section-enter flex min-h-0 min-w-0 flex-1 flex-col">
+                <PluginVaultPage model={pluginVault} />
+              </div>
+            )}
             <VaultPageHeader
-              className={cn(!isHostsSectionActive && "hidden")}
+              className={cn(isHostsSectionActive ? "clowder-surface-enter" : "hidden")}
               dataSection="vault-hosts-header"
             >
               <VaultHeaderSearch
@@ -1274,7 +1278,7 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
             </VaultPageHeader>
 
             {isMultiSelectMode && isHostsSectionActive && (
-              <div className="px-4 py-1.5 bg-background border-b border-border/40 flex items-center gap-2">
+              <div className="clowder-bar-enter px-4 py-1.5 bg-background border-b border-border/40 flex items-center gap-2">
                 <span className="flex h-7 items-center text-xs leading-4 text-muted-foreground">
                   {t("vault.hosts.selectedSummary", {
                     hosts: selectedHostIds.size,
@@ -1482,7 +1486,7 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
             {currentSection === "snippets" && (
               <LazyLoadBoundary name="Snippets" resetKey="snippets">
                 <Suspense fallback={<VaultSectionLoading />}>
-                  <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+                  <div className="clowder-section-enter flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
                     <SnippetsManager
                       snippets={snippets}
                       packages={snippetPackages}
@@ -1523,7 +1527,7 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
             <div
               className={cn(
                 "min-h-0 flex-1",
-                currentSection !== "notes" && "hidden",
+                currentSection === "notes" ? "clowder-section-enter" : "hidden",
               )}
               data-section="vault-notes-retained"
             >
@@ -1539,6 +1543,7 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
             {currentSection === "keys" && (
               <LazyLoadBoundary name="Keychain" resetKey="keys">
                 <Suspense fallback={<VaultSectionLoading />}>
+                  <div className="clowder-section-enter flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
                   <KeychainManager
                     keys={keys}
                     identities={identities}
@@ -1589,12 +1594,14 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
                       )
                     }
                   />
+                  </div>
                 </Suspense>
               </LazyLoadBoundary>
             )}
             {currentSection === "proxies" && (
               <LazyLoadBoundary name="Proxy profiles" resetKey="proxies">
                 <Suspense fallback={<VaultSectionLoading />}>
+                  <div className="clowder-section-enter flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
                   <ProxyProfilesManager
                     proxyProfiles={proxyProfiles}
                     hosts={hosts}
@@ -1604,6 +1611,7 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
                     onUpdateHosts={onUpdateHosts}
                     onUpdateGroupConfigs={onUpdateGroupConfigs}
                   />
+                  </div>
                 </Suspense>
               </LazyLoadBoundary>
             )}
@@ -1613,6 +1621,7 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
                 resetKey="port-forwarding"
               >
                 <Suspense fallback={<VaultSectionLoading />}>
+                  <div className="clowder-section-enter flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
                   <PortForwarding
                     hosts={hosts}
                     keys={keys}
@@ -1630,12 +1639,18 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
                     }
                     terminalSettings={terminalSettings}
                   />
+                  </div>
                 </Suspense>
               </LazyLoadBoundary>
             )}
             {/* Mount KnownHostsManager lazily on first visit, then keep hidden with CSS */}
             {hasMountedKnownHosts ? (
-              <div style={{ display: currentSection === "knownhosts" ? "contents" : "none" }}>
+              <div
+                className={cn(
+                  "min-h-0 min-w-0 flex-1 flex flex-col overflow-hidden",
+                  currentSection === "knownhosts" ? "clowder-section-enter" : "hidden",
+                )}
+              >
                 <Suspense fallback={<VaultSectionLoading />}>
                   {knownHostsManagerElement}
                 </Suspense>
@@ -1648,11 +1663,13 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
                 resetKey="connection-logs"
               >
                 <Suspense fallback={<VaultSectionLoading />}>
+                  <div className="clowder-section-enter flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
                   <VaultConnectionLogsSection
                     ConnectionLogsManager={LazyConnectionLogsManager}
                     hosts={hosts}
                     onOpenLogView={onOpenLogView}
                   />
+                  </div>
                 </Suspense>
               </LazyLoadBoundary>
             )}

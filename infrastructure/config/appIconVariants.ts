@@ -18,7 +18,6 @@ export const APP_ICON_VARIANT_ASSET_PATH: Record<AppIconVariant, string> = {
   'white-emerald': '/icons/variants/white-emerald.png',
   'white-amber': '/icons/variants/white-amber.png',
   'white-violet': '/icons/variants/white-violet.png',
-  rainbow: '/icons/variants/rainbow.png',
 };
 
 export const APP_ICON_VARIANT_I18N_KEY: Record<AppIconVariant, string> = {
@@ -33,11 +32,10 @@ export const APP_ICON_VARIANT_I18N_KEY: Record<AppIconVariant, string> = {
   'white-emerald': 'settings.appearance.appIcon.whiteEmerald',
   'white-amber': 'settings.appearance.appIcon.whiteAmber',
   'white-violet': 'settings.appearance.appIcon.whiteViolet',
-  rainbow: 'settings.appearance.appIcon.rainbow',
 };
 
 export const APP_ICON_VARIANT_GROUPS: Array<{
-  id: 'classic' | 'white' | 'special';
+  id: 'classic' | 'white';
   labelKey: string;
   variants: AppIconVariant[];
 }> = [
@@ -50,10 +48,5 @@ export const APP_ICON_VARIANT_GROUPS: Array<{
     id: 'white',
     labelKey: 'settings.appearance.appIcon.group.white',
     variants: ['white-navy', 'white-sky', 'white-rose', 'white-emerald', 'white-amber', 'white-violet'],
-  },
-  {
-    id: 'special',
-    labelKey: 'settings.appearance.appIcon.group.special',
-    variants: ['rainbow'],
   },
 ];

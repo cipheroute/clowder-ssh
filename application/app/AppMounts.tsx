@@ -50,7 +50,7 @@ export const VaultViewContainer: React.FC<{
 
   return (
     <div
-      className={cn("absolute inset-0", isActive ? "z-20" : "")}
+      className={cn("absolute inset-0", isActive ? "z-20 clowder-surface-enter" : "")}
       data-inactive-app-surface={isActive ? undefined : "true"}
       data-app-surface-transition-suppressed={shouldSuppressTransition ? "true" : undefined}
       style={{ ...appThemeStyle, ...containerStyle }}
@@ -96,7 +96,7 @@ export const LogViewWrapper: React.FC<LogViewWrapperProps> = ({ logView, default
 
   return (
     <div
-      className={cn("absolute inset-0", isVisible ? "z-20" : "")}
+      className={cn("absolute inset-0", isVisible ? "z-20 clowder-surface-enter" : "")}
       data-inactive-app-surface={isVisible ? undefined : "true"}
       style={containerStyle}
     >

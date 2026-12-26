@@ -26,7 +26,7 @@ from PIL import Image
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 SRC = os.path.join(ROOT, "docs", "clowder", "design", "logo", "clowder-logo-2048.png")
 VARIANTS = ["original", "bright", "dark", "colorful", "high-contrast", "white-navy", "white-sky",
-            "white-rose", "white-emerald", "white-amber", "white-violet", "rainbow"]
+            "white-rose", "white-emerald", "white-amber", "white-violet"]
 
 
 def path(*parts):

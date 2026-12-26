@@ -10,7 +10,6 @@ export const APP_ICON_VARIANTS = [
   'white-emerald',
   'white-amber',
   'white-violet',
-  'rainbow',
 ] as const;
 
 export type AppIconVariant = (typeof APP_ICON_VARIANTS)[number];

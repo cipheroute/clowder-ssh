@@ -143,9 +143,9 @@ export type ClowderServerProjectRole = 'owner' | 'editor' | 'viewer';
 export interface ClowderProject {
   id: ClowderProjectId;
   uid: ClowderProjectId;
-  type: ClowderProjectType;
+  type: 'bucket';
   /** Optional provider kind mirror (matches `type`). */
-  kind?: ProjectSyncProviderKind;
+  kind?: 'bucket';
   /** Shown name; a pull takes it from `clowderMeta.projectName`. */
   name: string;
   /** `netcatty-team-vault.json` | `clowder-project-<uid>.json`. */
@@ -195,8 +195,8 @@ export type ClowderSyncProject = ClowderProject | ClowderServerProject | GitHubP
 
 /** Resolve the provider kind of any synced project record. */
 export function getClowderProjectProviderKind(project: ClowderSyncProject): ProjectSyncProviderKind {
-  if (project.type === 'github_repo' || project.kind === 'github_repo') return 'github_repo';
-  if (project.type === 'server' || project.kind === 'server') return 'server';
+  if (project.type === 'github_repo') return 'github_repo';
+  if (project.type === 'server') return 'server';
   return 'bucket';
 }
 

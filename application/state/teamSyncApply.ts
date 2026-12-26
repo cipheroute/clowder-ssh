@@ -15,9 +15,25 @@
  * vault keeps it. Remote team items were already stripped of device-bound
  * ciphertext by the team round before they reached this result.
  */
-import type { Host } from '../../domain/models';
+import type { Host, PortForwardingRule, SftpBookmark } from '../../domain/models';
+import {
+  assertNoForbiddenAISecrets,
+  type ProjectAIRules,
+  type ProjectSftpBookmark,
+} from '../../domain/projectCategories';
+import { sanitizeProjectAiRules } from '../../domain/projectSyncScope';
 import { retainLocalHostLastConnectedAt, type SyncPayload } from '../../domain/sync';
-import type { TeamSyncApplyResult } from '../../domain/teamSync';
+import type { TeamSyncApplyResult, TeamSyncLocalData } from '../../domain/teamSync';
+import {
+  STORAGE_KEY_AI_COMMAND_BLOCKLIST,
+  STORAGE_KEY_AI_HOST_PERMISSIONS,
+  STORAGE_KEY_AI_QUICK_MESSAGES,
+  STORAGE_KEY_PORT_FORWARDING,
+  STORAGE_KEY_SFTP_GLOBAL_BOOKMARKS,
+} from '../../infrastructure/config/storageKeys';
+import { localStorageAdapter } from '../../infrastructure/persistence/localStorageAdapter';
+import { sanitizeQuickMessages } from '../../infrastructure/ai/quickMessages';
+import { readCommandBlocklistSetting } from './commandBlocklistSettings';
 import { applyProtectedSyncPayload } from '../localVaultBackups';
 // Fork (clowder projects): one vault replace lock and compare-and-set (3.23).
 import type { TeamSyncApplyContext } from './teamSyncRound';
@@ -27,6 +43,10 @@ export interface TeamSyncApplyDependencies {
   /** Full local payload for the protective backup taken before applying. */
   buildPreApplyPayload: () => SyncPayload | Promise<SyncPayload>;
   importVaultData: (data: string) => void | Promise<void>;
+  /** Optional port-forwarding importer (tears down removed/changed active tunnels). */
+  importPortForwardingRules?: (rules: PortForwardingRule[]) => void;
+  /** Optional callback after sanitized AI/SFTP settings have been applied. */
+  onSettingsApplied?: () => void;
   /** Hosts currently loaded in this window (host import bookkeeping). */
   currentHosts: Host[];
   translateProtectiveBackupFailure: (message: string) => string;
@@ -51,15 +71,89 @@ const defaultImplementation: TeamSyncApplyImplementation = {
 };
 
 /**
- * The vault import object for a team result: the same collections and host
- * bookkeeping as a personal cloud apply (this device's Recently Connected
- * timestamps are kept), but no credential stripping.
+ * Read ONLY allowlisted AI safety rule fields (`commandBlocklist`,
+ * `quickMessages`, `hostPermissions`) from localStorage. Never reads
+ * `providers`, API keys, tokens, `webSearchConfig`, or `externalAgents`.
+ */
+export function readLocalSafeAiRulesSettings(): SyncPayload['settings'] | undefined {
+  if (typeof globalThis.localStorage === 'undefined') return undefined;
+  const ai: Record<string, unknown> = {};
+  const storedBlocklist = localStorageAdapter.read<string[]>(STORAGE_KEY_AI_COMMAND_BLOCKLIST);
+  if (Array.isArray(storedBlocklist)) {
+    ai.commandBlocklist = readCommandBlocklistSetting();
+  }
+  const quickMessages = localStorageAdapter.read<unknown>(STORAGE_KEY_AI_QUICK_MESSAGES);
+  if (Array.isArray(quickMessages)) {
+    ai.quickMessages = sanitizeQuickMessages(quickMessages);
+  }
+  const hostPermissions = localStorageAdapter.read<unknown>(STORAGE_KEY_AI_HOST_PERMISSIONS);
+  if (Array.isArray(hostPermissions)) {
+    ai.hostPermissions = hostPermissions;
+  }
+  const sanitized = sanitizeProjectAiRules(ai);
+  if (Object.keys(sanitized).length === 0) return undefined;
+  assertNoForbiddenAISecrets(sanitized);
+  return { ai: sanitized as NonNullable<SyncPayload['settings']>['ai'] };
+}
+
+/**
+ * Shared builder for `TeamSyncLocalData` used by both `AppSideEffects` and
+ * `SettingsSyncTab` / `ProjectsTab` so all 5 extended categories (`notes`,
+ * `portForwardingRules`, `knownHosts`, `sftpBookmarks`, `aiRules` / sanitized
+ * `settings.ai`) are wired consistently without ever reading AI API keys.
+ */
+export function buildTeamSyncLocalData<T extends TeamSyncLocalData>(
+  base: T,
+  extras?: {
+    portForwardingRules?: PortForwardingRule[];
+    sftpBookmarks?: ProjectSftpBookmark[];
+    aiRules?: ProjectAIRules;
+    settings?: SyncPayload['settings'];
+  },
+): T {
+  const portForwardingRules = extras?.portForwardingRules
+    ?? base.portForwardingRules
+    ?? (typeof globalThis.localStorage !== 'undefined'
+      ? (localStorageAdapter.read<PortForwardingRule[]>(STORAGE_KEY_PORT_FORWARDING) ?? undefined)
+      : undefined);
+  const sftpBookmarks = extras?.sftpBookmarks
+    ?? base.sftpBookmarks
+    ?? (typeof globalThis.localStorage !== 'undefined'
+      ? ((localStorageAdapter.read<SftpBookmark[]>(STORAGE_KEY_SFTP_GLOBAL_BOOKMARKS) ?? undefined) as ProjectSftpBookmark[] | undefined)
+      : undefined);
+  const aiRules = extras?.aiRules ?? base.aiRules;
+  const rawSettings = extras?.settings ?? base.settings;
+  let settings: SyncPayload['settings'] | undefined;
+  if (rawSettings?.ai) {
+    const sanitizedAi = sanitizeProjectAiRules(rawSettings.ai);
+    if (Object.keys(sanitizedAi).length > 0) {
+      assertNoForbiddenAISecrets(sanitizedAi);
+      settings = { ai: sanitizedAi as NonNullable<SyncPayload['settings']>['ai'] };
+    }
+  } else {
+    settings = readLocalSafeAiRulesSettings();
+  }
+  return {
+    ...base,
+    ...(portForwardingRules !== undefined ? { portForwardingRules } : {}),
+    ...(sftpBookmarks !== undefined ? { sftpBookmarks } : {}),
+    ...(aiRules !== undefined ? { aiRules } : {}),
+    ...(settings !== undefined ? { settings } : {}),
+  };
+}
+
+/**
+ * The vault import object for a team result: preserves legacy 8-field shape
+ * when no extended categories are present (G1), and forwards enabled v2
+ * categories (`notes`, `noteGroups`, `portForwardingRules`, `knownHosts`,
+ * `sftpBookmarks`, `aiRules`, and allowlisted `settings.ai`) with hard
+ * secret-stripping so AI API keys/providers can never enter the import.
  */
 export function buildTeamVaultImport(
   result: TeamSyncApplyResult,
   currentHosts: Host[] | undefined,
 ): TeamSyncApplyResult {
-  return {
+  const payload: TeamSyncApplyResult = {
     hosts: retainLocalHostLastConnectedAt(result.hosts, currentHosts) ?? result.hosts,
     keys: result.keys,
     identities: result.identities,
@@ -69,6 +163,26 @@ export function buildTeamVaultImport(
     snippetPackages: result.snippetPackages,
     groupConfigs: result.groupConfigs,
   };
+  if (result.notes !== undefined) payload.notes = result.notes;
+  if (result.noteGroups !== undefined) payload.noteGroups = result.noteGroups;
+  if (result.portForwardingRules !== undefined) payload.portForwardingRules = result.portForwardingRules;
+  if (result.knownHosts !== undefined) payload.knownHosts = result.knownHosts;
+  if (result.sftpBookmarks !== undefined) payload.sftpBookmarks = result.sftpBookmarks;
+  if (result.aiRules !== undefined) {
+    const sanitized = sanitizeProjectAiRules(result.aiRules);
+    if (Object.keys(sanitized).length > 0) {
+      assertNoForbiddenAISecrets(sanitized);
+      payload.aiRules = sanitized as unknown as ProjectAIRules;
+    }
+  }
+  if (result.settings?.ai !== undefined) {
+    const sanitizedAi = sanitizeProjectAiRules(result.settings.ai);
+    if (Object.keys(sanitizedAi).length > 0) {
+      assertNoForbiddenAISecrets(sanitizedAi);
+      payload.settings = { ai: sanitizedAi };
+    }
+  }
+  return payload;
 }
 
 export function applyTeamSyncResult(
@@ -92,16 +206,21 @@ export function applyTeamSyncResult(
       // «Перед переходом на проекты» is in the personal queue instead.
       backupReason: context?.backupReason ?? 'before_team_sync',
       ...(context?.backupScope && !context.backupReason ? { backupScope: context.backupScope } : {}),
-      applyPayload: () => {
+      applyPayload: async () => {
         if (context?.compareAndSet && !context.compareAndSet.isUnchanged()) {
           stale = true;
-          return Promise.resolve();
+          return;
         }
         // Fork (clowder projects, A2e, 3.22): a personal apply after this one waits until the window shows it.
         noteVaultReplaceStarted();
-        return Promise.resolve(dependencies.importVaultData(
-          JSON.stringify(buildTeamVaultImport(result, dependencies.currentHosts)),
-        ));
+        const built = buildTeamVaultImport(result, dependencies.currentHosts);
+        await Promise.resolve(dependencies.importVaultData(JSON.stringify(built)));
+        if (built.portForwardingRules !== undefined && dependencies.importPortForwardingRules) {
+          dependencies.importPortForwardingRules(built.portForwardingRules);
+        }
+        if (built.aiRules !== undefined || built.settings?.ai !== undefined || built.sftpBookmarks !== undefined) {
+          dependencies.onSettingsApplied?.();
+        }
       },
       translateProtectiveBackupFailure: dependencies.translateProtectiveBackupFailure,
     });

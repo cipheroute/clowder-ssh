@@ -151,6 +151,9 @@ coverage
 # Dev-only electron-updater test config (not for production)
 /dev-app-update.yml
 
+# Build-time GitHub OAuth client ID override written by CI before packaging
+/electron/bridges/githubRepo/oauthClientConfig.json
+
 # Test suite (local only, not committed)
 /tests/
 /vitest.config.ts

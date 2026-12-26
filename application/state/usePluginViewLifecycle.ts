@@ -8,6 +8,7 @@ import {
 } from './pluginKeybindings';
 import { PLUGIN_THEME_TOKEN_NAMES } from './pluginContributionEnvironment';
 import { useActiveTabId } from './activeTabStore';
+import { isInWindowSettingsOpen, useInWindowSettingsOpen } from './inWindowSettingsStore';
 import {
   pluginViewTabStore,
   resolvePluginViewRequest,
@@ -56,6 +57,7 @@ export function usePluginViewLifecycle({
 }) {
   const [requested, setRequested] = useState<OpenPluginViewDetail | null>(null);
   const activeTabId = useActiveTabId();
+  const isSettingsOpen = useInWindowSettingsOpen();
   const pluginViewTabs = usePluginViewTabs();
   const activePluginTab = pluginViewTabs.find((tab) => tab.id === activeTabId) ?? null;
   const effectiveRequested = resolvePluginViewRequest(requested, activePluginTab);
@@ -80,6 +82,7 @@ export function usePluginViewLifecycle({
   const lifecycleRef = useRef(new PluginViewLifecycleController<HostedPluginViewState>());
   const closeViewRef = useRef(closeView);
   const mountRef = useRef<HTMLDivElement>(null);
+  const hiddenForSettingsIdRef = useRef<string | null>(null);
   const resolvedActiveView = useMemo(() => viewContributions.snapshot.plugins
     .flatMap((plugin) => plugin.views.map((view) => ({ plugin, view })))
     .find(({ view }) => view.id === effectiveRequested?.viewId && view.visible) ?? null,
@@ -139,6 +142,7 @@ export function usePluginViewLifecycle({
       .sort((left, right) => `${left.command}:${left.key}`.localeCompare(`${right.command}:${right.key}`));
     const platformKey = resolvePluginShortcutPlatform(navigator.platform);
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isInWindowSettingsOpen()) return;
       if (event.defaultPrevented || event.isComposing || isPluginShortcutEditableEvent(event)) return;
       const pressed = normalizePluginKeyboardEvent(event);
       if (!pressed) return;
@@ -226,7 +230,7 @@ export function usePluginViewLifecycle({
   }, [activeViewId, closeView, effectiveRequested?.viewId, hideOrClose, instance, viewScopeId]);
 
   useEffect(() => {
-    if (!activeViewId || !retainedViewKey || !mountRef.current || instance) return;
+    if (!activeViewId || !retainedViewKey || !mountRef.current || instance || isSettingsOpen) return;
     let cancelled = false;
     const openingTabId = activePluginTab?.id;
     const openingToken = lifecycleRef.current.beginOpen({
@@ -246,7 +250,12 @@ export function usePluginViewLifecycle({
       if (opened) {
         try {
           await setViewBounds(opened.id, nextBounds);
-          await setViewVisibility(opened.id, true);
+          if (isInWindowSettingsOpen()) {
+            hiddenForSettingsIdRef.current = opened.id;
+            await setViewVisibility(opened.id, false);
+          } else {
+            await setViewVisibility(opened.id, true);
+          }
         } catch {
           try { await closeView(opened.id); } catch { /* best-effort cleanup after restore failure */ }
           opened = null;
@@ -266,6 +275,10 @@ export function usePluginViewLifecycle({
           retainContextWhenHidden: activeView.view.retainContextWhenHidden === true,
           ...(activePluginTab ? { tabId: activePluginTab.id } : {}),
         };
+        if (isInWindowSettingsOpen()) {
+          hiddenForSettingsIdRef.current = opened.id;
+          await setViewVisibility(opened.id, false).catch(() => {});
+        }
       }
       if (lifecycleRef.current.consumeHostClose(opened.id)) {
         throw new Error('Plugin view closed while its open response was in flight');
@@ -300,6 +313,7 @@ export function usePluginViewLifecycle({
     effectiveRequested?.context,
     hideOrClose,
     instance,
+    isSettingsOpen,
     openView,
     retainedViewKey,
     setViewBounds,
@@ -307,8 +321,34 @@ export function usePluginViewLifecycle({
     viewScopeId,
   ]);
 
+  // Native WebContentsView child views always composite above DOM layers
+  // regardless of z-index; hide the active view while In-Window Settings is open.
   useEffect(() => {
-    if (!instance || !mountRef.current) return;
+    if (!instance) {
+      hiddenForSettingsIdRef.current = null;
+      return;
+    }
+    if (isSettingsOpen) {
+      hiddenForSettingsIdRef.current = instance.id;
+      void setViewVisibility(instance.id, false).catch(() => {});
+      return;
+    }
+    if (hiddenForSettingsIdRef.current !== instance.id) return;
+    hiddenForSettingsIdRef.current = null;
+    const bounds = mountRef.current?.getBoundingClientRect();
+    if (bounds) {
+      void setViewBounds(instance.id, {
+        x: Math.round(bounds.x),
+        y: Math.round(bounds.y),
+        width: Math.max(1, Math.round(bounds.width)),
+        height: Math.max(1, Math.round(bounds.height)),
+      }).catch(() => {});
+    }
+    void setViewVisibility(instance.id, true).catch(() => {});
+  }, [instance, isSettingsOpen, setViewBounds, setViewVisibility]);
+
+  useEffect(() => {
+    if (!instance || !mountRef.current || isSettingsOpen) return;
     const update = () => {
       const bounds = mountRef.current?.getBoundingClientRect();
       if (!bounds) return;
@@ -327,7 +367,7 @@ export function usePluginViewLifecycle({
       observer.disconnect();
       window.removeEventListener('resize', update);
     };
-  }, [instance, setViewBounds]);
+  }, [instance, isSettingsOpen, setViewBounds]);
 
   useEffect(() => {
     if (!contributions.available) return;

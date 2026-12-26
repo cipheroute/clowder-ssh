@@ -291,7 +291,7 @@ const richVaultArb = (options: { includeNestedOtherProject?: boolean; includeHos
         type: 'ED25519',
         source: 'generated',
         category: 'key',
-        created: '2026-01-01',
+        created: Date.UTC(2026, 0, 1),
         order: 9,
       },
       {
@@ -301,7 +301,7 @@ const richVaultArb = (options: { includeNestedOtherProject?: boolean; includeHos
         type: 'ED25519',
         source: 'generated',
         category: 'key',
-        created: '2026-01-01',
+        created: Date.UTC(2026, 0, 1),
       },
     ];
     personalCanaries.push('key-pers-unref', `PRIVKEY-PERS-${r.secretSuffixes[0]}`);
@@ -314,7 +314,7 @@ const richVaultArb = (options: { includeNestedOtherProject?: boolean; includeHos
         username: 'personal-root',
         authMethod: 'password',
         password: `PASS-PERS-${r.secretSuffixes[2]}`,
-        createdAt: 1,
+        created: 1,
         order: 3,
       },
     ];
@@ -1040,7 +1040,7 @@ test('P2a (500 trials): filterDeletionsForEnabledCategories & planProjectCategor
         }
 
         // 4. preserveDisabledCategoriesForBucketUpload carries remote data & strips disabled deletions
-        const outgoingBucket = {
+        const outgoingBucket: Parameters<typeof preserveDisabledCategoriesForBucketUpload>[0] = {
           hosts: P3_HOSTS.filter((h) => h.group?.startsWith(TARGET_GROUP)).map((h) => ({ ...h })),
           keys: [],
           snippets: localSlice.snippets ?? [],
@@ -1056,13 +1056,13 @@ test('P2a (500 trials): filterDeletionsForEnabledCategories & planProjectCategor
             changeSummary: { hasLocalChanges: true, hasRemoteChanges: false, hasConflicts: false, byEntity: {}, conflicts: [] },
           },
         };
-        const remoteBucket = {
+        const remoteBucket: NonNullable<Parameters<typeof preserveDisabledCategoriesForBucketUpload>[1]> = {
           hosts: P3_HOSTS.filter((h) => h.group?.startsWith(TARGET_GROUP)).map((h) => ({
             ...h,
             sftpBookmarks: [{ id: `rbm-${h.id}`, path: '/srv/remote', label: 'Remote' }],
           })),
-          keys: [{ id: 'rk-1', label: 'Remote Key', privateKey: 'k', type: 'ED25519' as const, source: 'generated' as const, category: 'key' as const, created: '2026-01-01' }],
-          identities: [{ id: 'ri-1', label: 'Remote Id', username: 'u', authMethod: 'password' as const, createdAt: 1 }],
+          keys: [{ id: 'rk-1', label: 'Remote Key', privateKey: 'k', type: 'ED25519' as const, source: 'generated' as const, category: 'key' as const, created: Date.UTC(2026, 0, 1) }],
+          identities: [{ id: 'ri-1', label: 'Remote Id', username: 'u', authMethod: 'password' as const, created: 1 }],
           proxyProfiles: [{ id: 'rp-1', label: 'Remote Proxy', config: { type: 'socks5' as const, host: '1.2.3.4', port: 1080 }, createdAt: 1 }],
           ...remoteBaseline,
           syncedAt: 100,
@@ -1085,7 +1085,7 @@ test('P2a (500 trials): filterDeletionsForEnabledCategories & planProjectCategor
         }
         if (!categories.sftpBookmarks) {
           assert.deepEqual(preserved.sftpBookmarks, remoteBucket.sftpBookmarks);
-          assert.deepEqual(preserved.hosts?.[0].sftpBookmarks, remoteBucket.hosts[0].sftpBookmarks);
+          assert.deepEqual(preserved.hosts?.[0].sftpBookmarks, remoteBucket.hosts?.[0].sftpBookmarks);
         }
         if (!categories.snippets) {
           assert.deepEqual(preserved.snippets, remoteBucket.snippets);
@@ -1955,7 +1955,7 @@ function makeP7Payload(seed: {
       type: 'ED25519' as const,
       source: 'generated' as const,
       category: 'key' as const,
-      created: '2026-01-01',
+      created: Date.UTC(2026, 0, 1),
     })),
     identities: [],
     proxyProfiles: [],

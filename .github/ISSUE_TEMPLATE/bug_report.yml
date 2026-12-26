@@ -1,13 +1,14 @@
 name: Bug Report
-description: Report a reproducible problem in Netcatty
+description: Report a reproducible problem in Clowder
 title: "[Bug] "
 labels: ["bug", "triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for taking the time to report a bug. Incomplete reports may be closed automatically.
-        Please search [existing issues](https://github.com/binaricat/Netcatty/issues) first.
+        Thanks for taking the time to report a bug in **Clowder** (a fork of Netcatty). Incomplete reports may be closed automatically.
+        Please search [existing issues](https://github.com/cipheroute/clowder-ssh/issues) first.
+        For security vulnerabilities, do **not** open a public issue — report privately via [GitHub Security Advisories](https://github.com/cipheroute/clowder-ssh/security/advisories/new).
 
   - type: dropdown
     id: platform
@@ -23,19 +24,18 @@ body:
   - type: input
     id: version
     attributes:
-      label: Netcatty version
-      description: Find it in Settings > Application, or on the [latest release](https://github.com/binaricat/Netcatty/releases/latest) page.
-      placeholder: "e.g. 1.2.3"
+      label: Clowder version
+      description: Find it in Settings > Application, or on the [latest release](https://github.com/cipheroute/clowder-ssh/releases/latest) page.
+      placeholder: "e.g. 2.0.0"
     validations:
       required: true
 
   - type: dropdown
     id: install_source
     attributes:
-      label: How did you install Netcatty?
+      label: How did you install Clowder?
       options:
         - GitHub Release (.dmg / .exe / .AppImage / .deb / .rpm / .pacman)
-        - Homebrew
         - Built from source (npm run dev / pack)
         - Other
     validations:
@@ -51,10 +51,12 @@ body:
         - SFTP / file browser
         - Host vault / keychain
         - Port forwarding
-        - Snippets
+        - Snippets / notes
         - AI assistant
-        - Settings / sync
-        - UI / layout
+        - GitHub Private Repo sync
+        - Self-hosted VPS server / deploy
+        - Cloud bucket sync
+        - Settings / UI / layout
         - Crash / app won't start
         - Other
     validations:
@@ -78,7 +80,7 @@ body:
       label: Steps to reproduce
       description: Numbered steps so we can follow exactly.
       placeholder: |
-        1. Open Netcatty and connect to host X
+        1. Open Clowder and connect to host X
         2. Click SFTP tab
         3. ...
     validations:

@@ -1,6 +1,13 @@
 const { moshExtraResources } = require('./scripts/mosh-extra-resources.cjs');
 const { etExtraResources } = require('./scripts/et-extra-resources.cjs');
 
+const serverInstallExtraResources = [
+    {
+        from: 'server/install.sh',
+        to: 'server/install.sh',
+    },
+];
+
 /**
  * @type {import('electron-builder').Configuration}
  */
@@ -71,6 +78,8 @@ module.exports = {
         'lib/**/*.cjs',
         'lib/**/*.json',
         'skills/**/*',
+        // VPS SSH auto-deployer uploads server/install.sh onto target VPS hosts.
+        'server/install.sh',
         '!public/**/*',
         '!**/*.map',
         '!**/*.d.ts',
@@ -230,7 +239,7 @@ module.exports = {
                 }
             ]
         },
-        extraResources: [...moshExtraResources('darwin'), ...etExtraResources('darwin')]
+        extraResources: [...moshExtraResources('darwin'), ...etExtraResources('darwin'), ...serverInstallExtraResources]
     },
     dmg: {
         title: '${productName}',
@@ -258,6 +267,7 @@ module.exports = {
         extraResources: [
             ...moshExtraResources('win32'),
             ...etExtraResources('win32'),
+            ...serverInstallExtraResources,
             {
                 from: 'electron/bridges/windowsHelloHelper/build/${arch}/NetcattyWindowsHello.exe',
                 to: 'windowsHello/NetcattyWindowsHello.exe',
@@ -289,7 +299,7 @@ module.exports = {
         maintainer: 'cipheroute <295945724+cipheroute@users.noreply.github.com>',
         target: ['AppImage', 'deb', 'rpm', 'pacman'],
         category: 'Development',
-        extraResources: [...moshExtraResources('linux'), ...etExtraResources('linux')]
+        extraResources: [...moshExtraResources('linux'), ...etExtraResources('linux'), ...serverInstallExtraResources]
     },
     deb: {
         // Use gzip instead of default xz(lzma) for better compatibility with

@@ -12,9 +12,11 @@ import { tabShortcutDigitFromEvent } from '../../domain/models/keyBindings';
 import { buildNumberShortcutTabTargets } from './tabShortcutTargets';
 import { captureInheritedCwd } from '../state/inheritedCwd';
 import { closeInWindowSettings, isInWindowSettingsOpen } from '../state/inWindowSettingsStore';
+import { getAppSessionRuntime } from '../state/appRuntimeBridge';
 
 type AppContextGetter = () => Record<string, any>;
 const TERMINAL_PASSTHROUGH_ACTIONS = getTerminalPassthroughActions();
+const IN_WINDOW_SETTINGS_ALLOWED_HOTKEY_ACTIONS = new Set(['closeTab', 'openSettings']);
 const forwardedNativeShortcutEvents = new WeakSet<KeyboardEvent>();
 
 export function markForwardedNativeShortcutEvent(event: KeyboardEvent): KeyboardEvent {
@@ -84,49 +86,22 @@ export async function handleTrayJumpToSessionImpl(getCtx: AppContextGetter, sess
     sessions,
     setActiveTabId,
     setWorkspaceFocusedSession,
+    revealHiddenSession,
     netcattyBridge,
-    toast,
-    t,
   } = getCtx();
   const session = sessions.find((item: TerminalSession) => item.id === sessionId);
   if (!session) return;
 
-  if (session.hiddenFromTabs) {
-    // Leave the main surface if this silent session was already activated
-    // (legacy jump path left a terminal with no tab chrome).
-    const getActiveTabId = getCtx().getActiveTabId as (() => string) | undefined;
-    if (!getActiveTabId || getActiveTabId() === sessionId) {
-      setActiveTabId('vault');
-    }
+  // Single-window mode: always bring the main window forward and reveal AI
+  // silent sessions in-window as a tab instead of spawning a terminal popup.
+  void netcattyBridge?.get?.()?.openMainWindow?.();
 
-    const bridge = netcattyBridge?.get?.();
-    if (!bridge?.openTerminalPopup) {
-      toast?.error?.(t?.('tabs.copyTabToNewWindowFailed') ?? 'Failed to open tab in a new window');
-      return;
-    }
-    try {
-      const result = await bridge.openTerminalPopup(buildAiSilentSessionPopupPayload(session));
-      if (!result?.success) {
-        toast?.error?.(
-          result?.error
-            || t?.('tabs.copyTabToNewWindowFailed')
-            || 'Failed to open tab in a new window',
-        );
-      }
-    } catch (err) {
-      toast?.error?.(
-        err instanceof Error
-          ? err.message
-          : (t?.('tabs.copyTabToNewWindowFailed') ?? 'Failed to open tab in a new window'),
-      );
-    }
+  if (session.hiddenFromTabs) {
+    const reveal = revealHiddenSession ?? getAppSessionRuntime()?.revealHiddenSession;
+    reveal?.(sessionId);
+    setActiveTabId(sessionId);
     return;
   }
-
-  // Visible sessions still live in the main window; bring it forward now that
-  // the tray jump IPC no longer auto-focuses main (silent AI sessions open a
-  // popup instead and must not steal main-window focus).
-  void netcattyBridge?.get?.()?.openMainWindow?.();
 
   if (session.workspaceId) {
     setActiveTabId(session.workspaceId);
@@ -244,8 +219,12 @@ export function handleGlobalHotkeyKeyDownImpl(getCtx: AppContextGetter, e: Keybo
       return;
     }
 
+    const settingsOpen = isInWindowSettingsOpen();
+
     if (isCloseTabHotkey) {
-      const openDialogs = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"][data-state="open"]'));
+      const openDialogs = typeof document !== 'undefined'
+        ? Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"][data-state="open"]'))
+        : [];
       const topmostOpenDialog = openDialogs[openDialogs.length - 1] ?? null;
       const topmostDialogClose = topmostOpenDialog?.querySelector<HTMLElement>('[data-dialog-close="true"]');
       if (topmostDialogClose) {
@@ -254,22 +233,30 @@ export function handleGlobalHotkeyKeyDownImpl(getCtx: AppContextGetter, e: Keybo
         topmostDialogClose.click();
         return;
       }
+      if (topmostOpenDialog) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
     }
 
+    const hasHtmlElement = typeof HTMLElement !== 'undefined';
     const isFormElement = target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable;
     const isMonacoElement =
+      hasHtmlElement &&
       target instanceof HTMLElement &&
       !!target.closest?.('.monaco-editor, .monaco-diff-editor, .monaco-inputbox');
     const isXtermInput =
+      hasHtmlElement &&
       target instanceof HTMLElement &&
       !!target.closest?.(".xterm, .xterm-helper-textarea, .xterm-screen, .xterm-viewport");
 
     const quickSwitchBinding = keyBindings.find((binding) => binding.action === 'quickSwitch');
     const quickSwitchKeyStr = quickSwitchBinding ? (isMac ? quickSwitchBinding.mac : quickSwitchBinding.pc) : null;
-    const isQuickSwitchHotkey = quickSwitchKeyStr ? matchesKeyBinding(e, quickSwitchKeyStr, isMac) : false;
+    const isQuickSwitchHotkey = !settingsOpen && (quickSwitchKeyStr ? matchesKeyBinding(e, quickSwitchKeyStr, isMac) : false);
     const paneZoomBinding = keyBindings.find((binding) => binding.action === 'togglePaneZoom');
     const paneZoomKeyStr = paneZoomBinding ? (isMac ? paneZoomBinding.mac : paneZoomBinding.pc) : null;
-    const isPaneZoomHotkey = paneZoomKeyStr ? matchesKeyBinding(e, paneZoomKeyStr, isMac) : false;
+    const isPaneZoomHotkey = !settingsOpen && (paneZoomKeyStr ? matchesKeyBinding(e, paneZoomKeyStr, isMac) : false);
 
     if (
       (isFormElement || isMonacoElement)
@@ -283,11 +270,13 @@ export function handleGlobalHotkeyKeyDownImpl(getCtx: AppContextGetter, e: Keybo
     }
 
     const isTerminalElement =
+      hasHtmlElement &&
       target instanceof HTMLElement &&
       !!target.closest?.(".xterm, .xterm-helper-textarea, .xterm-screen, .xterm-viewport");
     const isTerminalInPath = Boolean(
       e.composedPath?.().some(
         (node) =>
+          hasHtmlElement &&
           node instanceof HTMLElement &&
           (node.classList.contains("xterm") ||
             node.classList.contains("xterm-helper-textarea") ||
@@ -302,6 +291,9 @@ export function handleGlobalHotkeyKeyDownImpl(getCtx: AppContextGetter, e: Keybo
       if (!matchesKeyBinding(e, keyStr, isMac)) continue;
       if (HOTKEY_DEBUG) console.log('[Hotkeys] Matched binding:', binding.action, keyStr);
       if (binding.category === 'sftp') {
+        continue;
+      }
+      if (settingsOpen && !IN_WINDOW_SETTINGS_ALLOWED_HOTKEY_ACTIONS.has(binding.action)) {
         continue;
       }
       if (TERMINAL_PASSTHROUGH_ACTIONS.has(binding.action)) {
@@ -342,9 +334,12 @@ export function handleEscapeKeyDownImpl(getCtx: AppContextGetter, e: KeyboardEve
 {
     if (e.key !== 'Escape' || e.defaultPrevented) return;
     if (isQuickSwitcherOpen) {
+      e.preventDefault();
+      e.stopPropagation();
       setIsQuickSwitcherOpen(false);
       return;
     }
+    if (isInWindowSettingsOpen()) return;
     if (getAvailablePaneMagnificationController([
       sftpPaneMagnificationRef?.current,
       terminalPaneMagnificationRef?.current,
@@ -724,6 +719,9 @@ export async function closeTabsBatchImpl(getCtx: AppContextGetter, targetIds: st
 }
 
 export function executeHotkeyActionImpl(getCtx: AppContextGetter, action: string, e: KeyboardEvent) {
+  if (isInWindowSettingsOpen() && !IN_WINDOW_SETTINGS_ALLOWED_HOTKEY_ACTIONS.has(action)) {
+    return;
+  }
   const { IS_DEV, MOVE_FOCUS_DEBOUNCE_MS, activeTabStore, addConnectionLogRef, canUseGlobalBroadcast, closePluginViewTab, closeSession, closeTabInFlightRef, closeWorkspace, collectSessionIds, confirmIfBusyLocalTerminal, createLocalTerminalWithCurrentShell, editorTabs, fromEditorTabId, handleOpenSettingsRef, handleRequestCloseEditorTabRef, isEditorTabId, isPluginViewTabId, isQuickSwitcherOpen, lastMoveFocusTimeRef, moveFocusInWorkspace, orderedTabs, resolveCloseIntent, resolveSnippetsShortcutIntent, sessions, setActiveTabId, setAddToWorkspaceDialog, setIsQuickSwitcherOpen, setNavigateToSection, settings, sftpPaneMagnificationRef, splitSessionWithCurrentShell, systemInfoRef, terminalPaneMagnificationRef, toEditorTabId, toggleBroadcast, toggleGlobalBroadcast, toggleScriptsSidePanelRef, toggleSidePanelRef, workspaces } = getCtx();
 {
     const shortcutTabs = buildNumberShortcutTabTargets({

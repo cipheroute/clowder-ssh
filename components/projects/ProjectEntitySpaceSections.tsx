@@ -25,7 +25,6 @@ import {
   type ClowderProjectId,
   type ClowderServerProject,
   type ClowderSyncProject,
-  type GitHubProjectRecord,
 } from '../../domain/clowderProjects';
 import type { Host, PortForwardingRule, SftpBookmark, Snippet, VaultNote } from '../../domain/models';
 import { PERSONAL_SPACE_ID, spaceOfPath, type SpaceId } from '../../domain/projectSpaces';
@@ -88,8 +87,8 @@ const isProjectReadOnly = (project: ClowderSyncProject | undefined): boolean => 
   if (project.type === 'server') {
     return (project as ClowderServerProject).server?.role === 'viewer';
   }
-  if (project.type === 'github_repo' || project.kind === 'github_repo') {
-    return (project as GitHubProjectRecord).role === 'read';
+  if (project.type === 'github_repo') {
+    return project.role === 'read';
   }
   return false;
 };
@@ -123,8 +122,9 @@ export function readProjectEntitySpaces(): ProjectEntitySpaceDescriptor[] {
   const seenIds = new Set<string>();
 
   for (const space of rawSpaces) {
-    seenIds.add(space.id);
     const reg = registryById.get(space.id);
+    if (reg?.type === 'github_repo' && reg.isPersonal) continue;
+    seenIds.add(space.id);
     const providerKind: ProjectSyncProviderKind = reg ? getClowderProjectProviderKind(reg) : 'bucket';
     descriptors.push({
       id: space.id,
@@ -138,6 +138,7 @@ export function readProjectEntitySpaces(): ProjectEntitySpaceDescriptor[] {
   }
 
   for (const reg of registryProjects) {
+    if (reg.type === 'github_repo' && reg.isPersonal) continue;
     if (seenIds.has(reg.id)) continue;
     const providerKind = getClowderProjectProviderKind(reg);
     const storedGroup = readStoredProjectGroupPath(reg.id);

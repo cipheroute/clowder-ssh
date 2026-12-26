@@ -59,9 +59,9 @@ representative at an online or offline event.
 ## Enforcement
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
-reported privately to the community leaders responsible for enforcement at
-support@netcatty.com. Please do not report Code of Conduct incidents through
-public GitHub issues.
+reported privately to the `cipheroute/clowder-ssh` repository maintainers via
+[GitHub Security Advisories](https://github.com/cipheroute/clowder-ssh/security/advisories/new).
+Please do not report Code of Conduct incidents through public GitHub issues.
 All complaints will be reviewed and investigated promptly and fairly.
 
 All community leaders are obligated to respect the privacy and security of the

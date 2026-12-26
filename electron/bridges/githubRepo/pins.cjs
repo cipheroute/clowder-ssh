@@ -484,14 +484,13 @@ function createGitHubPinStore({ dir, fileName = PINS_FILE_NAME, now = () => Date
         const expectedPrevFp = kv === pinned.keyVersion + 1 && typeof pinned.keyFingerprints[String(pinned.keyVersion)] === "string"
           ? pinned.keyFingerprints[String(pinned.keyVersion)]
           : undefined;
-        const endorsementPrev = endorsement.prevKeyPin ?? endorsement.prevKeyFingerprint ?? null;
         const check = ghCrypto.verifyEndorsement({
           endorsement,
           projectId: pid,
           keyVersion: kv,
           keyFingerprint: fp,
           trustedOwners: pinnedOwners || undefined,
-          ...(expectedPrevFp !== undefined && endorsementPrev !== null
+          ...(expectedPrevFp !== undefined
             ? { expectedPrevKeyPin: expectedPrevFp }
             : {}),
         });

@@ -159,13 +159,20 @@ func (s *Server) handleAccountKeys(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 		}
-		return audit(tx, now, "", a.AccountID, "account.rekey", store.HashTokenHex(req.BoxPub), ip)
+		if err := audit(tx, now, "", a.AccountID, "account.rekey", store.HashTokenHex(req.BoxPub), ip); err != nil {
+			return err
+		}
+		// Claim the daily rekey slot while holding the BEGIN IMMEDIATE write
+		// lock so concurrent requests cannot race past rekeysPerDay.
+		if !s.limiter.allow(s.now(), "rekey:acct:"+a.AccountID, rekeysPerDay, 24*time.Hour) {
+			return errRateLimited
+		}
+		return nil
 	})
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	s.limiter.allow(s.now(), "rekey:acct:"+a.AccountID, rekeysPerDay, 24*time.Hour)
 	if revokeOthers {
 		s.hub.closeAccountExcept(a.AccountID, a.SessionID)
 	}

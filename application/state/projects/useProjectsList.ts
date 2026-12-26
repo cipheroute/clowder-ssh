@@ -34,12 +34,14 @@ import { resolveProjectSyncChannel } from './projectSyncEnvironment';
 export interface ProjectListEntry {
   id: ClowderProjectId;
   name: string;
-  /** '' for a server project. */
+  /** '' for server and GitHub repo projects. */
   fileName: string;
-  /** «Облако (бакет)» or (fork B4) «Сервер Clowder». */
-  type: 'bucket' | 'server';
+  /** «Облако (бакет)», «Сервер Clowder» (fork B4), or «GitHub Private Repo» (fork v2). */
+  type: 'bucket' | 'server' | 'github_repo';
   /** Fork (clowder server, B4): where a server project lives. */
   server?: ClowderServerProjectLink;
+  /** Fork (clowder v2): true when this GitHub entry is 1-click personal vault sync. */
+  isPersonal?: boolean;
   isFreedom: boolean;
   /** False: Freedom before M0 (no registry entry yet). */
   inRegistry: boolean;
@@ -53,8 +55,9 @@ export function listProjectsForTab(registry: ClowderProjectsRegistry | null): Pr
   } catch {
     names = {};
   }
-  const entries: ProjectListEntry[] = listClowderSyncProjects(registry).map((project) => (project.type === 'server'
-    ? {
+  const entries: ProjectListEntry[] = listClowderSyncProjects(registry).map((project) => {
+    if (project.type === 'server') {
+      return {
         id: project.id,
         name: names[project.id] ?? project.name ?? project.id,
         fileName: '',
@@ -62,15 +65,28 @@ export function listProjectsForTab(registry: ClowderProjectsRegistry | null): Pr
         server: { ...(project as ClowderServerProject).server },
         isFreedom: false,
         inRegistry: true,
-      }
-    : {
+      };
+    }
+    if (project.type === 'github_repo') {
+      return {
         id: project.id,
         name: names[project.id] ?? project.name ?? project.id,
-        fileName: String(project.fileName),
-        type: 'bucket' as const,
-        isFreedom: project.id === FREEDOM_PROJECT_ID,
+        fileName: '',
+        type: 'github_repo' as const,
+        ...(project.isPersonal ? { isPersonal: true } : {}),
+        isFreedom: false,
         inRegistry: true,
-      }));
+      };
+    }
+    return {
+      id: project.id,
+      name: names[project.id] ?? project.name ?? project.id,
+      fileName: String(project.fileName),
+      type: 'bucket' as const,
+      isFreedom: project.id === FREEDOM_PROJECT_ID,
+      inRegistry: true,
+    };
+  });
   if (!hasClowderProjectEntry(registry, FREEDOM_PROJECT_ID) && !isClowderProjectLeft(registry, FREEDOM_PROJECT_ID)) {
     const name = names[FREEDOM_PROJECT_ID];
     entries.unshift({
@@ -136,6 +152,7 @@ export interface ProjectRestoreNoteEntry {
  */
 export function listProjectsForRestoreNote(registry: ClowderProjectsRegistry | null): ProjectRestoreNoteEntry[] {
   return listProjectsForTab(registry).flatMap((entry) => {
+    if (entry.isPersonal) return [];
     let groupPath: string | null = null;
     try {
       groupPath = readProjectTeamSyncConfig(resolveProjectSyncChannel(entry.id)).groupPath;

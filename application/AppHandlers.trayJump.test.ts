@@ -32,9 +32,10 @@ test("buildAiSilentSessionPopupPayload attaches the same live session PTY", () =
   assert.equal(payload.sourceSession.reuseConnectionFromSessionId, undefined);
 });
 
-test("handleTrayJumpToSessionImpl opens a terminal popup for AI silent sessions", async () => {
-  const opened: unknown[] = [];
-  let activeTabId = "session-1";
+test("handleTrayJumpToSessionImpl reveals AI silent sessions inside the main window instead of spawning a popup", async () => {
+  const revealed: string[] = [];
+  let activeTabId = "vault";
+  let openedMain = 0;
 
   await handleTrayJumpToSessionImpl(
     () => ({
@@ -42,15 +43,21 @@ test("handleTrayJumpToSessionImpl opens a terminal popup for AI silent sessions"
       setActiveTabId: (id: string) => {
         activeTabId = id;
       },
+      revealHiddenSession: (id: string) => {
+        revealed.push(id);
+      },
       getActiveTabId: () => activeTabId,
       setWorkspaceFocusedSession: () => {
         throw new Error("should not focus workspace for silent sessions");
       },
       netcattyBridge: {
         get: () => ({
-          openTerminalPopup: async (payload: unknown) => {
-            opened.push(payload);
-            return { success: true, popupId: "popup-1" };
+          openMainWindow: async () => {
+            openedMain += 1;
+            return { success: true };
+          },
+          openTerminalPopup: async () => {
+            throw new Error("should not spawn a popup window in single-window mode");
           },
         }),
       },
@@ -58,9 +65,9 @@ test("handleTrayJumpToSessionImpl opens a terminal popup for AI silent sessions"
     "session-1",
   );
 
-  assert.equal(opened.length, 1);
-  assert.equal(activeTabId, "vault");
-  assert.deepEqual(opened[0], buildAiSilentSessionPopupPayload(session({ hiddenFromTabs: true })));
+  assert.equal(openedMain, 1);
+  assert.deepEqual(revealed, ["session-1"]);
+  assert.equal(activeTabId, "session-1");
 });
 
 test("handleTrayJumpToSessionImpl still activates normal solo sessions in the main window", async () => {

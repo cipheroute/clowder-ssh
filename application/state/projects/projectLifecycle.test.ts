@@ -813,3 +813,69 @@ test('MP-7 (3.17): leaving waits for a round of the project in flight; a round b
   // Without the Web Locks API (node, tests): unguarded.
   assert.equal(await lifecycle.withProjectRoundLock(async () => 'ran', () => 'busy', null), 'ran');
 });
+
+test('P1 #8: leaving a github_repo project erases clowder_github_last_sync_v1 and mirror/conflict keys', async () => {
+  const GH_PERS = 'pgithubpers22222';
+  const GH_OTHER = 'pgithubother3333';
+  const ghRegistry = {
+    v: 1,
+    projects: [
+      {
+        id: GH_PERS,
+        uid: GH_PERS,
+        type: 'github_repo',
+        kind: 'github_repo',
+        name: 'Personal Vault',
+        createdAt: 1,
+        owner: 'alice',
+        repo: 'clowder-personal-vault',
+        branch: 'main',
+        githubLogin: 'alice',
+        role: 'admin',
+        keyVersion: 1,
+        projectId: 'personal',
+        isPersonal: true,
+      },
+      {
+        id: GH_OTHER,
+        uid: GH_OTHER,
+        type: 'github_repo',
+        kind: 'github_repo',
+        name: 'Other Repo',
+        createdAt: 2,
+        owner: 'acme',
+        repo: 'clowder-other',
+        branch: 'main',
+        githubLogin: 'alice',
+        role: 'admin',
+        keyVersion: 1,
+        projectId: GH_OTHER,
+        isPersonal: false,
+      },
+    ],
+  };
+  resetStore({
+    clowder_projects_v1: JSON.stringify(ghRegistry),
+    [`clowder_project_local_v1:${GH_PERS}::github_mirror_v1`]: 'enc:mirror',
+    [`clowder_project_local_v1:${GH_PERS}::github_problem_v1`]: '{"err":1}',
+    [`clowder_github_last_sync_v1:${GH_PERS}`]: '12345',
+    'clowder_github_last_sync_v1:personal': '12345',
+    'clowder_github_personal_mirror_v1:personal': 'enc:pmirror',
+    'clowder_github_personal_conflicts_v1:personal': 'enc:pconflicts',
+    [`clowder_github_mirror_v1:${GH_PERS}`]: 'enc:legacy-mirror',
+    [`clowder_github_conflicts_v1:${GH_PERS}`]: 'enc:legacy-conflicts',
+    [`clowder_github_last_sync_v1:${GH_OTHER}`]: '99999',
+  });
+  const device = fakeDevice();
+  assert.deepEqual(await lifecycle.leaveProject(device.env, GH_PERS), { status: 'ok' });
+  assert.equal(store.has(`clowder_project_local_v1:${GH_PERS}::github_mirror_v1`), false);
+  assert.equal(store.has(`clowder_project_local_v1:${GH_PERS}::github_problem_v1`), false);
+  assert.equal(store.has(`clowder_github_last_sync_v1:${GH_PERS}`), false);
+  assert.equal(store.has('clowder_github_last_sync_v1:personal'), false);
+  assert.equal(store.has('clowder_github_personal_mirror_v1:personal'), false);
+  assert.equal(store.has('clowder_github_personal_conflicts_v1:personal'), false);
+  assert.equal(store.has(`clowder_github_mirror_v1:${GH_PERS}`), false);
+  assert.equal(store.has(`clowder_github_conflicts_v1:${GH_PERS}`), false);
+  // Other GitHub project untouched
+  assert.equal(store.get(`clowder_github_last_sync_v1:${GH_OTHER}`), '99999');
+});

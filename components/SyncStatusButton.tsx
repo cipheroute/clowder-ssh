@@ -38,6 +38,7 @@ import {
 } from './ui/popover';
 import { toast } from './ui/toast';
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip';
+import { queueSettingsFocus } from './settings/settingsFocus';
 
 // ============================================================================
 // Provider Icons
@@ -187,6 +188,12 @@ export const SyncStatusButton: React.FC<SyncStatusButtonProps> = ({
     // Create a unique key based on sync state to force re-render
     const syncStateKey = `${sync.localVersion}-${sync.remoteVersion}-${sync.syncHistory.length}`;
 
+    const openPersonalSyncSettings = () => {
+        queueSettingsFocus({ tab: 'sync', syncSubTab: 'personal', anchorId: 'sync-providers' });
+        setIsOpen(false);
+        onOpenSettings?.();
+    };
+
     return (
         <Popover open={isOpen} onOpenChange={setIsOpen}>
             <Tooltip>
@@ -255,10 +262,7 @@ export const SyncStatusButton: React.FC<SyncStatusButtonProps> = ({
                             <Tooltip>
                                 <TooltipTrigger asChild>
                                     <button
-                                        onClick={() => {
-                                            setIsOpen(false);
-                                            onOpenSettings();
-                                        }}
+                                        onClick={openPersonalSyncSettings}
                                         className="p-1 rounded hover:bg-muted transition-colors"
                                     >
                                         <Settings size={14} className="text-muted-foreground" />
@@ -283,10 +287,7 @@ export const SyncStatusButton: React.FC<SyncStatusButtonProps> = ({
                             <Button
                                 size="sm"
                                 className="w-full"
-                                onClick={() => {
-                                    setIsOpen(false);
-                                    onOpenSettings?.();
-                                }}
+                                onClick={openPersonalSyncSettings}
                             >
                                 {t('sync.settings')}
                             </Button>
@@ -405,8 +406,7 @@ export const SyncStatusButton: React.FC<SyncStatusButtonProps> = ({
                                             setIsSyncingManual(false);
                                          }
                                     } else {
-                                        setIsOpen(false);
-                                        onOpenSettings?.();
+                                        openPersonalSyncSettings();
                                     }
                                 }}
                             >

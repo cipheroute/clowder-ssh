@@ -1,12 +1,20 @@
 # Build & Installation Guide
 
-This guide covers installing prebuilt Clowder binaries on macOS, Windows, and Linux, configuring Linux desktop integration (Secret Service and tiling window managers), supplying your own GitHub Device Flow OAuth Client ID, and building Clowder from source.
+This guide covers installing prebuilt Clowder binaries on macOS, Windows, and Linux, configuring Linux desktop integration (Secret Service and tiling window managers), GitHub authentication (built-in Device Flow OAuth Client ID, custom Client ID override, and 1-repo Fine-grained PAT), and building Clowder from source.
 
 ---
 
 ## 1. Installing Prebuilt Releases
 
-Download the latest release for your platform from [GitHub Releases](https://github.com/cipheroute/clowder-ssh/releases).
+Download the latest release for your platform from [GitHub Releases](https://github.com/cipheroute/clowder-ssh/releases):
+
+| Platform | CI Release Artifacts | Architecture | Signing Status |
+| :--- | :--- | :--- | :--- |
+| **macOS** | `.dmg`, `.zip` | Apple Silicon (`arm64`) | Ad-hoc signed (`codesign --sign -`, not notarized) |
+| **Windows** | NSIS Installer (`.exe`) | `x64` | Unsigned (SmartScreen prompt on first run) |
+| **Linux** | `AppImage`, `.tar.gz` | `x64` | Unsigned (verify `SHA256SUMS-linux.txt`) |
+
+Additional package formats (`.deb`, `.rpm`, `.pacman`, Linux `arm64`, Intel macOS, and Windows portable) can be packaged locally from source using `npm run pack:*` below.
 
 ### macOS (Apple Silicon `arm64`)
 
@@ -20,10 +28,10 @@ Download the latest release for your platform from [GitHub Releases](https://git
 
 ### Windows (`x64`)
 
-1. Download the NSIS installer (`Clowder-<version>-win-x64.exe`) or portable build from Releases.
+1. Download the NSIS installer (`Clowder-<version>-win-x64.exe`) from Releases.
 2. **SmartScreen Note:** Community builds do not currently carry a commercial Authenticode certificate. If Windows Defender SmartScreen shows *"Windows protected your PC"*, click **More info** → **Run anyway**.
 
-### Linux (`x64` / `arm64` — AppImage & `tar.gz`)
+### Linux (`x64` — AppImage & `tar.gz`)
 
 1. Make the AppImage executable and run it:
    ```bash
@@ -61,7 +69,7 @@ You can also override Electron's store selection explicitly with `--password-sto
 Clowder includes native detection for Linux tiling window managers (`electron/tilingWm.cjs`) via session sockets (`HYPRLAND_INSTANCE_SIGNATURE`, `SWAYSOCK`, `I3SOCK`, `NIRI_SOCKET`) and desktop session hints (`XDG_CURRENT_DESKTOP`, `XDG_SESSION_DESKTOP`, `DESKTOP_SESSION` matching `hyprland`, `sway`, `i3`, `bspwm`, `niri`, `river`, `dwl`, `awesome`, `qtile`, `xmonad`):
 
 - Automatically hides redundant desktop min/max/close window controls for a clean chromeless header.
-- Lowers minimum window dimensions so split tiles fit comfortably (`380px` main window, `420px` settings window, `320px` terminal popup).
+- Runs in strict **single-window mode**: Settings opens embedded directly inside the main window instead of spawning a separate OS window, with compact minimum main-window dimensions (`380×320`) so split tiles fit comfortably.
 - Force behavior manually on any Linux desktop via environment variable:
   ```bash
   CLOWDER_HIDE_WINDOW_CONTROLS=1 ./Clowder-*.AppImage   # force compact tiling chrome
@@ -70,21 +78,32 @@ Clowder includes native detection for Linux tiling window managers (`electron/ti
 
 ---
 
-## 2. Configuring GitHub Device Flow OAuth (`CLOWDER_GITHUB_OAUTH_CLIENT_ID`)
+## 2. GitHub Sync Authentication (Built-In OAuth Client ID & Fine-Grained PAT)
 
-Tier 1 GitHub Private Repo sync uses **GitHub OAuth Device Flow (RFC 8628)**, which requires only a public **Client ID** and **never** uses a `client_secret`.
+Tier 1 GitHub Private Repo sync supports two zero-backend authentication modes:
 
-If you build Clowder yourself or prefer to use your own GitHub OAuth App:
+### Option A: 1-Click Device Flow OAuth (Default, Ready Out of the Box)
+
+Clowder ships with a built-in default public GitHub OAuth Client ID (`Ov23liRzK8OVTYbZJ3Fu`) using **GitHub OAuth Device Flow (RFC 8628)**—requiring only a public Client ID and **never** a `client_secret`. Device Flow requests `repo read:user` scopes so Clowder can create private encrypted sync repositories and read collaborator roles.
+
+If you build Clowder yourself or want to use your organization's own GitHub OAuth App:
 
 1. Open **GitHub → Settings → Developer settings → OAuth Apps → New OAuth App**.
 2. Fill in any application name, homepage URL (e.g. `https://github.com/cipheroute/clowder-ssh`), and callback URL (e.g. `http://127.0.0.1/callback`, unused by Device Flow).
 3. On the created OAuth App page, check **Enable Device Flow** and save.
-4. Copy the public **Client ID** (starts with `Ov23...` — you do not need to generate a client secret).
-5. Launch Clowder with `CLOWDER_GITHUB_OAUTH_CLIENT_ID` set:
+4. Copy the public **Client ID** (starts with `Ov23...` — do not create or ship a client secret).
+5. Either bake it into CI builds via the `CLOWDER_GITHUB_OAUTH_CLIENT_ID` repository variable (written by `.github/workflows/clowder-build.yml` to `electron/bridges/githubRepo/oauthClientConfig.json`), or override it at runtime:
    ```bash
    CLOWDER_GITHUB_OAUTH_CLIENT_ID=Ov23yourClientIdHere ./Clowder-*.AppImage
    ```
-   Clowder requests only the `repo read:user` scopes needed to manage your private encrypted sync repositories and read collaborator permissions.
+
+### Option B: 1-Repo Fine-Grained PAT (Least-Privilege Alternative)
+
+If you prefer not to grant account-wide OAuth `repo` access:
+
+1. Create an empty **private** repository on GitHub (e.g., `your-user/clowder-vault`).
+2. Create a **Fine-grained Personal Access Token** in GitHub Settings → Developer settings → Personal access tokens → Fine-grained tokens, scoped to **Only select repositories** (just that one repo) with **`Contents: Read and write`** permission (add `Administration: Read and write` only if you want Clowder to manage collaborators).
+3. In Clowder, open **Settings → Sync & Cloud → Projects**, click **Use Fine-grained PAT (1 repo)**, paste the token, and choose **Connect Existing Private Repo**. The token is stored encrypted inside Electron's main process (`safeStorage`).
 
 ---
 
@@ -121,10 +140,10 @@ All local pack scripts pass `--publish=never` and work completely offline withou
 
 ```bash
 npm run pack:dir         # Unpacked directory bundle for the current OS
-npm run pack:linux-x64   # Linux x64 (AppImage / tar.gz)
-npm run pack:linux-arm64 # Linux arm64
+npm run pack:linux-x64   # Linux x64 (AppImage, .deb, .rpm, .pacman)
+npm run pack:linux-arm64 # Linux arm64 (AppImage, .deb, .rpm, .pacman)
 npm run pack:mac         # macOS (DMG / ZIP)
-npm run pack:win-x64     # Windows x64 (NSIS)
+npm run pack:win-x64     # Windows x64 (NSIS, portable, ZIP)
 ```
 
 ### Building the Self-Hosted Server (`server/`)

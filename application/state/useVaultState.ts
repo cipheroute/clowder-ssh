@@ -6,7 +6,7 @@ import {
   sanitizeHost,
 } from "../../domain/host";
 import { isEncryptedCredentialPlaceholder } from "../../domain/credentials";
-import { retainLocalHostLastConnectedAt } from "../../domain/sync";
+import { retainLocalHostLastConnectedAt, type SyncPayload } from "../../domain/sync";
 import { sanitizeGroupConfig } from "../../domain/groupConfig";
 import { normalizeKnownHosts } from "../../domain/knownHosts";
 import { normalizeNoteGroups, normalizeVaultNotes } from "../../domain/notes";
@@ -22,17 +22,30 @@ import {
   KeyCategory,
   KnownHost,
   ManagedSource,
+  PortForwardingRule,
   ProxyProfile,
+  SftpBookmark,
   ShellHistoryEntry,
   Snippet,
   SSHKey,
   VaultNote,
 } from "../../domain/models";
+import { toPersistedPortForwardingRules } from "../../domain/portForwardingPersistence";
+import { assertNoForbiddenAISecrets, type ProjectAIRules, type ProjectSftpBookmark } from "../../domain/projectCategories";
+import { sanitizeProjectAiRules } from "../../domain/projectSyncScope";
+import { migrateLegacyCommandBlocklist } from "../../domain/commandBlocklist";
+import { sanitizeQuickMessages } from "../../infrastructure/ai/quickMessages";
+import { emitAIStateChanged } from "./aiStateEvents";
+import { persistCommandBlocklistSetting, readCommandBlocklistSetting } from "./commandBlocklistSettings";
+import { rehydrateGlobalSftpBookmarks } from "./sftp/globalSftpBookmarks";
 import {
   INITIAL_HOSTS,
   INITIAL_SNIPPETS,
 } from "../../infrastructure/config/defaultData";
 import {
+  STORAGE_KEY_AI_COMMAND_BLOCKLIST,
+  STORAGE_KEY_AI_HOST_PERMISSIONS,
+  STORAGE_KEY_AI_QUICK_MESSAGES,
   STORAGE_KEY_CONNECTION_LOGS,
   STORAGE_KEY_CONNECTION_LOG_TERMINAL_DATA,
   STORAGE_KEY_GROUP_CONFIGS,
@@ -45,7 +58,9 @@ import {
   STORAGE_KEY_MANAGED_SOURCES,
   STORAGE_KEY_NOTE_GROUPS,
   STORAGE_KEY_NOTES,
+  STORAGE_KEY_PORT_FORWARDING,
   STORAGE_KEY_PROXY_PROFILES,
+  STORAGE_KEY_SFTP_GLOBAL_BOOKMARKS,
   STORAGE_KEY_SHELL_HISTORY,
   STORAGE_KEY_SNIPPET_PACKAGES,
   STORAGE_KEY_SNIPPETS,
@@ -134,7 +149,161 @@ type ExportableVaultData = {
   noteGroups?: string[];
   knownHosts?: KnownHost[];
   groupConfigs?: GroupConfig[];
+  /** Fork (clowder v2): optional extended sync categories applied alongside vault data. */
+  portForwardingRules?: PortForwardingRule[];
+  sftpBookmarks?: ProjectSftpBookmark[];
+  aiRules?: ProjectAIRules;
+  settings?: SyncPayload['settings'];
 };
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  Boolean(value) && typeof value === "object" && !Array.isArray(value);
+
+/**
+ * Merge imported host-bound SFTP bookmarks onto matching hosts without
+ * clobbering unrelated personal bookmarks.
+ */
+export function mergeImportedHostSftpBookmarks(
+  hosts: Host[],
+  bookmarks: readonly ProjectSftpBookmark[] | undefined,
+): Host[] {
+  if (!Array.isArray(bookmarks) || bookmarks.length === 0) return hosts;
+  const byHostId = new Map<string, SftpBookmark[]>();
+  for (const bm of bookmarks) {
+    if (!bm || typeof bm.hostId !== "string" || !bm.hostId || typeof bm.id !== "string" || !bm.id || typeof bm.path !== "string") {
+      continue;
+    }
+    const list = byHostId.get(bm.hostId) ?? [];
+    list.push({ id: bm.id, path: bm.path, label: bm.label || bm.path });
+    byHostId.set(bm.hostId, list);
+  }
+  if (byHostId.size === 0) return hosts;
+  return hosts.map((host) => {
+    const incoming = byHostId.get(host.id);
+    if (!incoming || incoming.length === 0) return host;
+    const merged = new Map<string, SftpBookmark>();
+    for (const existing of host.sftpBookmarks ?? []) {
+      if (existing?.id) merged.set(existing.id, existing);
+    }
+    for (const bm of incoming) {
+      merged.set(bm.id, bm);
+    }
+    return { ...host, sftpBookmarks: [...merged.values()] };
+  });
+}
+
+/**
+ * Apply extended v2 sync categories (`portForwardingRules`, standalone
+ * `sftpBookmarks`, and sanitized `aiRules` / `settings.ai`) into live local
+ * app state without EVER touching AI providers, API keys, web search keys, or
+ * personal device-local settings.
+ */
+export function applyExtendedVaultImportData(payload: Partial<ExportableVaultData>): void {
+  if (typeof globalThis.localStorage === "undefined") return;
+
+  if (Array.isArray(payload.portForwardingRules)) {
+    localStorageAdapter.write(
+      STORAGE_KEY_PORT_FORWARDING,
+      toPersistedPortForwardingRules(payload.portForwardingRules),
+    );
+  }
+
+  if (Array.isArray(payload.sftpBookmarks)) {
+    const standalone = payload.sftpBookmarks.filter(
+      (bm): bm is ProjectSftpBookmark =>
+        Boolean(bm) && typeof bm.id === "string" && bm.id.length > 0 && typeof bm.path === "string" && !bm.hostId,
+    );
+    if (standalone.length > 0) {
+      const existing = localStorageAdapter.read<SftpBookmark[]>(STORAGE_KEY_SFTP_GLOBAL_BOOKMARKS) ?? [];
+      const merged = new Map<string, SftpBookmark>();
+      for (const bm of existing) {
+        if (bm && typeof bm.id === "string" && bm.id) merged.set(bm.id, bm);
+      }
+      for (const bm of standalone) {
+        merged.set(bm.id, bm);
+      }
+      localStorageAdapter.write(STORAGE_KEY_SFTP_GLOBAL_BOOKMARKS, [...merged.values()]);
+      rehydrateGlobalSftpBookmarks();
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("sftp-bookmarks-changed"));
+      }
+    }
+  }
+
+  const rawAiSource = payload.aiRules ?? payload.settings?.ai;
+  if (rawAiSource !== undefined && isPlainRecord(rawAiSource)) {
+    const sanitized = sanitizeProjectAiRules(rawAiSource);
+    assertNoForbiddenAISecrets(sanitized);
+
+    if (Array.isArray(sanitized.commandBlocklist) && sanitized.commandBlocklist.length > 0) {
+      const localBlocklist = readCommandBlocklistSetting();
+      const mergedBlocklist = [...new Set([
+        ...localBlocklist,
+        ...migrateLegacyCommandBlocklist(sanitized.commandBlocklist),
+      ])].sort();
+      persistCommandBlocklistSetting(mergedBlocklist);
+      emitAIStateChanged(STORAGE_KEY_AI_COMMAND_BLOCKLIST);
+    }
+
+    if (Array.isArray(sanitized.hostPermissions) && sanitized.hostPermissions.length > 0) {
+      const existingPerms = localStorageAdapter.read<Array<Record<string, unknown>>>(STORAGE_KEY_AI_HOST_PERMISSIONS) ?? [];
+      const incomingByHostId = new Map<string, Record<string, unknown>>();
+      for (const perm of sanitized.hostPermissions) {
+        if (isPlainRecord(perm) && typeof perm.hostId === "string" && perm.hostId) {
+          incomingByHostId.set(perm.hostId, perm);
+        }
+      }
+      const nextPerms: Array<Record<string, unknown>> = [];
+      const seen = new Set<string>();
+      for (const existing of existingPerms) {
+        if (!isPlainRecord(existing) || typeof existing.hostId !== "string") continue;
+        const replacement = incomingByHostId.get(existing.hostId);
+        if (replacement) {
+          nextPerms.push(replacement);
+          seen.add(existing.hostId);
+        } else {
+          nextPerms.push(existing);
+        }
+      }
+      for (const [hostId, perm] of incomingByHostId) {
+        if (!seen.has(hostId)) nextPerms.push(perm);
+      }
+      localStorageAdapter.write(STORAGE_KEY_AI_HOST_PERMISSIONS, nextPerms);
+      emitAIStateChanged(STORAGE_KEY_AI_HOST_PERMISSIONS);
+    }
+
+    if (Array.isArray(sanitized.quickMessages) && sanitized.quickMessages.length > 0) {
+      const existingRaw = localStorageAdapter.read<Array<Record<string, unknown>>>(STORAGE_KEY_AI_QUICK_MESSAGES) ?? [];
+      const existingQms = sanitizeQuickMessages(existingRaw) as unknown as Array<Record<string, unknown>>;
+      const existingById = new Map<string, number>();
+      const personalSlugs = new Set<string>();
+      const nextQms: Array<Record<string, unknown>> = existingQms.map((entry, idx) => {
+        if (typeof entry.id === "string") existingById.set(entry.id, idx);
+        const rawEntry = existingRaw.find((raw) => isPlainRecord(raw) && raw.id === entry.id);
+        const hasProjectScope = Boolean(rawEntry && (typeof rawEntry.group === "string" || typeof rawEntry.projectId === "string"));
+        if (!hasProjectScope && typeof entry.slug === "string") {
+          personalSlugs.add(entry.slug);
+        }
+        return rawEntry ? { ...entry, ...(typeof rawEntry.group === "string" ? { group: rawEntry.group } : {}), ...(typeof rawEntry.projectId === "string" ? { projectId: rawEntry.projectId } : {}) } : entry;
+      });
+      for (const incoming of sanitized.quickMessages) {
+        if (!isPlainRecord(incoming) || typeof incoming.id !== "string" || typeof incoming.slug !== "string") continue;
+        if (personalSlugs.has(incoming.slug)) continue;
+        const existingIdx = existingById.get(incoming.id);
+        if (existingIdx !== undefined) {
+          const prev = nextQms[existingIdx];
+          const prevIsPersonal = typeof prev.group !== "string" && typeof prev.projectId !== "string";
+          if (!prevIsPersonal) nextQms[existingIdx] = incoming;
+        } else {
+          existingById.set(incoming.id, nextQms.length);
+          nextQms.push(incoming);
+        }
+      }
+      localStorageAdapter.write(STORAGE_KEY_AI_QUICK_MESSAGES, nextQms);
+      emitAIStateChanged(STORAGE_KEY_AI_QUICK_MESSAGES);
+    }
+  }
+}
 
 type LegacyKeyRecord = Record<string, unknown> & { id?: string; source?: string };
 
@@ -1968,10 +2137,10 @@ export const useVaultState = () => {
         // remote snippet/settings change cannot clear this device's recent-
         // hosts list. Timestamps present on the incoming hosts (local backups,
         // legacy cloud snapshots) still win as before.
+        const hostsWithTimestamps = retainLocalHostLastConnectedAt(payload.hosts, hostsRef.current) ?? payload.hosts;
+        const nextHosts = mergeImportedHostSftpBookmarks(hostsWithTimestamps, payload.sftpBookmarks);
         encryptedWrites.push(
-          updateHosts(
-            retainLocalHostLastConnectedAt(payload.hosts, hostsRef.current) ?? payload.hosts,
-          ).then(() => undefined),
+          updateHosts(nextHosts).then(() => undefined),
         );
       }
       if (payload.keys) encryptedWrites.push(updateKeys(payload.keys));
@@ -1990,6 +2159,7 @@ export const useVaultState = () => {
       if (payload.noteGroups) updateNoteGroups(payload.noteGroups);
       if (payload.knownHosts) updateKnownHosts(payload.knownHosts);
       if (Array.isArray(payload.groupConfigs)) encryptedWrites.push(updateGroupConfigs(payload.groupConfigs));
+      applyExtendedVaultImportData(payload);
       return Promise.all(encryptedWrites).then(() => undefined);
     },
     [

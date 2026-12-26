@@ -62,8 +62,13 @@ jobs:
           domain/projectSpaces.ts
           domain/teamSync.ts
           domain/clowderServer/
+          application/app/InWindowSettingsLayer.tsx
+          application/state/inWindowSettingsStore.ts
           application/state/projects/
           application/state/clowderServer/
+          components/SettingsPage.tsx
+          components/TopTabs.tsx
+          components/settings/SettingsFocusContext.tsx
           components/projects/
           components/clowderServer/
           components/cloud-sync/
@@ -76,6 +81,7 @@ jobs:
           electron/bridges/autoUpdateBridge.cjs
           electron/bridges/clowderServerBridge.cjs
           electron/bridges/githubRepoBridge.cjs
+          electron/bridges/windowManager/externalWindows.cjs
 
       - name: Clowder unit, component and workflow tests
         run: >-
@@ -86,6 +92,9 @@ jobs:
           domain/githubRepo*.test.ts
           domain/project*.test.ts
           domain/teamSync.test.ts
+          application/localVaultBackups.fork.test.ts
+          application/state/inWindowSettingsStore.test.ts
+          application/state/singleWindowPolicy.test.ts
           application/state/projects/*.test.ts
           application/state/clowderServer/*.test.ts
           application/state/useUpdateCheck.fork.test.ts
@@ -95,16 +104,28 @@ jobs:
           components/ClowderServerAccounts.test.tsx
           components/cloud-sync/*.test.tsx
           components/settings/SettingsApplicationTab.fork.test.tsx
+          components/settings/SettingsFocusContext.test.tsx
           infrastructure/services/adapters/GitHubRepoAdapter.test.ts
+          electron/clowderDataMigration.test.cjs
+          electron/clowderLegacySafeStorage.test.cjs
+          electron/linuxPasswordStore.test.cjs
+          electron/mainWindowReuse.test.cjs
           electron/tilingWm.test.cjs
+          electron/preload/api.v2Bridges.test.cjs
           electron/bridges/autoUpdateBridge.test.cjs
+          electron/bridges/clowderCloudProbe.test.cjs
+          electron/bridges/clowderProjectVaults.test.cjs
           electron/bridges/clowderServerBridge.test.cjs
           electron/bridges/clowderServer/{account,accountStore,codes,crypto,http,project,sshDeploy}.test.cjs
+          electron/bridges/githubAuthBridge.test.cjs
           electron/bridges/githubRepoBridge.test.cjs
           electron/bridges/githubRepo/{apiClient,crypto,deviceAuth,pins,tokenStore}.test.cjs
+          electron/bridges/vaultBackupBridge.fork.test.cjs
+          scripts/afterPackMacUuid.test.cjs
           scripts/clowder-build-workflow.test.cjs
           scripts/clowder-release.test.cjs
           scripts/clowder-mac-scripts.test.cjs
+          scripts/electron-builder-config.test.cjs
           scripts/github-workflow-ci.test.cjs
           scripts/github-workflow-build.test.cjs
 

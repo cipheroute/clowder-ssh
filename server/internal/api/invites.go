@@ -78,6 +78,9 @@ func (s *Server) handleInviteCreate(w http.ResponseWriter, r *http.Request) {
 		if err := requireRole(p, "owner"); err != nil {
 			return err
 		}
+		if err := requireKeyOwner(tx, p, a.AccountID); err != nil {
+			return err
+		}
 		if req.KeyVersion != p.KeyVersion {
 			return errKeyRotated
 		}
@@ -164,6 +167,9 @@ func (s *Server) handleInviteRevoke(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		if err := requireRole(p, "owner"); err != nil {
+			return err
+		}
+		if err := requireKeyOwner(tx, p, a.AccountID); err != nil {
 			return err
 		}
 		id := r.PathValue("id")

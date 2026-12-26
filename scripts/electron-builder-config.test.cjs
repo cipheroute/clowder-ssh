@@ -372,3 +372,21 @@ test("linux FPM packages use the custom post-install template", () => {
     );
   }
 });
+
+test("packaged builds bundle server/install.sh for VPS auto-deployment on Linux, macOS, and Windows", () => {
+  const fs = require("node:fs");
+  const scriptPath = path.join(__dirname, "..", "server", "install.sh");
+  assert.ok(fs.existsSync(scriptPath), "server/install.sh must exist in the repository");
+  assert.ok(
+    config.files.includes("server/install.sh"),
+    "build.files must include server/install.sh so app.asar contains the VPS installer",
+  );
+  for (const platform of ["mac", "win", "linux"]) {
+    const extras = config[platform]?.extraResources;
+    assert.ok(Array.isArray(extras), `${platform}.extraResources must be an array`);
+    assert.ok(
+      extras.some((entry) => entry && entry.from === "server/install.sh" && entry.to === "server/install.sh"),
+      `${platform}.extraResources must bundle server/install.sh`,
+    );
+  }
+});

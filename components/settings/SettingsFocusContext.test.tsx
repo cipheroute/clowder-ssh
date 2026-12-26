@@ -11,6 +11,9 @@ import {
   resetInWindowSettingsStoreForTest,
 } from "../../application/state/inWindowSettingsStore.ts";
 import { useWindowControls } from "../../application/state/useWindowControls.ts";
+import { I18nProvider } from "../../application/i18n/I18nProvider.tsx";
+import { SettingsSearchControl } from "./SettingsSearchControl.tsx";
+import { ThemeSelectModal } from "./ThemeSelectModal.tsx";
 
 test("SettingsFocusProvider receives same-window queueSettingsFocus updates while already mounted", async () => {
   const dom = installDomEnvironment();
@@ -122,6 +125,107 @@ test("useWindowControls routes open/closeSettingsWindow in-window when host is m
     assert.equal(bridgeCloseCalls, 1);
   } finally {
     resetInWindowSettingsStoreForTest();
+    await renderer.unmount();
+    dom.cleanup();
+  }
+});
+
+test("ThemeSelectModal exposes data-state=open, data-dialog-close=true, and stops Escape propagation", async () => {
+  const dom = installDomEnvironment();
+  let closed = 0;
+  let windowEscapeSeen = false;
+  const onWindowEscape = (event: KeyboardEvent) => {
+    if (event.key === "Escape" && !event.defaultPrevented) {
+      windowEscapeSeen = true;
+    }
+  };
+  dom.window.addEventListener("keydown", onWindowEscape);
+  const renderer = await createDomRenderer(dom.document);
+
+  try {
+    await renderer.render(
+      <I18nProvider locale="en">
+        <ThemeSelectModal
+          open
+          onClose={() => {
+            closed += 1;
+          }}
+          selectedThemeId="dark"
+          onSelect={() => {}}
+        />
+      </I18nProvider>,
+    );
+
+    const dialog = dom.document.querySelector('[role="dialog"][data-state="open"]');
+    assert.ok(dialog, "ThemeSelectModal must mark its dialog with data-state='open'");
+    const closeBtn = dialog?.querySelector('[data-dialog-close="true"]');
+    assert.ok(closeBtn, "ThemeSelectModal must mark its close button with data-dialog-close='true'");
+
+    await act(async () => {
+      const event = new dom.window.KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+      });
+      dom.document.dispatchEvent(event);
+    });
+
+    assert.equal(closed, 1);
+    assert.equal(windowEscapeSeen, false, "Escape handled by ThemeSelectModal must not bubble unprevented to SettingsPage");
+  } finally {
+    dom.window.removeEventListener("keydown", onWindowEscape);
+    await renderer.unmount();
+    dom.cleanup();
+  }
+});
+
+test("SettingsSearchControl ignores Escape while App Lock overlay is active and collapses when unlocked", async () => {
+  const dom = installDomEnvironment();
+  const renderer = await createDomRenderer(dom.document);
+
+  try {
+    await renderer.render(
+      <I18nProvider locale="en">
+        <SettingsFocusProvider>
+          <SettingsSearchControl includePlugins={false} />
+        </SettingsFocusProvider>
+      </I18nProvider>,
+    );
+
+    const openBtn = dom.document.getElementById("settings-search-open");
+    assert.ok(openBtn, "search open button should render");
+    await act(async () => {
+      openBtn.click();
+    });
+    assert.ok(dom.document.querySelector('[role="combobox"]'), "search input should expand");
+
+    const lockOverlay = dom.document.createElement("div");
+    lockOverlay.setAttribute("data-app-lock-overlay", "true");
+    dom.document.body.appendChild(lockOverlay);
+
+    await act(async () => {
+      dom.document.dispatchEvent(
+        new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+    });
+    assert.ok(
+      dom.document.querySelector('[role="combobox"]'),
+      "Escape while App Lock is active must not collapse Settings search",
+    );
+
+    lockOverlay.remove();
+    let escapeEvent!: KeyboardEvent;
+    await act(async () => {
+      escapeEvent = new dom.window.KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+      });
+      dom.document.dispatchEvent(escapeEvent);
+    });
+    assert.equal(escapeEvent.defaultPrevented, true);
+    assert.equal(dom.document.querySelector('[role="combobox"]'), null);
+  } finally {
     await renderer.unmount();
     dom.cleanup();
   }

@@ -1247,16 +1247,15 @@ cmd_s3() {
 # (doctor asks from this machine, which never passes the firewall).
 cmd_doctor() {
   need_root
-  local as_json=0 arg ufw_status="" st p missing="" rc=0
+  local as_json=0 arg ufw_status="" st missing="" rc=0
   for arg in "$@"; do
     [[ "$arg" == "--json" || "$arg" == "-json" ]] && as_json=1
   done
   if command -v ufw >/dev/null; then
     st="$(ufw status 2>/dev/null || true)"
     if grep -q '^Status: active' <<<"$st"; then
-      for p in 80/tcp 443/tcp; do
-        grep -qE "^${p}[[:space:]]+ALLOW" <<<"$st" || missing+=" ${p}"
-      done
+      grep -qiE '^(80(/tcp)?|http(/tcp)?)[[:space:]]+ALLOW' <<<"$st" || missing+=" 80/tcp"
+      grep -qiE '^(443(/tcp)?|https(/tcp)?)[[:space:]]+ALLOW' <<<"$st" || missing+=" 443/tcp"
       if [[ -n "$missing" ]]; then
         ufw_status="missing:${missing# }"
       else
@@ -1314,18 +1313,18 @@ cmd_status() {
     shift
   done
   need_root
-  local domain
+  local domain listen="$LISTEN" env_listen
   domain="$(state_get domain)"
+  if [[ -r "$ENV_FILE" ]]; then
+    env_listen="$(sed -n 's/^CLOWDER_LISTEN=//p' "$ENV_FILE" | tail -1)"
+    [[ -n "$env_listen" ]] && listen="$env_listen"
+  fi
   if ((as_json)); then
-    local url incomplete listen="$LISTEN" env_listen ver=""
+    local url incomplete ver=""
     local installed=false install_incomplete=false svc_active=false caddy_active=false
     local local_healthy=false https_healthy=false healthy=false setup_code_ready=false
     url="$(state_get url)"
     incomplete="$(state_get install_incomplete)"
-    if [[ -r "$ENV_FILE" ]]; then
-      env_listen="$(sed -n 's/^CLOWDER_LISTEN=//p' "$ENV_FILE" | tail -1)"
-      [[ -n "$env_listen" ]] && listen="$env_listen"
-    fi
     [[ "$incomplete" == 1 ]] && install_incomplete=true
     if [[ -x "$BIN" ]]; then
       ver="$("$BIN" version 2>/dev/null || true)"
@@ -1358,7 +1357,7 @@ cmd_status() {
   if [[ -x "$PREV" ]]; then
     printf 'прежняя:       %s (для отката)\n' "$("$PREV" version)"
   fi
-  printf 'локально:      %s\n' "$(curl -fsS --max-time 5 "http://${LISTEN}/v1/info" 2>/dev/null || echo 'не отвечает')"
+  printf 'локально:      %s\n' "$(curl -fsS --max-time 5 "http://${listen}/v1/info" 2>/dev/null || echo 'не отвечает')"
   if [[ -n "$domain" ]]; then
     printf 'https:         %s\n' "$(curl -fsS --max-time 10 "https://${domain}/v1/info" 2>/dev/null || echo 'не отвечает')"
     printf 'сертификат:    %s\n' "$(echo | openssl s_client -servername "$domain" -connect "${domain}:443" 2>/dev/null |

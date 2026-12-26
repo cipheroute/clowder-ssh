@@ -683,6 +683,7 @@ function decryptMeta({ envelope, projectId, keyVersion, projectKey, iv, cipherte
   let kv = keyVersion;
   let ivRaw = iv;
   let ctRaw = ciphertext;
+  let outerUpdatedBy;
 
   if (envelope !== undefined) {
     const env = parseEnvelopeInput(envelope);
@@ -699,6 +700,7 @@ function decryptMeta({ envelope, projectId, keyVersion, projectKey, iv, cipherte
     kv = env.keyVersion;
     ivRaw = env.iv;
     ctRaw = env.ciphertext;
+    outerUpdatedBy = env.updatedBy;
   }
 
   const validPid = checkProjectId(pid);
@@ -720,6 +722,25 @@ function decryptMeta({ envelope, projectId, keyVersion, projectKey, iv, cipherte
   }
   if (parsed.keyVersion !== validKv) {
     throw new GitHubRepoCryptoError("decrypt_failed", "inner meta keyVersion mismatch");
+  }
+  if (
+    outerUpdatedBy !== undefined &&
+    outerUpdatedBy !== null &&
+    outerUpdatedBy !== "" &&
+    typeof parsed.updatedBy === "string" &&
+    parsed.updatedBy !== ""
+  ) {
+    let normOuter;
+    let normInner;
+    try {
+      normOuter = normalizeGitHubLogin(outerUpdatedBy);
+      normInner = normalizeGitHubLogin(parsed.updatedBy);
+    } catch {
+      throw new GitHubRepoCryptoError("decrypt_failed", "meta envelope updatedBy mismatch");
+    }
+    if (normOuter !== normInner) {
+      throw new GitHubRepoCryptoError("decrypt_failed", "meta envelope updatedBy mismatch");
+    }
   }
   return {
     v: CRYPTO_VERSION,

@@ -21,6 +21,7 @@ import { useCustomThemes, useCustomThemeActions } from '../../application/state/
 import { parseItermcolors } from '../../infrastructure/parsers/itermcolorsParser';
 import { CustomThemeModal } from './CustomThemeModal';
 import { Button } from '../ui/button';
+import { isAppLockOverlayActive } from '../../infrastructure/appLockOverlayDom';
 import { cn } from '../../lib/utils';
 import { TerminalTheme } from '../../domain/models';
 
@@ -509,7 +510,11 @@ export const ThemeCustomizeModal: React.FC<ThemeCustomizeModalProps> = ({
     useEffect(() => {
         if (!open) return;
         const handleKeyDown = (e: KeyboardEvent) => {
-            if (e.key === 'Escape' && !editingTheme) handleCancel();
+            if (e.key !== 'Escape' || editingTheme || e.defaultPrevented || e.isComposing) return;
+            if (isAppLockOverlayActive()) return;
+            e.preventDefault();
+            e.stopPropagation();
+            handleCancel();
         };
         document.addEventListener('keydown', handleKeyDown);
         return () => document.removeEventListener('keydown', handleKeyDown);
@@ -529,6 +534,9 @@ export const ThemeCustomizeModal: React.FC<ThemeCustomizeModalProps> = ({
         <div
             className="fixed inset-0 z-[200] flex items-center justify-center bg-black/60"
             onClick={handleBackdropClick}
+            role="dialog"
+            aria-modal="true"
+            data-state="open"
         >
             <div
                 className="w-[800px] h-[560px] bg-background border border-border rounded-2xl shadow-2xl flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-200"
@@ -543,7 +551,10 @@ export const ThemeCustomizeModal: React.FC<ThemeCustomizeModalProps> = ({
                         <h2 className="text-sm font-semibold text-foreground">{t('terminal.themeModal.title')}</h2>
                     </div>
                     <button
+                        type="button"
+                        data-dialog-close="true"
                         onClick={handleCancel}
+                        aria-label={t('common.close')}
                         className="w-8 h-8 rounded-lg flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
                     >
                         <X size={16} />

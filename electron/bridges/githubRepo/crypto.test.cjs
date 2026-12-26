@@ -930,3 +930,33 @@ test("edge cases: large 200 KiB payload, non-canonical base64url, truncated ciph
   assert.equal(c.fromB64u(pub.signPub).length, 32);
   assert.match(pub.fingerprint, /^[0-9a-f]{4}( [0-9a-f]{4}){7}$/);
 });
+
+test("decryptMeta rejects tampered outer envelope.updatedBy that disagrees with encrypted meta.updatedBy", () => {
+  const projectKey = c.generateProjectKey();
+  const lead = c.generateIdentityKeyPair();
+  const meta = {
+    v: 1,
+    projectId: PROJECT_ID,
+    spaceId: "p234567234567234",
+    projectName: "Auth Meta",
+    keyVersion: 1,
+    owners: [{ githubLogin: "alice", signPub: c.b64u(lead.signPub) }],
+    createdAt: 1735000000000,
+    updatedAt: 1735000000000,
+    updatedBy: "bob",
+  };
+  const env = c.encryptMeta({
+    projectId: PROJECT_ID,
+    keyVersion: 1,
+    projectKey,
+    meta,
+    updatedBy: "bob",
+  });
+  const ok = c.decryptMeta({ envelope: env, projectKey });
+  assert.equal(ok.meta.updatedBy, "bob");
+
+  assert.throws(
+    () => c.decryptMeta({ envelope: { ...env, updatedBy: "mallory" }, projectKey }),
+    (e) => e instanceof c.GitHubRepoCryptoError && e.code === "decrypt_failed",
+  );
+});

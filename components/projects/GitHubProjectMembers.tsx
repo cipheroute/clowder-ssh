@@ -22,6 +22,11 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useI18n } from '../../application/i18n/I18nProvider';
 import { dismissSecretsToChange } from '../../application/state/clowderServer/serverMembers';
 import { localClowderProjectsStorage } from '../../application/state/projects/clowderProjectsStartup';
+import {
+  getGitHubRepoManager,
+  GitHubRepoManager,
+  isGitHubRepoClientError,
+} from '../../application/state/projects/githubRepoManager';
 import { resolveLocalSyncVaultChannel } from '../../application/state/projects/projectSyncChannels';
 import { projectTeamSyncStateFor } from '../../application/state/projects/projectTeamSyncState';
 import { teamSliceRulesForChannel } from '../../application/state/projects/teamSliceRules';
@@ -34,9 +39,12 @@ import { secretItemsOf, type SecretItem } from '../../domain/clowderServer/membe
 import {
   canGitHubRoleManageMembers,
   GITHUB_REPO_MEMBERS_PATH,
+  githubRoleToClowderRole,
   isValidGitHubLogin,
   normalizeGitHubLogin,
   validateGitHubMembersFile,
+  type GitHubCompromisedSecretHint,
+  type GitHubProjectRecord,
   type GitHubRepoMemberRecord,
   type GitHubRole,
 } from '../../domain/githubRepoContract';
@@ -146,6 +154,40 @@ function describeBridgeError(t: Translate, error?: GitHubRepoError | null): stri
       return error.message?.trim()
         || tx(t, 'githubProject.error.unknown', 'Something went wrong while contacting GitHub.');
   }
+}
+
+function secretHintToItemKind(kind: GitHubCompromisedSecretHint['kind']): SecretItem['kind'] | null {
+  switch (kind) {
+    case 'host':
+      return 'hosts';
+    case 'key':
+      return 'keys';
+    case 'identity':
+      return 'identities';
+    case 'proxy_profile':
+      return 'proxyProfiles';
+    default:
+      return null;
+  }
+}
+
+function mergeRepoSecretHints(
+  localItems: readonly SecretItem[],
+  hints: readonly GitHubCompromisedSecretHint[],
+): SecretItem[] {
+  const byKey = new Map<string, SecretItem>();
+  for (const item of localItems) {
+    byKey.set(`${item.kind}:${item.id}`, item);
+  }
+  for (const hint of hints) {
+    const mappedKind = secretHintToItemKind(hint.kind);
+    if (!mappedKind) continue;
+    const key = `${mappedKind}:${hint.id}`;
+    if (!byKey.has(key)) {
+      byKey.set(key, { kind: mappedKind, id: hint.id, label: hint.label });
+    }
+  }
+  return [...byKey.values()];
 }
 
 function secretItemKindLabel(t: Translate, kind: SecretItem['kind']): string {
@@ -441,7 +483,7 @@ const GitHubInviteCodeDialog: React.FC<{
   return (
     <Dialog open={invite !== null} onOpenChange={(open) => !open && onClose()}>
       <DialogContent
-        className="max-w-[calc(100vw-2rem)] overflow-hidden sm:max-w-[540px] z-[70]"
+        className="max-w-[calc(100vw-2rem)] grid-cols-[minmax(0,1fr)] overflow-hidden sm:max-w-[540px] z-[70]"
         data-github-invite-dialog
       >
         <DialogHeader className="min-w-0 pr-6">
@@ -576,6 +618,28 @@ export const GitHubProjectMembers: React.FC<GitHubProjectMembersProps> = ({
 
   const effectiveKeyVersion = Math.max(keyVersion, localKeyVersion);
 
+  const projectRecord = useMemo<GitHubProjectRecord>(() => ({
+    id: localProjectId,
+    uid: localProjectId,
+    type: 'github_repo',
+    kind: 'github_repo',
+    name: projectName,
+    createdAt: 0,
+    owner,
+    repo,
+    branch,
+    githubLogin: currentUserLogin,
+    role,
+    keyVersion: effectiveKeyVersion,
+    projectId: remoteProjectId,
+    isPersonal: false,
+  }), [branch, currentUserLogin, effectiveKeyVersion, localProjectId, owner, projectName, remoteProjectId, repo, role]);
+
+  const manager = useMemo(
+    () => (bridgeProp ? new GitHubRepoManager({ bridge: bridgeProp }) : getGitHubRepoManager()),
+    [bridgeProp],
+  );
+
   const loadMemberDirectory = useCallback(async (): Promise<GitHubRepoMemberRecord[]> => {
     if (!bridge || typeof bridge.getFile !== 'function') return [];
     try {
@@ -614,6 +678,19 @@ export const GitHubProjectMembers: React.FC<GitHubProjectMembersProps> = ({
         loadMemberDirectory(),
       ]);
       if (collabRes.ok === false) {
+        if (collabRes.error.code === 'forbidden' || collabRes.error.status === 403) {
+          setMemberRecords(records);
+          setPendingInvitations([]);
+          setCollaborators(
+            records.map((rec, index) => ({
+              id: rec.githubUserId ?? index + 1,
+              login: rec.githubLogin,
+              role: rec.role,
+              clowderRole: githubRoleToClowderRole(rec.role),
+            })),
+          );
+          return;
+        }
         setError(describeBridgeError(t, collabRes.error));
         return;
       }
@@ -642,36 +719,6 @@ export const GitHubProjectMembers: React.FC<GitHubProjectMembersProps> = ({
   const leads = useMemo(
     () => collaborators.filter((collab) => collab.role === 'admin'),
     [collaborators],
-  );
-
-  const buildRotationRecipients = useCallback(
-    (
-      currentCollaborators: readonly GitHubRepoCollaborator[],
-      records: readonly GitHubRepoMemberRecord[],
-      excludeLogin?: string,
-    ) => {
-      const excluded = excludeLogin ? normalizeGitHubLogin(excludeLogin) : null;
-      const roleByLogin = new Map<string, GitHubRole>();
-      for (const collab of currentCollaborators) {
-        roleByLogin.set(normalizeGitHubLogin(collab.login), collab.role);
-      }
-      return records
-        .filter((record) => {
-          const login = normalizeGitHubLogin(record.githubLogin);
-          if (excluded && login === excluded) return false;
-          return roleByLogin.size === 0 || roleByLogin.has(login);
-        })
-        .map((record) => {
-          const login = normalizeGitHubLogin(record.githubLogin);
-          return {
-            githubLogin: login,
-            boxPub: record.boxPub,
-            signPub: record.signPub,
-            role: roleByLogin.get(login) ?? record.role,
-          };
-        });
-    },
-    [],
   );
 
   const handleAddMember = useCallback(async (event: React.FormEvent) => {
@@ -777,18 +824,14 @@ export const GitHubProjectMembers: React.FC<GitHubProjectMembersProps> = ({
 
   const handleRoleChange = useCallback(async (member: GitHubRepoCollaborator, nextRole: GitHubRole) => {
     if (!isLead || disabled || busy || !bridge || member.role === nextRole) return;
+    const previousKeyVersion = effectiveKeyVersion;
     setBusy(true);
     try {
-      const res = await bridge.setCollaboratorRole({
-        owner,
-        repo,
+      const res = await manager.manageMembers(projectRecord, {
+        type: 'changeRole',
         username: member.login,
         role: nextRole,
       });
-      if (res.ok === false) {
-        toast.error(describeBridgeError(t, res.error), tx(t, 'githubProject.members.roleFailedTitle', 'Could not update role'));
-        return;
-      }
       setCollaborators((prev) =>
         prev.map((entry) =>
           normalizeGitHubLogin(entry.login) === normalizeGitHubLogin(member.login)
@@ -796,6 +839,14 @@ export const GitHubProjectMembers: React.FC<GitHubProjectMembersProps> = ({
             : entry,
         ),
       );
+      if (res.action === 'changeRole' && typeof res.newKeyVersion === 'number') {
+        setLocalKeyVersion(res.newKeyVersion);
+        onKeyRotated?.({
+          keyVersion: res.newKeyVersion,
+          previousKeyVersion,
+          keyPin: res.keyPin ?? '',
+        });
+      }
       toast.success(
         tx(t, 'githubProject.members.roleUpdatedToast', 'Updated @{username} to {role}.', {
           username: member.login,
@@ -805,45 +856,60 @@ export const GitHubProjectMembers: React.FC<GitHubProjectMembersProps> = ({
       onMemberChanged?.();
       await loadMembers();
     } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : tx(t, 'githubProject.error.unknown', 'Something went wrong while contacting GitHub.'),
-        tx(t, 'githubProject.members.roleFailedTitle', 'Could not update role'),
-      );
+      const msg = isGitHubRepoClientError(err)
+        ? describeBridgeError(t, { code: err.code, message: err.message, status: err.status })
+        : (err instanceof Error ? err.message : tx(t, 'githubProject.error.unknown', 'Something went wrong while contacting GitHub.'));
+      toast.error(msg, tx(t, 'githubProject.members.roleFailedTitle', 'Could not update role'));
     } finally {
       setBusy(false);
     }
-  }, [bridge, busy, disabled, isLead, loadMembers, onMemberChanged, owner, repo, t]);
+  }, [bridge, busy, disabled, effectiveKeyVersion, isLead, loadMembers, manager, onKeyRotated, onMemberChanged, projectRecord, t]);
 
   const handleConfirmRemove = useCallback(async () => {
     if (!removing || !isLead || !bridge) return;
     const target = removing;
+    const previousKeyVersion = effectiveKeyVersion;
     setBusy(true);
     try {
-      const removeRes = await bridge.removeCollaborator({
-        owner,
-        repo,
+      const res = await manager.manageMembers(projectRecord, {
+        type: 'remove',
         username: target.login,
       });
-      if (removeRes.ok === false) {
-        toast.error(describeBridgeError(t, removeRes.error), tx(t, 'githubProject.members.removeFailedTitle', 'Could not remove member'));
+      if (res.action !== 'remove') {
         setRemoving(null);
         return;
       }
 
-      const freshRecords = memberRecords.length > 0 ? memberRecords : await loadMemberDirectory();
-      const recipients = buildRotationRecipients(collaborators, freshRecords, target.login);
-      const rotateRes = await bridge.rotateProjectKey({
-        projectId: remoteProjectId,
-        owner,
-        repo,
-        recipients,
-        removedLogin: target.login,
-      });
+      const localItems = collectProjectSecretItems(localProjectId, vault, groupPath, secretItems);
+      const items = mergeRepoSecretHints(localItems, res.secretsToChange);
 
-      const items = collectProjectSecretItems(localProjectId, vault, groupPath, secretItems);
-      let nextChecklist: GitHubSecretChecklistState;
-      if (rotateRes.ok === false) {
-        const reason = describeBridgeError(t, rotateRes.error);
+      setLocalKeyVersion(res.newKeyVersion);
+      onKeyRotated?.({
+        keyVersion: res.newKeyVersion,
+        previousKeyVersion,
+        keyPin: res.keyPin,
+      });
+      toast.success(
+        tx(
+          t,
+          'githubProject.members.removedRotatedToast',
+          'Removed @{username} and rotated project key to v{version}.',
+          { username: target.login, version: res.newKeyVersion },
+        ),
+      );
+      const nextChecklist = mergeSecretChecklist(checklist, target.login, items, false);
+      setLastRemovedLogin(target.login);
+      setChecklist(nextChecklist);
+      writeGitHubSecretsChecklist(localProjectId, nextChecklist);
+      setRemoving(null);
+      onMemberChanged?.();
+      await loadMembers();
+    } catch (err) {
+      const reason = isGitHubRepoClientError(err)
+        ? describeBridgeError(t, { code: err.code, message: err.message, status: err.status })
+        : (err instanceof Error ? err.message : tx(t, 'githubProject.error.unknown', 'Something went wrong while contacting GitHub.'));
+      if (err && typeof err === 'object' && (err as { collaboratorRemoved?: boolean }).collaboratorRemoved === true) {
+        const items = collectProjectSecretItems(localProjectId, vault, groupPath, secretItems);
         toast.warning(
           tx(
             t,
@@ -852,57 +918,33 @@ export const GitHubProjectMembers: React.FC<GitHubProjectMembersProps> = ({
             { username: target.login, reason },
           ),
         );
-        nextChecklist = mergeSecretChecklist(checklist, target.login, items, true, reason);
-      } else {
-        setLocalKeyVersion(rotateRes.keyVersion);
-        onKeyRotated?.({
-          keyVersion: rotateRes.keyVersion,
-          previousKeyVersion: rotateRes.previousKeyVersion,
-          keyPin: rotateRes.keyPin,
-        });
-        toast.success(
-          tx(
-            t,
-            'githubProject.members.removedRotatedToast',
-            'Removed @{username} and rotated project key to v{version}.',
-            { username: target.login, version: rotateRes.keyVersion },
-          ),
-        );
-        nextChecklist = mergeSecretChecklist(checklist, target.login, items, false);
+        const nextChecklist = mergeSecretChecklist(checklist, target.login, items, true, reason);
+        setLastRemovedLogin(target.login);
+        setChecklist(nextChecklist);
+        writeGitHubSecretsChecklist(localProjectId, nextChecklist);
+        setRemoving(null);
+        onMemberChanged?.();
+        await loadMembers();
+        return;
       }
-
-      setLastRemovedLogin(target.login);
-      setChecklist(nextChecklist);
-      writeGitHubSecretsChecklist(localProjectId, nextChecklist);
-      setRemoving(null);
-      onMemberChanged?.();
-      await loadMembers();
-    } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : tx(t, 'githubProject.error.unknown', 'Something went wrong while contacting GitHub.'),
-        tx(t, 'githubProject.members.removeFailedTitle', 'Could not remove member'),
-      );
+      toast.error(reason, tx(t, 'githubProject.members.removeFailedTitle', 'Could not remove member'));
       setRemoving(null);
     } finally {
       setBusy(false);
     }
   }, [
     bridge,
-    buildRotationRecipients,
     checklist,
-    collaborators,
+    effectiveKeyVersion,
     groupPath,
     isLead,
-    loadMemberDirectory,
     loadMembers,
     localProjectId,
-    memberRecords,
+    manager,
     onKeyRotated,
     onMemberChanged,
-    owner,
-    remoteProjectId,
+    projectRecord,
     removing,
-    repo,
     secretItems,
     t,
     vault,
@@ -910,26 +952,17 @@ export const GitHubProjectMembers: React.FC<GitHubProjectMembersProps> = ({
 
   const handleRetryRotate = useCallback(async () => {
     if (!isLead || disabled || busy || !bridge) return;
+    const previousKeyVersion = effectiveKeyVersion;
     setBusy(true);
     try {
-      const freshRecords = memberRecords.length > 0 ? memberRecords : await loadMemberDirectory();
-      const recipients = buildRotationRecipients(collaborators, freshRecords, lastRemovedLogin);
-      const rotateRes = await bridge.rotateProjectKey({
-        projectId: remoteProjectId,
-        owner,
-        repo,
-        recipients,
-        ...(lastRemovedLogin ? { removedLogin: lastRemovedLogin } : {}),
+      const rotated = await manager.rotateProjectKey(projectRecord, {
+        ...(lastRemovedLogin ? { removedUsername: lastRemovedLogin } : {}),
       });
-      if (rotateRes.ok === false) {
-        toast.error(describeBridgeError(t, rotateRes.error), tx(t, 'githubProject.members.rotateFailedTitle', 'Key rotation failed'));
-        return;
-      }
-      setLocalKeyVersion(rotateRes.keyVersion);
+      setLocalKeyVersion(rotated.newKeyVersion);
       onKeyRotated?.({
-        keyVersion: rotateRes.keyVersion,
-        previousKeyVersion: rotateRes.previousKeyVersion,
-        keyPin: rotateRes.keyPin,
+        keyVersion: rotated.newKeyVersion,
+        previousKeyVersion,
+        keyPin: rotated.keyPin,
       });
       if (checklist) {
         const cleared: GitHubSecretChecklistState = {
@@ -943,28 +976,33 @@ export const GitHubProjectMembers: React.FC<GitHubProjectMembersProps> = ({
       }
       toast.success(
         tx(t, 'githubProject.members.rotatedToast', 'Project key rotated to v{version}.', {
-          version: rotateRes.keyVersion,
+          version: rotated.newKeyVersion,
         }),
       );
+      onMemberChanged?.();
+      await loadMembers();
+    } catch (err) {
+      const msg = isGitHubRepoClientError(err)
+        ? describeBridgeError(t, { code: err.code, message: err.message, status: err.status })
+        : (err instanceof Error ? err.message : tx(t, 'githubProject.error.unknown', 'Something went wrong while contacting GitHub.'));
+      toast.error(msg, tx(t, 'githubProject.members.rotateFailedTitle', 'Key rotation failed'));
     } finally {
       setBusy(false);
     }
   }, [
     bridge,
-    buildRotationRecipients,
     busy,
     checklist,
-    collaborators,
     disabled,
+    effectiveKeyVersion,
     isLead,
     lastRemovedLogin,
-    loadMemberDirectory,
+    loadMembers,
     localProjectId,
-    memberRecords,
+    manager,
     onKeyRotated,
-    owner,
-    remoteProjectId,
-    repo,
+    onMemberChanged,
+    projectRecord,
     t,
   ]);
 
@@ -1125,7 +1163,7 @@ export const GitHubProjectMembers: React.FC<GitHubProjectMembersProps> = ({
                         onValueChange={(value) => void handleRoleChange(member, value as GitHubRole)}
                       >
                         <SelectTrigger
-                          className="h-8 w-[150px]"
+                          className="h-8 w-[150px] max-w-full"
                           aria-label={tx(t, 'githubProject.members.roleSelectAria', 'Role for @{username}', {
                             username: member.login,
                           })}
@@ -1263,7 +1301,7 @@ export const GitHubProjectMembers: React.FC<GitHubProjectMembersProps> = ({
                 onValueChange={(value) => setNewRole(value as GitHubRole)}
               >
                 <SelectTrigger
-                  className="h-9 w-[160px]"
+                  className="h-9 w-[160px] max-w-full"
                   aria-label={tx(t, 'githubProject.members.newRoleAria', 'New member role')}
                   data-github-add-role
                 >

@@ -730,7 +730,12 @@ test("tray icon event registration is platform-dependent", async () => {
     assert.ok(trayInstance, "Tray instance should be created");
     assert.ok(trayInstance.handlers.has("click"), "win32 tray should have click handler");
     assert.ok(trayInstance.handlers.has("right-click"), "win32 tray should have right-click handler");
-    assert.equal(trayInstance.contextMenu, null, "win32 tray should not set a context menu");
+    assert.ok(trayInstance.contextMenu, "win32 tray should attach a native context menu");
+    const winLabels = trayInstance.contextMenu.template.map((item) => item.label);
+    assert.ok(winLabels.includes("Open Main Window"), "win32 context menu should include Open Main Window");
+    assert.ok(winLabels.includes("Quit"), "win32 context menu should include Quit");
+    trayInstance.handlers.get("right-click")();
+    assert.equal(trayInstance.contextMenuPopped, true, "win32 right-click should pop up the attached context menu");
     bridge.cleanup();
   });
 
@@ -859,7 +864,10 @@ test("tray icon event registration is platform-dependent", async () => {
     assert.ok(trayInstance, "Tray instance should be created");
     assert.ok(trayInstance.handlers.has("click"), "darwin tray should have click handler");
     assert.ok(!trayInstance.handlers.has("right-click"), "darwin tray should not have right-click handler");
-    assert.equal(trayInstance.contextMenu, null, "darwin tray should not set a context menu");
+    assert.ok(trayInstance.contextMenu, "darwin tray should attach a native context menu");
+    const macLabels = trayInstance.contextMenu.template.map((item) => item.label);
+    assert.ok(macLabels.includes("Open Main Window"), "darwin context menu should include Open Main Window");
+    assert.ok(macLabels.includes("Quit"), "darwin context menu should include Quit");
     bridge.cleanup();
   });
 });
@@ -1319,48 +1327,32 @@ test("tray panel session close does not create a missing main window", async () 
   });
 });
 
-test("tray menu updates refresh an already open tray panel", async () => {
+test("tray menu updates rebuild the native context menu on macOS without spawning a tray panel window", async () => {
   await withPlatform("darwin", async () => {
     const bridge = loadBridge();
     const electronModule = createElectronStub();
-    const sentMessages = [];
+    let createdWin = null;
+    let createCalls = 0;
 
-    class FakePanelWindow extends FakeWindow {
-      constructor() {
-        super();
-        const webContents = new EventEmitter();
-        webContents.send = (channel, ...args) => {
-          sentMessages.push([channel, ...args]);
-        };
-        this.webContents = webContents;
-      }
-
-      async loadURL() {}
-      getBounds() { return { width: 360, height: 520 }; }
-      setBounds() {}
-      destroy() { this.destroyed = true; }
-    }
-
-    FakePanelWindow.getAllWindows = () => [];
-    electronModule.BrowserWindow = FakePanelWindow;
-    electronModule.screen = {
-      getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 1440, height: 900 } }),
-    };
-
-    const { ipcMain } = await enableCloseToTray(bridge, electronModule);
+    const { ipcMain } = await enableCloseToTray(bridge, electronModule, {
+      ensureMainWindow: async () => {
+        createCalls += 1;
+        createdWin = new FakeWindow();
+        return createdWin;
+      },
+    });
     const trayInstance = bridge.getTray();
-    trayInstance.getBounds = () => ({ x: 100, y: 0, width: 24, height: 24 });
-    trayInstance.handlers.get("click")();
+    await trayInstance.handlers.get("click")();
 
-    sentMessages.length = 0;
+    assert.equal(createCalls, 1, "macOS tray click should recreate a closed main window");
+    assert.equal(createdWin.showCalls, 1);
+    assert.equal(bridge.getTrayPanelWindow(), null, "single-window mode must not spawn trayPanelWindow");
+
     const sessions = [{ id: "remaining", label: "Remaining", status: "connected" }];
     await ipcMain.handlers.get("netcatty:tray:updateMenuData")(null, { sessions });
 
-    assert.deepEqual(sentMessages, [["netcatty:trayPanel:setMenuData", {
-      sessions,
-      portForwardRules: [],
-      hosts: [],
-    }]]);
+    const labels = trayInstance.contextMenu.template.map((item) => item.label).filter(Boolean);
+    assert.ok(labels.some((label) => String(label).includes("Remaining")));
     bridge.cleanup();
   });
 });
@@ -1489,181 +1481,45 @@ test("toggleWindowVisibility focuses visible-but-unfocused windows via showAndFo
   });
 });
 
-function installFakeTrayPanelWindow(electronModule, { getBoundsSize } = {}) {
-  class FakePanelWindow extends EventEmitter {
-    constructor(opts = {}) {
-      super();
-      FakePanelWindow.instances.push(this);
-      this.opts = opts;
-      this.bounds = {
-        x: 0,
-        y: 0,
-        width: opts.width,
-        height: opts.height,
-      };
-      this.setBoundsCalls = [];
-      this.destroyed = false;
-      this.visible = false;
-      const webContents = new EventEmitter();
-      webContents.send = () => {};
-      this.webContents = webContents;
-    }
-
-    async loadURL() {}
-    getBounds() {
-      if (getBoundsSize) return { ...this.bounds, ...getBoundsSize };
-      return { ...this.bounds };
-    }
-    setBounds(next) {
-      this.setBoundsCalls.push({ ...next });
-      this.bounds = { ...this.bounds, ...next };
-    }
-    isDestroyed() {
-      return this.destroyed;
-    }
-    show() {
-      this.visible = true;
-    }
-    hide() {
-      this.visible = false;
-    }
-    focus() {}
-    destroy() {
-      this.destroyed = true;
-    }
-  }
-
-  FakePanelWindow.instances = [];
-  FakePanelWindow.getAllWindows = () => [];
-  electronModule.BrowserWindow = FakePanelWindow;
-  return FakePanelWindow;
-}
-
-test("Windows right-click places the designed panel above the taskbar from event bounds", async () => {
+test("Windows tray right-click pops up the native context menu without spawning a tray panel window", async () => {
   await withPlatform("win32", async () => {
-    const { placeTrayPanel } = require("./trayPanelBounds.cjs");
     const bridge = loadBridge();
     const electronModule = createElectronStub();
-    const FakePanelWindow = installFakeTrayPanelWindow(electronModule, {
-      getBoundsSize: { width: 720, height: 1040 },
-    });
-    const workArea = { x: 0, y: 0, width: 1920, height: 1040 };
-    const eventBounds = { x: 1680, y: 1044, width: 24, height: 24 };
-    electronModule.screen = {
-      getCursorScreenPoint: () => ({ x: 1690, y: 1050 }),
-      getDisplayNearestPoint: () => ({ workArea }),
-    };
 
     try {
       await enableCloseToTray(bridge, electronModule);
       const trayInstance = bridge.getTray();
-      trayInstance.getBounds = () => ({ x: 0, y: 0, width: 0, height: 0 });
-      trayInstance.handlers.get("right-click")({}, eventBounds);
-
-      assert.equal(FakePanelWindow.instances.length, 1);
-      assert.equal(FakePanelWindow.instances[0].opts.width, 360);
-      assert.equal(FakePanelWindow.instances[0].opts.height, 520);
-      assert.deepEqual(
-        FakePanelWindow.instances[0].setBoundsCalls[0],
-        placeTrayPanel({ anchor: eventBounds, workArea, width: 360, height: 520 }),
-      );
-    } finally {
-      bridge.cleanup();
-    }
-  });
-});
-
-test("Windows right-click ignores a y=0 tray.getBounds lie and uses the cursor", async () => {
-  await withPlatform("win32", async () => {
-    const { placeTrayPanel } = require("./trayPanelBounds.cjs");
-    const bridge = loadBridge();
-    const electronModule = createElectronStub();
-    const FakePanelWindow = installFakeTrayPanelWindow(electronModule);
-    const workArea = { x: 0, y: 0, width: 1920, height: 1040 };
-    const cursor = { x: 1700, y: 1040 };
-    electronModule.screen = {
-      getCursorScreenPoint: () => cursor,
-      getDisplayNearestPoint: () => ({ workArea }),
-    };
-
-    try {
-      await enableCloseToTray(bridge, electronModule);
-      const trayInstance = bridge.getTray();
-      trayInstance.getBounds = () => ({ x: 1680, y: 0, width: 24, height: 24 });
       trayInstance.handlers.get("right-click")({});
 
-      assert.deepEqual(
-        FakePanelWindow.instances[0].setBoundsCalls[0],
-        placeTrayPanel({
-          anchor: { x: cursor.x, y: cursor.y, width: 1, height: 1 },
-          workArea,
-          width: 360,
-          height: 520,
-        }),
-      );
+      assert.equal(trayInstance.contextMenuPopped, true);
+      assert.ok(trayInstance.contextMenu);
+      assert.equal(bridge.getTrayPanelWindow(), null);
     } finally {
       bridge.cleanup();
     }
   });
 });
 
-test("Windows tray activation keeps event bounds when the cursor is on another monitor", async () => {
-  await withPlatform("win32", async () => {
-    const { placeTrayPanel } = require("./trayPanelBounds.cjs");
-    const bridge = loadBridge();
-    const electronModule = createElectronStub();
-    const FakePanelWindow = installFakeTrayPanelWindow(electronModule);
-    const workArea = { x: 0, y: 0, width: 1920, height: 1040 };
-    const eventBounds = { x: 1680, y: 1044, width: 24, height: 24 };
-    const nearestCalls = [];
-    electronModule.screen = {
-      getCursorScreenPoint: () => ({ x: 2600, y: 400 }),
-      getDisplayNearestPoint: (point) => {
-        nearestCalls.push(point);
-        return { workArea };
-      },
-    };
-
-    try {
-      await enableCloseToTray(bridge, electronModule);
-      const trayInstance = bridge.getTray();
-      trayInstance.getBounds = () => ({ x: 0, y: 0, width: 0, height: 0 });
-      trayInstance.handlers.get("right-click")({}, eventBounds);
-
-      assert.deepEqual(nearestCalls[0], { x: eventBounds.x, y: eventBounds.y });
-      assert.deepEqual(
-        FakePanelWindow.instances[0].setBoundsCalls[0],
-        placeTrayPanel({ anchor: eventBounds, workArea, width: 360, height: 520 }),
-      );
-    } finally {
-      bridge.cleanup();
-    }
-  });
-});
-
-test("macOS tray click still opens the panel below a top menu-bar icon", async () => {
+test("macOS tray click opens or recreates the main window without spawning a tray panel window", async () => {
   await withPlatform("darwin", async () => {
-    const { placeTrayPanel } = require("./trayPanelBounds.cjs");
     const bridge = loadBridge();
     const electronModule = createElectronStub();
-    const FakePanelWindow = installFakeTrayPanelWindow(electronModule);
-    const workArea = { x: 0, y: 25, width: 1440, height: 875 };
-    const eventBounds = { x: 900, y: 0, width: 24, height: 24 };
-    electronModule.screen = {
-      getCursorScreenPoint: () => ({ x: 910, y: 8 }),
-      getDisplayNearestPoint: () => ({ workArea }),
-    };
+    const recreatedWin = new FakeWindow();
+    let recreateCalls = 0;
 
     try {
-      await enableCloseToTray(bridge, electronModule);
+      await enableCloseToTray(bridge, electronModule, {
+        ensureMainWindow: async () => {
+          recreateCalls += 1;
+          return recreatedWin;
+        },
+      });
       const trayInstance = bridge.getTray();
-      trayInstance.getBounds = () => eventBounds;
-      trayInstance.handlers.get("click")({}, eventBounds);
+      await trayInstance.handlers.get("click")({});
 
-      assert.deepEqual(
-        FakePanelWindow.instances[0].setBoundsCalls[0],
-        placeTrayPanel({ anchor: eventBounds, workArea, width: 360, height: 520 }),
-      );
+      assert.equal(recreateCalls, 1);
+      assert.equal(recreatedWin.showCalls, 1);
+      assert.equal(bridge.getTrayPanelWindow(), null);
     } finally {
       bridge.cleanup();
     }

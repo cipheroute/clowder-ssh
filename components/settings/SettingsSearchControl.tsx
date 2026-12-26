@@ -2,6 +2,7 @@ import { Search, X } from "lucide-react";
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useI18n } from "../../application/i18n/I18nProvider";
 import { filterSettingsSearchCatalog, type SettingsSearchHit } from "../../domain/settingsSearch";
+import { isAppLockOverlayActive } from "../../infrastructure/appLockOverlayDom";
 import { cn } from "../../lib/utils";
 import { Input } from "../ui/input";
 import { useSettingsFocus } from "./SettingsFocusContext";
@@ -23,6 +24,7 @@ export function SettingsSearchControl({
   const inputRef = useRef<HTMLInputElement>(null);
   const openButtonRef = useRef<HTMLButtonElement>(null);
   const [expanded, setExpanded] = useState(false);
+  const [floatingTop, setFloatingTop] = useState(64);
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const [restoreOpenFocus, setRestoreOpenFocus] = useState(false);
@@ -31,6 +33,14 @@ export function SettingsSearchControl({
     () => filterSettingsSearchCatalog(query, t, { includePlugins, limit: 12 }),
     [query, t, includePlugins],
   );
+
+  const expandSearch = useCallback(() => {
+    const rect = rootRef.current?.getBoundingClientRect();
+    if (rect && rect.top > 0) {
+      setFloatingTop(Math.max(8, Math.round(rect.top)));
+    }
+    setExpanded(true);
+  }, []);
 
   const collapseSearch = useCallback((restoreFocus = false) => {
     setExpanded(false);
@@ -44,7 +54,7 @@ export function SettingsSearchControl({
 
   useEffect(() => {
     const open = () => {
-      setExpanded(true);
+      expandSearch();
       window.requestAnimationFrame(() => {
         inputRef.current?.focus();
         inputRef.current?.select();
@@ -52,7 +62,7 @@ export function SettingsSearchControl({
     };
     registerOpenSearch(open);
     return () => registerOpenSearch(null);
-  }, [registerOpenSearch]);
+  }, [expandSearch, registerOpenSearch]);
 
   useEffect(() => {
     if (!expanded) return;
@@ -62,9 +72,10 @@ export function SettingsSearchControl({
       }
     };
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing) return;
+      if (event.isComposing || isAppLockOverlayActive()) return;
       if (event.key === "Escape") {
         event.preventDefault();
+        event.stopPropagation();
         collapseSearch(true);
       }
     };
@@ -130,23 +141,31 @@ export function SettingsSearchControl({
           id="settings-search-open"
           ref={openButtonRef}
           type="button"
-          onClick={() => setExpanded(true)}
+          onClick={expandSearch}
           className={cn(
-            "app-no-drag flex w-full items-center gap-2 rounded-md px-3 py-2 text-sm",
+            "app-no-drag flex w-full items-center justify-center sm:justify-start gap-2 rounded-md px-2 sm:px-3 py-2 text-sm",
             "text-muted-foreground transition-colors hover:bg-background/60 hover:text-foreground",
           )}
           aria-label={t("settings.search.open")}
           title={t("settings.search.open")}
         >
           <Search size={14} className="shrink-0" />
-          <span className="min-w-0 truncate">{t("settings.search.open")}</span>
+          <span className="hidden sm:inline min-w-0 truncate">{t("settings.search.open")}</span>
         </button>
       </div>
     );
   }
 
   return (
-    <div className={cn("relative px-0 pb-2", className)} ref={rootRef}>
+    <div
+      className={cn(
+        "relative px-0 pb-2",
+        "max-sm:fixed max-sm:left-16 max-sm:right-3 max-sm:top-[var(--settings-search-top)] max-sm:z-50 max-sm:rounded-md max-sm:border max-sm:border-border max-sm:bg-background max-sm:p-2 max-sm:shadow-lg",
+        className,
+      )}
+      style={{ "--settings-search-top": `${floatingTop}px` } as React.CSSProperties}
+      ref={rootRef}
+    >
       <div className="app-no-drag relative">
         <Search
           size={14}

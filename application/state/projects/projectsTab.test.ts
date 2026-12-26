@@ -65,6 +65,91 @@ test('A4 (7.4): the list — registry order; Freedom before M0 too, not after «
   assert.deepEqual(list.listProjectsForTab(null).map((entry) => entry.id), ['team'], 'no registry: Freedom alone (1.0.0)');
 });
 
+test('P1 #5 & #9: listProjectsForTab classifies github_repo cleanly and readProjectSpaces excludes personal GitHub sync', async () => {
+  store.clear();
+  const { readProjectSpaces, readProjectSpaceSnapshot } = await import('./projectSpaceState.ts');
+  const { resolveSyncVault } = await import('../../../domain/syncVault.ts');
+
+  const GH_PERS = 'pgithubpers22222';
+  const GH_TEAM = 'pgithubteam33333';
+  const ghRegistry = {
+    v: 1 as const,
+    projects: [
+      {
+        id: GH_PERS,
+        uid: GH_PERS,
+        type: 'github_repo' as const,
+        kind: 'github_repo' as const,
+        name: 'Personal Vault',
+        createdAt: 1,
+        owner: 'alice',
+        repo: 'clowder-personal-vault',
+        branch: 'main',
+        githubLogin: 'alice',
+        role: 'admin' as const,
+        keyVersion: 1,
+        projectId: 'personal',
+        isPersonal: true,
+      },
+      {
+        id: GH_TEAM,
+        uid: GH_TEAM,
+        type: 'github_repo' as const,
+        kind: 'github_repo' as const,
+        name: 'Ops Repo',
+        createdAt: 2,
+        owner: 'acme',
+        repo: 'clowder-ops',
+        branch: 'main',
+        githubLogin: 'alice',
+        role: 'admin' as const,
+        keyVersion: 1,
+        projectId: GH_TEAM,
+        isPersonal: false,
+      },
+    ],
+  };
+  store.set('clowder_projects_v1', JSON.stringify(ghRegistry));
+  store.set(`clowder_project_local_v1:${GH_TEAM}::team_sync_config_v1`, JSON.stringify({ groupPath: 'Ops', joinDisabled: false }));
+
+  // listProjectsForTab classifies github_repo properly (never type: 'bucket' with fileName: "undefined")
+  const tabEntries = list.listProjectsForTab(ghRegistry);
+  const persEntry = tabEntries.find((e) => e.id === GH_PERS);
+  const teamEntry = tabEntries.find((e) => e.id === GH_TEAM);
+  assert.deepEqual(persEntry, {
+    id: GH_PERS,
+    name: 'Personal Vault',
+    fileName: '',
+    type: 'github_repo',
+    isPersonal: true,
+    isFreedom: false,
+    inRegistry: true,
+  });
+  assert.deepEqual(teamEntry, {
+    id: GH_TEAM,
+    name: 'Ops Repo',
+    fileName: '',
+    type: 'github_repo',
+    isFreedom: false,
+    inRegistry: true,
+  });
+
+  // Personal GitHub Sync is excluded from project spaces (zero-project parity!)
+  const personalOnlyRegistry = { v: 1 as const, projects: [ghRegistry.projects[0]] };
+  store.set('clowder_projects_v1', JSON.stringify(personalOnlyRegistry));
+  const spacesPersonalOnly = readProjectSpaces(personalOnlyRegistry);
+  assert.equal(spacesPersonalOnly.some((s) => s.id === GH_PERS), false);
+  assert.equal(spacesPersonalOnly.some((s) => s.listInForce !== false), false, 'zero-project parity preserved');
+  assert.equal(readProjectSpaceSnapshot(resolveSyncVault(GH_PERS, personalOnlyRegistry)), null);
+
+  // Team GitHub Repo IS included in project spaces
+  store.set('clowder_projects_v1', JSON.stringify(ghRegistry));
+  const spacesBoth = readProjectSpaces(ghRegistry);
+  assert.equal(spacesBoth.some((s) => s.id === GH_PERS), false);
+  assert.equal(spacesBoth.some((s) => s.id === GH_TEAM), true);
+  assert.ok(readProjectSpaceSnapshot(resolveSyncVault(GH_TEAM, ghRegistry)));
+});
+
 test('A4 (3.2, 7.4, 7.5, № 10): the group pickers leave out the other projects\' groups, their parents and subgroups', () => {
   const projects = [
     { id: 'team' as const, uid: 'team' as const, groupPath: 'Work/Freedom', members: {} },

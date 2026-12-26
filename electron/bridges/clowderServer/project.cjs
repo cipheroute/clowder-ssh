@@ -848,7 +848,15 @@ async function rotateProject({ session, accountKeys, project, fetchImpl, confirm
     try {
       const res = await request(authed(session, {
         method: "POST", path: `/v1/projects/${project.projectId}/rotate`, fetchImpl,
-        body: { fromKeyVersion: version, membersEpoch: list.membersEpoch, metaEnc, wraps, bindings, items },
+        body: {
+          fromKeyVersion: version,
+          membersEpoch: list.membersEpoch,
+          metaEnc,
+          keyOwners: owners.map((o) => o.accountId),
+          wraps,
+          bindings,
+          items,
+        },
       }));
       if (res?.keyVersion !== next) throw badResponse("the key change answer names another version");
     } catch (err) {

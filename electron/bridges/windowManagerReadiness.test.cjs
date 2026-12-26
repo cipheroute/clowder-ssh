@@ -23,6 +23,9 @@ const {
   createMainWindowApi,
   setTerminalKeyboardFocusForWindow,
 } = require("./windowManager/mainWindow.cjs");
+const {
+  createSettingsWindowApi,
+} = require("./windowManager/settingsWindow.cjs");
 
 function createWindowStub({ destroyed = false, webContents } = {}) {
   return {
@@ -2397,4 +2400,90 @@ test("sendWhenRendererReady reports cancellation instead of timeout after cancel
 
   assert.deepEqual(result, { success: false, reason: "disabled" });
   assert.equal(sent.length, 0);
+});
+
+test("settingsWindow navigation guard allows app://netcatty and blocks untrusted URLs", async () => {
+  const { EventEmitter } = require("node:events");
+  let createdWin = null;
+
+  class FakeSettingsBrowserWindow extends EventEmitter {
+    constructor() {
+      super();
+      this.webContents = new EventEmitter();
+      this.webContents.setWindowOpenHandler = () => {};
+      this.webContents.isDestroyed = () => false;
+      this.webContents.focus = () => {};
+      this.webContents.send = () => {};
+      createdWin = this;
+    }
+    isDestroyed() { return false; }
+    setBackgroundColor() {}
+    setWindowButtonVisibility() {}
+    loadURL() { return Promise.resolve(); }
+    show() {}
+    focus() {}
+    setAlwaysOnTop() {}
+  }
+
+  const ctx = {
+    settingsWindow: null,
+    mainWindow: null,
+    currentTheme: "dark",
+    THEME_COLORS: { dark: { background: "#09090b" }, light: { background: "#ffffff" } },
+    V8_CACHE_OPTIONS: "code",
+    isAppQuitting: false,
+    resolveFrontendBackgroundColor: () => "#09090b",
+    createAppWindowOpenHandler: () => () => ({ action: "deny" }),
+    createExternalOnlyWindowOpenHandler: () => () => ({ action: "deny" }),
+    resolveLiveAppIcon: (icon) => icon,
+    getDevRendererBaseUrl: (url) => url,
+    debugLog: () => {},
+    applyWindowOpacityToWindow: () => {},
+    waitForWindowReady: async () => {},
+    getRendererEntryUrl: () => "app://netcatty/index.html#/settings",
+  };
+
+  const api = createSettingsWindowApi(ctx);
+  await api.openSettingsWindow(
+    {
+      BrowserWindow: FakeSettingsBrowserWindow,
+      shell: { openExternal: async () => {} },
+      nativeTheme: { shouldUseDarkColors: true },
+    },
+    {
+      preload: "preload.cjs",
+      devServerUrl: "",
+      isDev: false,
+      appIcon: null,
+      isMac: false,
+      electronDir: __dirname,
+    },
+    { showOnLoad: false },
+  );
+
+  assert.ok(createdWin, "settings window should be constructed");
+
+  let appNavPrevented = false;
+  createdWin.webContents.emit(
+    "will-navigate",
+    { preventDefault() { appNavPrevented = true; } },
+    "app://netcatty/index.html#/settings",
+  );
+  assert.equal(appNavPrevented, false, "app://netcatty top-level navigation must be allowed");
+
+  let evilNavPrevented = false;
+  createdWin.webContents.emit(
+    "will-navigate",
+    { preventDefault() { evilNavPrevented = true; } },
+    "https://evil.example/phish",
+  );
+  assert.equal(evilNavPrevented, true, "untrusted navigation must be blocked");
+
+  let evilRedirectPrevented = false;
+  createdWin.webContents.emit(
+    "will-redirect",
+    { preventDefault() { evilRedirectPrevented = true; } },
+    "https://evil.example/redirect",
+  );
+  assert.equal(evilRedirectPrevented, true, "untrusted redirect must be blocked");
 });

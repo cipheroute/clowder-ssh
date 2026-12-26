@@ -20,11 +20,17 @@ import {
   CLOWDER_PROJECT_LOCAL_STORAGE_PREFIX,
   CLOWDER_PROJECTS_REGISTRY_STORAGE_KEY,
   clowderProjectLocalStorageKey,
+  findClowderProjectEntry,
   FREEDOM_PROJECT_ID,
   listClowderSyncProjects,
   type ClowderProjectId,
   type ClowderProjectsRegistry,
 } from '../../../domain/clowderProjects';
+import {
+  LEGACY_PROJECT_SYNC_CATEGORIES,
+  resolveProjectSyncCategories,
+  type ProjectSyncCategories,
+} from '../../../domain/projectSyncScope';
 import {
   emptySpaceMembers,
   normalizeSpaceMembers,
@@ -37,7 +43,7 @@ import {
   type SpaceMembers,
 } from '../../../domain/projectSpaces';
 import { normalizeTeamGroupPath } from '../../../domain/teamSync';
-import type { SyncVaultChannel } from '../../../domain/syncVault';
+import { isTeamProjectSyncChannel, type SyncVaultChannel } from '../../../domain/syncVault';
 import { STORAGE_KEY_TEAM_SYNC_CONFIG } from '../../../infrastructure/config/storageKeys';
 import { LOCAL_STORAGE_ADAPTER_CHANGED_EVENT, localStorageAdapter } from '../../../infrastructure/persistence/localStorageAdapter';
 import { normalizeTeamSyncConfig } from '../../../infrastructure/services/teamSyncConfig';
@@ -240,11 +246,29 @@ function readProjectGroupPath(channel: SyncVaultChannel): string {
   );
 }
 
-/** Bucket and server projects (fork B4) in registry order, Freedom always (as `listProjectSyncIds`). */
+/** Team projects (bucket, server, non-personal GitHub) in registry order, Freedom always. */
 function listProjectIdsHere(registry: ClowderProjectsRegistry | null): ClowderProjectId[] {
-  const ids = listClowderSyncProjects(registry).map((project) => project.id);
+  const ids = listClowderSyncProjects(registry)
+    .filter((project) => !(project.type === 'github_repo' && project.isPersonal))
+    .map((project) => project.id);
   if (!ids.includes(FREEDOM_PROJECT_ID)) ids.unshift(FREEDOM_PROJECT_ID);
   return ids;
+}
+
+/**
+ * Read effective sync categories for `projectId` from `clowder_projects_v1`.
+ * Preserves Legacy Freedom 1.x G1 defaults when absent on bucket/server entries.
+ */
+export function readProjectSyncCategories(
+  projectId: string,
+  registry: ClowderProjectsRegistry | null = readLocalClowderProjectsRegistry(),
+): ProjectSyncCategories {
+  if (!registry) return { ...LEGACY_PROJECT_SYNC_CATEGORIES };
+  const entry = findClowderProjectEntry(registry, projectId);
+  if (!entry || (entry.status !== 'bucket' && entry.status !== 'server' && entry.status !== 'github_repo')) {
+    return { ...LEGACY_PROJECT_SYNC_CATEGORIES };
+  }
+  return resolveProjectSyncCategories(entry.project);
 }
 
 /**
@@ -252,6 +276,7 @@ function listProjectIdsHere(registry: ClowderProjectsRegistry | null): ClowderPr
  * its uid, its group ('' when none is chosen) and its list — empty while
  * the list is not in force (Freedom before `migration_v1`): its group still
  * is no personal group. A project this window cannot resolve is left out.
+ * Personal 1-click GitHub Sync records are excluded to preserve zero-project parity.
  */
 export function readProjectSpaces(
   registry: ClowderProjectsRegistry | null = readLocalClowderProjectsRegistry(),
@@ -260,7 +285,7 @@ export function readProjectSpaces(
   for (const id of listProjectIdsHere(registry)) {
     try {
       const channel = resolveLocalSyncVaultChannel(id);
-      if (channel.kind !== 'project' || !channel.uid) continue;
+      if (!isTeamProjectSyncChannel(channel) || !channel.uid) continue;
       const groupPath = readProjectGroupPath(channel);
       const inForce = isProjectSpaceListInForce(id);
       const members = inForce ? readProjectSpaceMembers(id).members : emptySpaceMembers();
@@ -313,7 +338,7 @@ export interface ProjectSpaceSnapshot {
  * the personal channel.
  */
 export function readProjectSpaceSnapshot(channel: SyncVaultChannel): ProjectSpaceSnapshot | null {
-  if (channel.kind !== 'project' || !channel.uid) return null;
+  if (!isTeamProjectSyncChannel(channel) || !channel.uid) return null;
   const id = channel.id as ClowderProjectId;
   if (!isProjectSpaceListInForce(id)) return null;
   const stored = readProjectSpaceMembers(id);

@@ -54,7 +54,28 @@ import {
   resolveLocalSyncVaultChannel,
 } from '../../application/state/projects/projectSyncChannels';
 // Fork (clowder projects, A2b): the slice by the project's list and the last line (3.19 P5-K).
-import { projectScopeFor, readProjectSpaceSnapshot, readProjectSpaces } from '../../application/state/projects/projectSpaceState';
+import {
+  projectScopeFor,
+  readProjectSpaceSnapshot,
+  readProjectSpaces,
+  readProjectSyncCategories,
+} from '../../application/state/projects/projectSpaceState';
+import {
+  filterDeletionsForEnabledCategories,
+  sliceProjectCategories,
+  type ProjectCategoryLocalVault,
+} from '../../application/state/projects/projectCategorySlice';
+import {
+  assertNoForbiddenAISecrets,
+  resolveProjectCategoryScope,
+  sanitizeHostSftpBookmarks,
+  type ProjectCategoryPayload,
+  type ProjectCategoryScope,
+} from '../../domain/projectCategories';
+import {
+  usesLegacyBucketPayloadFormat,
+  type ProjectSyncCategories,
+} from '../../domain/projectSyncScope';
 import {
   credentialIdsOf,
   isProjectForeignItemError,
@@ -735,6 +756,8 @@ export class CloudSyncManager {
     // project view, and every key, identity and proxy profile in it must be
     // listed in this project, in the file this upload merged with, or in the
     // stored base — else ProjectForeignItemError and nothing leaves.
+    const categories = readProjectSyncCategories(this.channel.id);
+    const legacyFormat = usesLegacyBucketPayloadFormat(this.channel.id, categories);
     const space = readProjectSpaceSnapshot(this.channel);
     if (space) {
       const uploadIds = this.projectUploadIds;
@@ -749,16 +772,113 @@ export class CloudSyncManager {
         minusCredentialIds(uploadIds?.base, refuse),
         minusCredentialIds(uploadIds?.file, refuse),
       ], uploadIds?.files ?? []);
+      const withCategories = legacyFormat
+        ? view
+        : this.preserveV2OutgoingCategories(view, payload, categories, {
+          groupPath: scope.groupPath,
+          otherGroupPaths: scope.otherGroupPaths,
+          projectId: space.project.uid,
+          projectHosts: view.hosts,
+        });
       // Fork (clowder projects, A3b, 3.13 п. 9): never the removed version of an item.
       const removals = this.projectUploadRemovals;
-      return this.withProjectMeta(removals?.exclude.length ? withoutRemovedItems(view, removals.exclude, scope) : view);
+      return this.withProjectMeta(
+        removals?.exclude.length ? withoutRemovedItems(withCategories, removals.exclude, scope) : withCategories,
+      );
     }
     // Fork (clowder projects, A4, 3.16): Freedom before migration_v1 (by references) never
     // carries another project's key, identity or proxy profile.
+    const otherSpaces = readProjectSpaces();
+    const otherGroupPaths = otherSpaces
+      .filter((project) => project.id !== this.channel.id)
+      .map((project) => project.groupPath)
+      .filter(Boolean);
+    const teamProjected = legacyFormat
+      ? projectTeamPayload(payload, groupPath)
+      : this.preserveV2OutgoingCategories(
+        projectTeamPayload(payload, groupPath, {
+          syncCategories: categories,
+          projectId: this.channel.id,
+          otherGroupPaths,
+        }),
+        payload,
+        categories,
+        { groupPath, otherGroupPaths, projectId: this.channel.id },
+      );
     return this.withProjectMeta(refuseOtherProjectItems(
-      projectTeamPayload(payload, groupPath),
-      otherProjectsMembers(this.channel.id, readProjectSpaces()),
+      teamProjected,
+      otherProjectsMembers(this.channel.id, otherSpaces),
     ));
+  }
+
+  private preserveV2OutgoingCategories(
+    view: SyncPayload,
+    source: SyncPayload,
+    categories: ProjectSyncCategories,
+    scope: ProjectCategoryScope,
+  ): SyncPayload {
+    const ext = source as SyncPayload & ProjectCategoryPayload;
+    const effectiveScope: ProjectCategoryScope = {
+      ...scope,
+      projectHosts: view.hosts,
+    };
+    const extractionCategories: ProjectSyncCategories = {
+      hosts: true,
+      credentials: true,
+      snippets: true,
+      notes: categories.notes || Array.isArray(ext.notes) || Array.isArray(ext.noteGroups),
+      portForwarding: categories.portForwarding || Array.isArray(ext.portForwardingRules),
+      knownHosts: categories.knownHosts || Array.isArray(ext.knownHosts),
+      sftpBookmarks: categories.sftpBookmarks || Array.isArray(ext.sftpBookmarks),
+      aiRules: categories.aiRules || ext.aiRules !== undefined || ext.settings?.ai !== undefined,
+    };
+    const sliced = sliceProjectCategories(
+      {
+        hosts: view.hosts ?? [],
+        snippets: view.snippets ?? [],
+        snippetPackages: view.snippetPackages ?? [],
+        notes: ext.notes,
+        noteGroups: ext.noteGroups,
+        portForwardingRules: ext.portForwardingRules,
+        knownHosts: ext.knownHosts,
+        sftpBookmarks: ext.sftpBookmarks,
+        aiRules: ext.aiRules,
+        settings: ext.settings,
+      } as ProjectCategoryLocalVault,
+      effectiveScope,
+      extractionCategories,
+    );
+    const ctx = resolveProjectCategoryScope(effectiveScope, view.hosts ?? []);
+    const next: SyncPayload & ProjectCategoryPayload = {
+      ...view,
+      hosts: categories.sftpBookmarks
+        ? (view.hosts ?? []).map((host) => sanitizeHostSftpBookmarks(host, ctx))
+        : view.hosts,
+    };
+    if (extractionCategories.notes) {
+      next.notes = sliced.payload.notes ?? [];
+      next.noteGroups = sliced.payload.noteGroups ?? [];
+    }
+    if (extractionCategories.portForwarding) {
+      next.portForwardingRules = sliced.payload.portForwardingRules ?? [];
+    }
+    if (extractionCategories.knownHosts) {
+      next.knownHosts = sliced.payload.knownHosts ?? [];
+    }
+    if (extractionCategories.sftpBookmarks) {
+      next.sftpBookmarks = sliced.payload.sftpBookmarks ?? [];
+    }
+    if (extractionCategories.aiRules && sliced.payload.aiRules) {
+      assertNoForbiddenAISecrets(sliced.payload.aiRules);
+      next.aiRules = sliced.payload.aiRules;
+    }
+    if (next.syncMeta?.deletions && next.syncMeta.deletions.length > 0) {
+      const filtered = filterDeletionsForEnabledCategories(next.syncMeta.deletions, categories);
+      if (filtered.length !== next.syncMeta.deletions.length) {
+        next.syncMeta = { ...next.syncMeta, deletions: filtered };
+      }
+    }
+    return next;
   }
 
   /**

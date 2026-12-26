@@ -68,3 +68,32 @@ test("electron-builder retries Fetch API server errors", () => {
   assert.match(appBuilderPatch, /e\?\.response\?\.status/);
   assert.match(appBuilderPatch, /responseStatus >= 500/);
 });
+
+test("CI workflow covers single-window sources, preload v2 bridges, and Clowder fork tests", () => {
+  const ciWorkflow = readWorkflow("ci.yml");
+  for (const target of [
+    "application/app/InWindowSettingsLayer.tsx",
+    "application/state/inWindowSettingsStore.ts",
+    "components/SettingsPage.tsx",
+    "components/TopTabs.tsx",
+    "components/settings/SettingsFocusContext.tsx",
+    "electron/bridges/windowManager/externalWindows.cjs",
+    "application/state/inWindowSettingsStore.test.ts",
+    "application/state/singleWindowPolicy.test.ts",
+    "components/settings/SettingsFocusContext.test.tsx",
+    "electron/preload/api.v2Bridges.test.cjs",
+    "electron/clowderDataMigration.test.cjs",
+    "electron/clowderLegacySafeStorage.test.cjs",
+    "electron/linuxPasswordStore.test.cjs",
+    "electron/mainWindowReuse.test.cjs",
+    "electron/bridges/clowderCloudProbe.test.cjs",
+    "electron/bridges/clowderProjectVaults.test.cjs",
+    "electron/bridges/githubAuthBridge.test.cjs",
+    "electron/bridges/vaultBackupBridge.fork.test.cjs",
+    "application/localVaultBackups.fork.test.ts",
+    "scripts/afterPackMacUuid.test.cjs",
+    "scripts/electron-builder-config.test.cjs",
+  ]) {
+    assert.ok(ciWorkflow.includes(target), `ci.yml must include ${target}`);
+  }
+});

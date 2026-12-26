@@ -313,6 +313,7 @@ function serverProjectSyncChannel(project: ClowderServerProject): SyncVaultChann
  * the space of its uid, no legacy cloud sync manager.
  */
 function githubRepoProjectSyncChannel(project: GitHubProjectRecord): SyncVaultChannel {
+  const isPersonal = Boolean(project.isPersonal);
   const bucketLike = projectSyncChannel({
     id: project.id,
     uid: project.uid,
@@ -323,6 +324,10 @@ function githubRepoProjectSyncChannel(project: GitHubProjectRecord): SyncVaultCh
   });
   return freezeChannel({
     ...bucketLike,
+    // Personal 1-click GitHub sync mirrors the user's personal vault rather
+    // than creating a team project space (`uid: null` excludes it from Vault
+    // space splitters while keeping local GitHub sync config keys intact).
+    uid: isPersonal ? null : project.uid,
     remoteTarget: { fileName: '', gistDescription: '' },
     builtinProviders: [],
     githubRepo: {
@@ -330,7 +335,7 @@ function githubRepoProjectSyncChannel(project: GitHubProjectRecord): SyncVaultCh
       repo: project.repo,
       branch: project.branch,
       projectId: project.projectId || project.uid,
-      isPersonal: Boolean(project.isPersonal),
+      isPersonal,
     },
   });
 }
@@ -391,6 +396,10 @@ export function syncVaultChannelStorageKey(channel: SyncVaultChannel, key: strin
 
 /** A project channel (Freedom or `p…`): the team engine, not the upstream one. */
 export const isProjectSyncChannel = (channel: SyncVaultChannel): boolean => channel.kind === 'project';
+
+/** True for team project spaces (excludes personal vault and 1-click Personal GitHub Sync). */
+export const isTeamProjectSyncChannel = (channel: SyncVaultChannel): boolean =>
+  channel.kind === 'project' && !channel.githubRepo?.isPersonal && Boolean(channel.uid);
 
 /**
  * Map a physical storage key (e.g. from a `storage` event) back to the

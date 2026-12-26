@@ -376,3 +376,74 @@ func TestInstallStatusAndDoctorJSON(t *testing.T) {
 		t.Fatalf("unexpected stopped status: %+v", st)
 	}
 }
+
+// UFW doctor accepts 80/443 without /tcp suffix and http/https service names,
+// and non-JSON status reads CLOWDER_LISTEN from server.env instead of default :8787.
+func TestDoctorUFWRulesAndPlainStatusListen(t *testing.T) {
+	es := newEmptySandbox(t)
+	// Avoid hanging on external TLS probes during plain `install.sh status`.
+	if err := os.WriteFile(es.path("stubs/openssl"), []byte("#!/bin/bash\n[[ \"${1:-}\" == s_client ]] && exit 1\nexec /usr/bin/openssl \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out, code := es.install(nil, es.installArgs()...)
+	if code != 0 {
+		t.Fatalf("install failed: exit %d\n%s", code, out)
+	}
+	es.waitUp()
+
+	// Non-JSON status reads CLOWDER_LISTEN from server.env even when CLOWDER_INSTALL_LISTEN is unset.
+	statusOut, statusCode := es.install([]string{"CLOWDER_INSTALL_LISTEN=127.0.0.1:8787"}, "status")
+	if statusCode != 0 {
+		t.Fatalf("plain status failed: exit %d\n%s", statusCode, statusOut)
+	}
+	if !strings.Contains(statusOut, `"name":"clowder-server"`) || strings.Contains(statusOut, "локально:      не отвечает") {
+		t.Fatalf("plain status did not probe CLOWDER_LISTEN from server.env:\n%s", statusOut)
+	}
+
+	writeUFW := func(body string) {
+		t.Helper()
+		script := "#!/bin/bash\n[[ \"${1:-}\" == status ]] && cat <<'EOF'\n" + body + "\nEOF\nexit 0\n"
+		if err := os.WriteFile(es.path("stubs/ufw"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		output string
+		wantOK bool
+	}{
+		{"bare_ports", "Status: active\n80                         ALLOW       Anywhere\n443                        ALLOW       Anywhere", true},
+		{"http_https", "Status: active\nhttp                       ALLOW       Anywhere\nhttps                      ALLOW       Anywhere", true},
+		{"tcp_ports", "Status: active\n80/tcp                     ALLOW       Anywhere\n443/tcp                    ALLOW       Anywhere", true},
+		{"missing_443", "Status: active\n80                         ALLOW       Anywhere\n8080                       ALLOW       Anywhere", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeUFW(tc.output)
+			docOut, _ := es.install(nil, "doctor", "--json")
+			var doc struct {
+				Checks []struct {
+					Check   string `json:"check"`
+					Level   string `json:"level"`
+					Message string `json:"message"`
+				} `json:"checks"`
+			}
+			if err := json.Unmarshal([]byte(docOut), &doc); err != nil {
+				t.Fatalf("doctor --json parse: %v\n%s", err, docOut)
+			}
+			found := ""
+			for _, ch := range doc.Checks {
+				if ch.Check == "ufw" {
+					found = ch.Level
+				}
+			}
+			wantLevel := "fail"
+			if tc.wantOK {
+				wantLevel = "ok"
+			}
+			if found != wantLevel {
+				t.Fatalf("ufw check level = %q, want %q (checks=%+v)", found, wantLevel, doc.Checks)
+			}
+		})
+	}
+}

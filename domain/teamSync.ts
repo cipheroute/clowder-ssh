@@ -119,6 +119,8 @@ export interface TeamSyncApplyResult {
   knownHosts?: KnownHost[];
   sftpBookmarks?: ProjectSftpBookmark[];
   aiRules?: ProjectAIRules;
+  /** Sanitized AI safety rules projection (`commandBlocklist`, `quickMessages`, `hostPermissions` only). */
+  settings?: SyncPayload['settings'];
 }
 
 /** The in-scope selection of a vault (no device-field stripping). */
@@ -510,7 +512,7 @@ export function buildTeamPayload(
     return basePayload;
   }
 
-  const categories = normalizeProjectSyncCategories(options.syncCategories, 'new');
+  const categories = normalizeProjectSyncCategories(options.syncCategories, 'legacy');
   const ctx = resolveProjectCategoryScope({
     groupPath: selection.teamGroupPath,
     projectId: options.projectId,
@@ -899,7 +901,7 @@ export function applyTeamPayload(
     };
   }
 
-  const categories = normalizeProjectSyncCategories(options.syncCategories, 'new');
+  const categories = normalizeProjectSyncCategories(options.syncCategories, 'legacy');
   const ctx = resolveProjectCategoryScope(
     { groupPath: scope, projectId: options.projectId, otherGroupPaths: options.otherGroupPaths },
     hosts,
@@ -1028,8 +1030,9 @@ export function applyTeamPayload(
     );
   }
 
-  if (categories.aiRules && remoteExtended.aiRules !== undefined) {
-    const sanitizedAi = sanitizeProjectAIRules(remoteExtended.aiRules, ctx, { stampQuickMessageGroup: true });
+  const rawIncomingAi = remoteExtended.aiRules ?? remoteExtended.settings?.ai;
+  if (categories.aiRules && rawIncomingAi !== undefined) {
+    const sanitizedAi = sanitizeProjectAIRules(rawIncomingAi, ctx, { stampQuickMessageGroup: true });
     if (sanitizedAi) {
       assertNoForbiddenAISecrets(sanitizedAi);
       result.aiRules = sanitizedAi;
@@ -1207,7 +1210,7 @@ export function getTeamPayloadHash(
       .sort((a, b) => compareText(normalizeTeamGroupPath(a.path), normalizeTeamGroupPath(b.path))),
   };
   if (!isLegacyProjectSyncCategories(syncCategories)) {
-    const categories = normalizeProjectSyncCategories(syncCategories, 'new');
+    const categories = normalizeProjectSyncCategories(syncCategories, 'legacy');
     if (categories.notes) {
       baseHashInput.notes = team(payload.notes);
       baseHashInput.noteGroups = sortedPaths(payload.noteGroups);

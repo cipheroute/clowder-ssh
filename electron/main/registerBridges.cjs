@@ -703,33 +703,45 @@ function createBridgeRegistrar(context) {
     });
   
     // Settings handler: route into the live main window so no extra window spawns.
-    ipcMain.handle("netcatty:settings:open", async (event) => {
+    ipcMain.handle("netcatty:settings:open", async () => {
       try {
         const wm = getWindowManager();
-        const mainWin = wm.getMainWindow?.();
-        if (mainWin && !mainWin.isDestroyed()) {
-          try {
+        let mainWin = wm.getMainWindow?.();
+        let createdMainWin = false;
+        if (!mainWin || mainWin.isDestroyed?.()) {
+          if (typeof ensureMainWindow === "function") {
+            mainWin = await ensureMainWindow();
+            createdMainWin = true;
+          }
+        }
+        if (!mainWin || mainWin.isDestroyed?.()) {
+          return false;
+        }
+        try {
+          if (typeof wm.showAndFocusMainWindow === "function") {
+            wm.showAndFocusMainWindow(mainWin);
+          } else {
             if (mainWin.isMinimized?.()) mainWin.restore();
             mainWin.show();
             mainWin.focus();
-          } catch {
-            // ignore
           }
-          if (mainWin.webContents && !mainWin.webContents.isDestroyed()) {
-            mainWin.webContents.send("netcatty:settings:open-in-window");
-            return true;
-          }
+        } catch {
+          // ignore
         }
-        await wm.openSettingsWindow(electronModule, {
-          preload,
-          devServerUrl: effectiveDevServerUrl,
-          isDev,
-          appIcon: getAppIconPath(),
-          isMac,
-          electronDir,
-          sourceWindow: BrowserWindow.fromWebContents(event.sender),
-        });
-        return true;
+        if (mainWin.webContents && !mainWin.webContents.isDestroyed?.()) {
+          if (createdMainWin && typeof wm.sendWhenRendererReady === "function") {
+            const delivery = await wm.sendWhenRendererReady(
+              mainWin,
+              "netcatty:settings:open-in-window",
+              undefined,
+              { timeoutMs: 8000 },
+            );
+            return delivery?.success === true;
+          }
+          mainWin.webContents.send("netcatty:settings:open-in-window");
+          return true;
+        }
+        return false;
       } catch (err) {
         console.error("[Main] Failed to open settings:", err);
         return false;

@@ -415,8 +415,8 @@ test('vault host pick resolves SSH target & sslip preview; switching to manual t
     username: 'root',
     authMethod: 'key',
     privateKey: '-----BEGIN OPENSSH PRIVATE KEY-----\nMANUAL',
-    sudoPassword: 'my-sudo-pw',
   });
+  assert.equal('sudoPassword' in deployCalls[0].target, false, 'stale sudoPassword must be cleared when switching to root target');
 });
 
 // --- 3. sslip auto-domain vs Custom domain + private IP warning -------------
@@ -1094,5 +1094,68 @@ test('handles bridge unavailable, clowder:setup: code format, inline existing-se
   assert.equal(createProjCalls.length, 1);
   assert.equal(openedProjects.length, 1);
   await withProject.unmount();
+});
+
+test('SSH agent auth sets useSshAgent: true in vault and manual modes; Caddy-held 80/443 are not blockers; DialogContent uses minmax grid', async () => {
+  const agentVaultHost: Host = {
+    id: 'host-agent-1',
+    label: 'Agent VPS',
+    hostname: '203.0.113.77',
+    port: 22,
+    username: 'root',
+    group: 'Infra',
+    tags: [],
+    os: 'linux',
+    useSshAgent: true,
+  };
+  const resolvedAgent = resolveVaultHostTarget(agentVaultHost);
+  assert.equal(resolvedAgent.authMethod, 'agent');
+  assert.equal(resolvedAgent.useSshAgent, true);
+
+  // Manual mode agent auth + Caddy on ports 80/443 (non-blocking)
+  const { vpsDeploy, preflightCalls, deployCalls } = createFakeVpsBridge({
+    preflight: async () => ({
+      ok: true,
+      ...BASE_PREFLIGHT,
+      ports: {
+        http80: { port: 80, inUse: true, process: 'caddy' },
+        https443: { port: 443, inUse: true, process: 'caddy' },
+      },
+      blockers: [],
+    }),
+  });
+
+  const { container } = await mountNode(
+    { vpsDeploy },
+    <VpsDeployWizard
+      open
+      onOpenChange={() => {}}
+      hosts={[]}
+    />,
+  );
+  const dialog = window.document.body.querySelector('[role="dialog"]')!;
+  assert.ok(dialog, 'dialog mounted');
+  assert.match(dialog.className, /grid-cols-\[minmax\(0,1fr\)\]/, 'DialogContent prevents horizontal overflow');
+
+  await typeInto(dialog.querySelector('[data-vps-input="host"]'), '203.0.113.88');
+  await click(dialog.querySelector('[data-vps-auth-method="agent"]'));
+  await click(dialog.querySelector('[data-vps-check-btn]'));
+
+  assert.equal(preflightCalls.length, 1);
+  assert.equal(preflightCalls[0].authMethod, 'agent');
+  assert.equal((preflightCalls[0] as VpsDeployTarget & { useSshAgent?: boolean }).useSshAgent, true);
+
+  const preflightEl = dialog.querySelector('[data-vps-preflight]')!;
+  assert.ok(preflightEl, 'preflight card shown');
+  assert.match(preflightEl.textContent ?? '', /Ready/);
+  assert.doesNotMatch(preflightEl.textContent ?? '', /Action needed/);
+  assert.equal(preflightEl.querySelector('[data-vps-port-status="80"]')?.getAttribute('data-vps-port-blocking'), 'false');
+  assert.equal(preflightEl.querySelector('[data-vps-port-status="443"]')?.getAttribute('data-vps-port-blocking'), 'false');
+
+  await click(dialog.querySelector('[data-vps-deploy-btn]'));
+  assert.equal(deployCalls.length, 1);
+  assert.equal(deployCalls[0].target.authMethod, 'agent');
+  assert.equal((deployCalls[0].target as VpsDeployTarget & { useSshAgent?: boolean }).useSshAgent, true);
+  assert.ok(container);
 });
 

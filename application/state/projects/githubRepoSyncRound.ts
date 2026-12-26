@@ -42,6 +42,11 @@ import {
   type TombstonePlaintext,
 } from '../../../domain/githubRepoContract';
 import {
+  preserveHostSftpBookmarks,
+  stripHostSftpBookmarks,
+  type ProjectAIRules,
+} from '../../../domain/projectCategories';
+import {
   canEmitDeletionForCategory,
   DEFAULT_NEW_PROJECT_SYNC_CATEGORIES,
   isSyncCategoryEnabled,
@@ -287,6 +292,7 @@ export interface GitHubSyncVaultPayload extends Partial<SyncPayload> {
   portForwardingRules?: SyncPayload['portForwardingRules'];
   knownHosts?: SyncPayload['knownHosts'];
   sftpBookmarks?: NonNullable<NonNullable<SyncPayload['settings']>['sftpGlobalBookmarks']>;
+  aiRules?: ProjectAIRules | ProjectAiRulesSlice;
   teamGroupPath?: string;
   settings?: SyncPayload['settings'];
 }
@@ -396,7 +402,7 @@ export function sameGitHubItemData(a: unknown, b: unknown): boolean {
 }
 
 export function extractSanitizedAiRules(
-  ai: NonNullable<SyncPayload['settings']>['ai'] | undefined,
+  ai: unknown,
 ): ProjectAiRulesSlice | null {
   const clean = sanitizeProjectAiRules(ai);
   const commandBlocklist = clean.commandBlocklist ? [...new Set(clean.commandBlocklist)].sort() : [];
@@ -439,6 +445,7 @@ export interface LogicalGitHubItem {
 export function extractGitHubSyncItems(
   payload: GitHubSyncVaultPayload,
   mode: GitHubRepoMode,
+  categories?: ProjectSyncCategories,
 ): Map<string, LogicalGitHubItem> {
   const out = new Map<string, LogicalGitHubItem>();
   const add = (kind: GitHubItemKind, entityId: string, data: unknown) => {
@@ -452,8 +459,11 @@ export function extractGitHubSyncItems(
     });
   };
 
+  const stripInlineSftpBookmarks = Boolean(categories && !isSyncCategoryEnabled(categories, 'sftpBookmarks'));
   for (const host of sanitizeHostsForSync(payload.hosts) ?? []) {
-    if (typeof host?.id === 'string' && host.id) add('hosts', host.id, host);
+    if (typeof host?.id === 'string' && host.id) {
+      add('hosts', host.id, stripInlineSftpBookmarks ? stripHostSftpBookmarks(host) : host);
+    }
   }
   for (const config of payload.groupConfigs ?? []) {
     const path = normalizeTeamGroupPath(config?.path);
@@ -504,7 +514,7 @@ export function extractGitHubSyncItems(
     if (typeof bm?.id === 'string' && bm.id) add('sftpBookmarks', bm.id, bm);
   }
 
-  const aiRules = extractSanitizedAiRules(payload.settings?.ai);
+  const aiRules = extractSanitizedAiRules(payload.aiRules ?? payload.settings?.ai);
   if (aiRules) {
     add('aiRules', AI_RULES_ENTITY_ID, aiRules);
   }
@@ -553,7 +563,10 @@ export function buildMergedGitHubPayload(
 
   // Hosts category (always enabled)
   const mergedHosts = byKind<NonNullable<SyncPayload['hosts']>[number]>('hosts');
-  next.hosts = retainLocalHostLastConnectedAt(mergedHosts, localPayload.hosts) ?? mergedHosts;
+  const hostsWithLastConnected = retainLocalHostLastConnectedAt(mergedHosts, localPayload.hosts) ?? mergedHosts;
+  next.hosts = isSyncCategoryEnabled(categories, 'sftpBookmarks')
+    ? hostsWithLastConnected
+    : preserveHostSftpBookmarks(hostsWithLastConnected, localPayload.hosts);
   next.groupConfigs = byKind<NonNullable<SyncPayload['groupConfigs']>[number]>('groupConfigs');
   const paths = byKindAndEntity<{ teamGroupPath?: string; customGroups?: string[] }>('paths', PATHS_ENTITY_ID);
   if (paths) {
@@ -606,15 +619,21 @@ export function buildMergedGitHubPayload(
 
   if (isSyncCategoryEnabled(categories, 'aiRules')) {
     const aiRules = byKindAndEntity<ProjectAiRulesSlice>('aiRules', AI_RULES_ENTITY_ID);
-    if (aiRules || localPayload.settings?.ai) {
+    if (aiRules || localPayload.aiRules !== undefined || localPayload.settings?.ai) {
+      const cleanRules: ProjectAiRulesSlice = {
+        commandBlocklist: aiRules?.commandBlocklist ? [...aiRules.commandBlocklist] : [],
+        quickMessages: aiRules?.quickMessages ? [...aiRules.quickMessages] : [],
+        hostPermissions: aiRules?.hostPermissions ? [...aiRules.hostPermissions] : [],
+      };
+      next.aiRules = cleanRules;
       // Preserve device-local AI providers & API keys untouched; merge ONLY safety rules!
       next.settings = {
         ...(next.settings ?? localPayload.settings ?? {}),
         ai: {
           ...(localPayload.settings?.ai ?? {}),
-          commandBlocklist: aiRules?.commandBlocklist ? [...aiRules.commandBlocklist] : [],
-          quickMessages: aiRules?.quickMessages ? [...aiRules.quickMessages] : [],
-          hostPermissions: aiRules?.hostPermissions ? [...aiRules.hostPermissions] : [],
+          commandBlocklist: [...(cleanRules.commandBlocklist ?? [])],
+          quickMessages: [...(cleanRules.quickMessages ?? [])],
+          hostPermissions: [...(cleanRules.hostPermissions ?? [])],
         },
       };
     }
@@ -892,7 +911,7 @@ export async function runGitHubRepoSyncRound(
   }
 
   // Phase 3 & 4: Merge remote items & explicit tombstones into local view (category-aware)
-  const localItems = extractGitHubSyncItems(options.localPayload, target.mode);
+  const localItems = extractGitHubSyncItems(options.localPayload, target.mode, categories);
   const effectiveItems = new Map<string, LogicalGitHubItem>(localItems);
   const nextAgreedItems: Record<string, CachedGitHubAgreedItem> = { ...cache.agreedItems };
   const nextAppliedTombstones: Record<string, number> = { ...cache.appliedTombstones };
@@ -1276,6 +1295,9 @@ export async function runGitHubRepoSyncRound(
 
   if (!meta && (plannedPuts.length > 0 || plannedTombstones.length > 0)) {
     const ts = now();
+    const resolvedOwnerSignPub = options.ownerSignPub
+      || (await adapter.getDevicePublicKeys().catch(() => null))?.signPub
+      || '';
     const newMeta: MetaPayload = {
       v: GITHUB_CRYPTO_VERSION,
       projectId: target.projectId,
@@ -1284,7 +1306,7 @@ export async function runGitHubRepoSyncRound(
       ...(options.localPayload.teamGroupPath ? { groupPath: options.localPayload.teamGroupPath } : {}),
       keyVersion: activeKeyVersion,
       syncCategories: categories,
-      owners: [{ githubLogin: options.actorLogin, signPub: options.ownerSignPub ?? '' }],
+      owners: [{ githubLogin: options.actorLogin, signPub: resolvedOwnerSignPub }],
       createdAt: ts,
       updatedAt: ts,
       updatedBy: options.actorLogin,
@@ -1334,6 +1356,7 @@ export async function runGitHubRepoSyncRound(
     }
     const plan = plannedPuts[i];
     let currentData = plan.item.data;
+    let currentBaseData = plan.baseData;
     let currentSha = plan.baseSha;
     let nextRevision = plan.baseRevision + 1;
 
@@ -1430,7 +1453,7 @@ export async function runGitHubRepoSyncRound(
               conflictType: 'remote-delete-local-edit',
               collection: plan.item.kind,
               key: plan.item.entityId,
-              base: plan.baseData,
+              base: currentBaseData,
               local: currentData,
               remote: null,
               fields: ['*'],
@@ -1454,7 +1477,7 @@ export async function runGitHubRepoSyncRound(
           const merged = mergeLogicalItemThreeWay(
             plan.item.kind,
             plan.item.entityId,
-            plan.baseData,
+            currentBaseData,
             currentData,
             latestRemote.plaintext.data,
           );
@@ -1462,6 +1485,7 @@ export async function runGitHubRepoSyncRound(
           if (merged.status === 'merged') {
             stats.autoMergedItems += 1;
             currentData = merged.item;
+            currentBaseData = latestRemote.plaintext.data;
             currentSha = latestRemote.sha;
             nextRevision = latestRemote.envelope.revision + 1;
             effectiveItems.set(plan.item.itemId, { ...plan.item, data: merged.item });
@@ -1475,7 +1499,7 @@ export async function runGitHubRepoSyncRound(
             conflictType: 'field-conflict',
             collection: plan.item.kind,
             key: plan.item.entityId,
-            base: plan.baseData,
+            base: currentBaseData,
             local: currentData,
             remote: latestRemote.plaintext.data,
             fields: merged.fields,
@@ -1497,6 +1521,7 @@ export async function runGitHubRepoSyncRound(
 
           if (!sameGitHubItemData(merged.item, latestRemote.plaintext.data)) {
             currentData = merged.item;
+            currentBaseData = latestRemote.plaintext.data;
             currentSha = latestRemote.sha;
             nextRevision = latestRemote.envelope.revision + 1;
             continue;
@@ -1607,16 +1632,49 @@ export async function runGitHubRepoSyncRound(
         }
       }
 
-      const putTomb = await adapter.writeEncryptedTombstone(target, {
-        itemId: plan.itemId,
-        revision: deletedRevision,
-        keyVersion: activeKeyVersion,
-        plaintext: tombPlaintext,
-        deletedBy: options.actorLogin,
-        deletedAt,
-        ...(plan.tombstoneSha ? { sha: plan.tombstoneSha } : {}),
-      });
-      stats.pushedTombstones += 1;
+      let putTomb: { sha: string; commitSha: string } | null = null;
+      let effectiveDeletedRevision = deletedRevision;
+      let effectiveDeletedAt = deletedAt;
+      let effectiveDeletedBy = options.actorLogin;
+      let effectiveDeletedHash = plan.hash;
+      try {
+        putTomb = await adapter.writeEncryptedTombstone(target, {
+          itemId: plan.itemId,
+          revision: deletedRevision,
+          keyVersion: activeKeyVersion,
+          plaintext: tombPlaintext,
+          deletedBy: options.actorLogin,
+          deletedAt,
+          ...(plan.tombstoneSha ? { sha: plan.tombstoneSha } : {}),
+        });
+        stats.pushedTombstones += 1;
+      } catch (tombErr) {
+        if (isGitHubRepoClientError(tombErr) && tombErr.code === 'conflict') {
+          stats.casRetries += 1;
+          const existingTomb = await adapter.readEncryptedTombstone(target, plan.itemId);
+          if (existingTomb && existingTomb.envelope.revision >= deletedRevision) {
+            putTomb = { sha: existingTomb.sha, commitSha: cache.commitSha };
+            effectiveDeletedRevision = existingTomb.envelope.revision;
+            effectiveDeletedAt = existingTomb.plaintext.deletedAt;
+            effectiveDeletedBy = existingTomb.plaintext.deletedBy;
+            effectiveDeletedHash = existingTomb.plaintext.deletedHash;
+          } else {
+            effectiveDeletedRevision = Math.max(deletedRevision, (existingTomb?.envelope.revision ?? 0) + 1);
+            putTomb = await adapter.writeEncryptedTombstone(target, {
+              itemId: plan.itemId,
+              revision: effectiveDeletedRevision,
+              keyVersion: activeKeyVersion,
+              plaintext: tombPlaintext,
+              deletedBy: options.actorLogin,
+              deletedAt,
+              ...(existingTomb?.sha ? { sha: existingTomb.sha } : {}),
+            });
+            stats.pushedTombstones += 1;
+          }
+        } else {
+          throw tombErr;
+        }
+      }
       cache.commitSha = putTomb.commitSha;
       delete cache.remoteItems[plan.itemId];
       delete cache.agreedItems[plan.itemId];
@@ -1626,12 +1684,12 @@ export async function runGitHubRepoSyncRound(
         entityId: plan.entityId,
         category: plan.category,
         blobSha: putTomb.sha,
-        deletedRevision,
-        deletedAt,
-        deletedBy: options.actorLogin,
-        ...(plan.hash ? { deletedHash: plan.hash } : {}),
+        deletedRevision: effectiveDeletedRevision,
+        deletedAt: effectiveDeletedAt,
+        deletedBy: effectiveDeletedBy,
+        ...(effectiveDeletedHash ? { deletedHash: effectiveDeletedHash } : {}),
       };
-      cache.appliedTombstones[plan.itemId] = deletedRevision;
+      cache.appliedTombstones[plan.itemId] = effectiveDeletedRevision;
     } catch (error) {
       if (isGitHubRepoClientError(error) && error.code === 'read_only_forbidden') {
         readOnly = true;

@@ -67,6 +67,50 @@ import {
 } from '../../domain/sessionTabTitle';
 import { cleanupClosedTerminalSessions } from './aiStateSnapshots';
 
+export function buildClonedSessionFromSource(
+  sourceSession: TerminalSession,
+  options: {
+    id: string;
+    localShellType?: TerminalSession['shellType'];
+    customName?: string;
+    startupCommand?: string;
+  },
+): TerminalSession {
+  const hasExplicitReuseSource = Object.prototype.hasOwnProperty.call(
+    sourceSession,
+    'reuseConnectionFromSessionId',
+  );
+  const newSession = createCopiedTerminalSessionClone(sourceSession, {
+    id: options.id,
+    localShellType: options.localShellType,
+  });
+  delete newSession.workspaceId;
+  if (options.customName) {
+    newSession.customName = options.customName;
+  }
+  if (options.startupCommand !== undefined) {
+    newSession.startupCommand = options.startupCommand;
+  }
+  if (hasExplicitReuseSource) {
+    newSession.reuseConnectionFromSessionId = sourceSession.reuseConnectionFromSessionId;
+  }
+  return newSession;
+}
+
+export function resolveCloneInsertAfterTabId(
+  insertAfterTabId: string | undefined,
+  sessions: readonly Pick<TerminalSession, 'id' | 'workspaceId'>[],
+  sourceSession?: Pick<TerminalSession, 'id' | 'workspaceId'>,
+): string | undefined {
+  if (!insertAfterTabId) return undefined;
+  const matched = sessions.find((session) => session.id === insertAfterTabId);
+  if (matched?.workspaceId) return matched.workspaceId;
+  if (sourceSession && sourceSession.id === insertAfterTabId && sourceSession.workspaceId) {
+    return sourceSession.workspaceId;
+  }
+  return insertAfterTabId;
+}
+
 export function addWorkspaceIfMissing(
   workspaces: Workspace[],
   workspace: Workspace,
@@ -1250,39 +1294,52 @@ export const useSessionState = ({
     insertAfterTabId?: string;
   }) => {
     const newSessionId = crypto.randomUUID();
-    const newSession = createCopiedTerminalSessionClone(sourceSession, {
+    const newSession = buildClonedSessionFromSource(sourceSession, {
       id: newSessionId,
       localShellType: options?.localShellType,
+      customName: options?.customName,
+      startupCommand: options?.startupCommand,
     });
-    delete newSession.workspaceId;
-    if (options?.customName) {
-      newSession.customName = options.customName;
-    }
-    if (options?.startupCommand !== undefined) {
-      newSession.startupCommand = options.startupCommand;
-    }
-    if (sourceSession.reuseConnectionFromSessionId) {
-      newSession.reuseConnectionFromSessionId = sourceSession.reuseConnectionFromSessionId;
-    }
+    const resolvedInsertAfterTabId = resolveCloneInsertAfterTabId(
+      options?.insertAfterTabId,
+      sessionsRef.current,
+      sourceSession,
+    );
 
     setSessions(prevSessions => {
       if (prevSessions.some(session => session.id === newSessionId)) return prevSessions;
       return [...prevSessions, newSession];
     });
     setTabOrder(prevTabOrder => {
-      if (options?.insertAfterTabId) {
+      if (resolvedInsertAfterTabId) {
         const allTabIds = [
           ...orphanSessions.map(s => s.id),
           ...workspaces.map(w => w.id),
           ...logViews.map(lv => lv.id),
         ];
-        return insertCopiedTabOrderIdOnce(prevTabOrder, options.insertAfterTabId, newSessionId, allTabIds);
+        return insertCopiedTabOrderIdOnce(prevTabOrder, resolvedInsertAfterTabId, newSessionId, allTabIds);
       }
       return [...prevTabOrder, newSessionId];
     });
     setActiveTabId(newSessionId);
     return newSessionId;
   }, [orphanSessions, workspaces, logViews, setActiveTabId]);
+
+  const revealHiddenSession = useCallback((sessionId: string) => {
+    setSessions((prevSessions) => {
+      let changed = false;
+      const next = prevSessions.map((session) => {
+        if (session.id !== sessionId || !session.hiddenFromTabs) return session;
+        changed = true;
+        const { hiddenFromTabs: _hiddenFromTabs, ...revealed } = session;
+        return revealed;
+      });
+      return changed ? next : prevSessions;
+    });
+    setTabOrder((prevTabOrder) => (
+      prevTabOrder.includes(sessionId) ? prevTabOrder : [...prevTabOrder, sessionId]
+    ));
+  }, []);
 
   // Toggle broadcast mode for a workspace
   const toggleBroadcast = useCallback((workspaceId: string) => {
@@ -1450,6 +1507,7 @@ export const useSessionState = ({
     copySession,
     copyWorkspace,
     createSessionFromCloneSource,
+    revealHiddenSession,
     updateSessionRestoreCwd,
     getSessionRestoreCwd,
     updateSessionDynamicTitle,

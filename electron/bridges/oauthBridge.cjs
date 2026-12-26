@@ -160,26 +160,20 @@ const renderOAuthPage = ({ title, message, detail, status, autoClose }) => {
 <body>
   <div class="shell">
     <div class="header">
-      <svg class="logo" viewBox="0 0 56 56" aria-hidden="true">
-        <rect x="0" y="0" width="56" height="56" rx="12" fill="#2F7BFF"/>
-        <rect x="10" y="13" width="36" height="24" rx="4" fill="#FFFFFF" stroke="#1D4FCF" stroke-opacity="0.12"/>
-        <rect x="10" y="13" width="36" height="5" rx="4" fill="#E6EEFF"/>
-        <circle cx="14" cy="15.5" r="1" fill="#1E4FD1"/>
-        <circle cx="18" cy="15.5" r="1" fill="#1E4FD1" opacity="0.7"/>
-        <circle cx="22" cy="15.5" r="1" fill="#1E4FD1" opacity="0.5"/>
-        <path d="M16 28 L20 26 L16 24" stroke="#1E4FD1" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-        <path d="M24 30 H30" stroke="#1E4FD1" stroke-width="1.6" stroke-linecap="round"/>
-        <path d="M36 33 C40 36,42 38,42 42 C42 45,40 47,37 47" stroke="white" fill="none" stroke-width="3.2" stroke-linecap="round"/>
-        <rect x="34" y="44" width="6" height="5" rx="1" fill="white" stroke="#1E4FD1"/>
+      <svg class="logo" viewBox="0 0 24 24" aria-hidden="true">
+        <rect x="0" y="0" width="24" height="24" rx="6" fill="#0F172A"/>
+        <path d="M20.2 13.0 C20.2 9.9 18.6 8.3 18.6 8.3 L19.1 4.2 L14.5 6.0 C13.7 5.8 12.9 5.7 12.0 5.7 C11.1 5.7 10.3 5.8 9.5 6.0 L4.9 4.2 L5.4 8.3 C5.4 8.3 3.8 9.9 3.8 13.0 C3.8 17.1 7.5 19.6 12.0 19.6 C16.5 19.6 20.2 17.1 20.2 13.0 Z" fill="none" stroke="#38BDF8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M8.0 11.7 L10.6 13.4 L8.0 15.1" fill="none" stroke="#F8FAFC" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M12.9 15.1 H16.2" fill="none" stroke="#F8FAFC" stroke-width="1.6" stroke-linecap="round"/>
       </svg>
       <div>
-        <div class="brand">Netcatty</div>
+        <div class="brand">Clowder</div>
       </div>
     </div>
     <h1 class="title-row"><span>${safeTitle}</span>${titleIcon}</h1>
     <p class="subtitle">${safeMessage}</p>
     ${detailBlock}
-    <div class="footer">You can close this window and return to <span class="accent">Netcatty</span>.</div>
+    <div class="footer">You can close this window and return to <span class="accent">Clowder</span>.</div>
   </div>
   ${closeScript}
 </body>
@@ -210,7 +204,7 @@ function handleOAuthRequest(session, req, res) {
     res.end(
       renderOAuthPage({
         title: "Authorization Not Ready",
-        message: "This sign-in request is not active yet. Return to Netcatty and try again.",
+        message: "This sign-in request is not active yet. Return to Clowder and try again.",
         status: "warning",
       })
     );

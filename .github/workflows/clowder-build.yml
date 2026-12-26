@@ -127,12 +127,15 @@ jobs:
           domain/githubRepo*.test.ts
           domain/project*.test.ts
           domain/teamSync.test.ts
+          application/localVaultBackups.fork.test.ts
           application/syncPayload.test.ts
           application/i18n/locales/*.test.ts
           application/state/autoSync*.test.ts
           application/state/clowder*.test.ts
+          application/state/inWindowSettingsStore.test.ts
           application/state/project*.test.ts
           application/state/settingsStateDefaults.test.ts
+          application/state/singleWindowPolicy.test.ts
           application/state/teamSync*.test.ts
           application/state/useCloudSync*.test.ts
           application/state/useUpdateCheck.fork.test.ts
@@ -143,15 +146,24 @@ jobs:
           components/clowder*.test.tsx
           components/ClowderServerAccounts.test.tsx
           components/settings/SettingsApplicationTab.fork.test.tsx
+          components/settings/SettingsFocusContext.test.tsx
           components/vault/*.test.tsx
+          electron/clowderDataMigration.test.cjs
+          electron/clowderLegacySafeStorage.test.cjs
+          electron/linuxPasswordStore.test.cjs
+          electron/mainWindowReuse.test.cjs
           electron/tilingWm.test.cjs
           electron/preload/*.test.cjs
           electron/bridges/cloudSyncBridge*.test.cjs
+          electron/bridges/clowderCloudProbe.test.cjs
+          electron/bridges/clowderProjectVaults.test.cjs
           electron/bridges/clowderServerBridge.test.cjs
           electron/bridges/clowderServer/*.test.cjs
+          electron/bridges/githubAuthBridge.test.cjs
           electron/bridges/githubRepoBridge.test.cjs
           electron/bridges/githubRepo/*.test.cjs
           electron/bridges/autoUpdateBridge.test.cjs
+          electron/bridges/vaultBackupBridge.fork.test.cjs
           electron/plugins/hostService*.test.cjs
           infrastructure/services/cloudSync/*.test.ts
           infrastructure/services/adapters/*.test.ts
@@ -159,9 +171,11 @@ jobs:
       - name: Workflow and release guards
         run: >-
           node --test
+          scripts/afterPackMacUuid.test.cjs
           scripts/clowder-build-workflow.test.cjs
           scripts/clowder-release.test.cjs
           scripts/clowder-mac-scripts.test.cjs
+          scripts/electron-builder-config.test.cjs
           scripts/github-workflow-ci.test.cjs
           scripts/github-workflow-build.test.cjs
 
@@ -177,7 +191,7 @@ jobs:
     # PowerShell, as upstream: under bash GitHub puts Git's /usr/bin first in
     # PATH, where its `link` shadows the MSVC link.exe that msvc-dev-cmd sets
     # up. beforePack then cannot link the Windows Hello helper and the build
-    # fails. Only the fetch and checksum steps below use bash.
+    # fails. Only the fetch, OAuth config, and checksum steps below use bash.
     defaults:
       run:
         shell: pwsh
@@ -220,15 +234,21 @@ jobs:
           npm run fetch:mosh -- --platform=win32 --arch=x64 --resolve-release
           npm run fetch:et -- --platform=win32 --arch=x64 --resolve-release
 
-      # Optional OAuth client ids from repository *variables* (not secrets).
+      # Optional OAuth client ids from repository variables; Google client secret from repository secrets.
       - name: Build renderer
         env:
-          CLOWDER_GITHUB_OAUTH_CLIENT_ID: ${{ vars.CLOWDER_GITHUB_OAUTH_CLIENT_ID }}
           VITE_SYNC_GITHUB_CLIENT_ID: ${{ vars.VITE_SYNC_GITHUB_CLIENT_ID }}
           VITE_SYNC_GOOGLE_CLIENT_ID: ${{ vars.VITE_SYNC_GOOGLE_CLIENT_ID }}
-          VITE_SYNC_GOOGLE_CLIENT_SECRET: ${{ vars.VITE_SYNC_GOOGLE_CLIENT_SECRET }}
+          VITE_SYNC_GOOGLE_CLIENT_SECRET: ${{ secrets.VITE_SYNC_GOOGLE_CLIENT_SECRET }}
           VITE_SYNC_ONEDRIVE_CLIENT_ID: ${{ vars.VITE_SYNC_ONEDRIVE_CLIENT_ID }}
         run: npm run build
+
+      - name: Write build-time GitHub OAuth config
+        shell: bash
+        env:
+          CLOWDER_GITHUB_OAUTH_CLIENT_ID: ${{ vars.CLOWDER_GITHUB_OAUTH_CLIENT_ID }}
+        run: >-
+          node -e 'const fs=require("node:fs"); const p="electron/bridges/githubRepo/oauthClientConfig.json"; const id=(process.env.CLOWDER_GITHUB_OAUTH_CLIENT_ID||"").trim(); if (id) fs.writeFileSync(p, JSON.stringify({ clientId: id }) + "\n", "utf8"); else fs.rmSync(p, { force: true });'
 
       # No signing config in electron-builder.config.cjs and no CSC_LINK /
       # WIN_CSC_LINK here, so electron-builder skips Authenticode signing.
@@ -299,15 +319,20 @@ jobs:
           npm run fetch:mosh -- --platform=darwin --arch=universal --resolve-release
           npm run fetch:et -- --platform=darwin --arch=universal --resolve-release
 
-      # Optional OAuth client ids from repository *variables* (not secrets).
+      # Optional OAuth client ids from repository variables; Google client secret from repository secrets.
       - name: Build renderer
         env:
-          CLOWDER_GITHUB_OAUTH_CLIENT_ID: ${{ vars.CLOWDER_GITHUB_OAUTH_CLIENT_ID }}
           VITE_SYNC_GITHUB_CLIENT_ID: ${{ vars.VITE_SYNC_GITHUB_CLIENT_ID }}
           VITE_SYNC_GOOGLE_CLIENT_ID: ${{ vars.VITE_SYNC_GOOGLE_CLIENT_ID }}
-          VITE_SYNC_GOOGLE_CLIENT_SECRET: ${{ vars.VITE_SYNC_GOOGLE_CLIENT_SECRET }}
+          VITE_SYNC_GOOGLE_CLIENT_SECRET: ${{ secrets.VITE_SYNC_GOOGLE_CLIENT_SECRET }}
           VITE_SYNC_ONEDRIVE_CLIENT_ID: ${{ vars.VITE_SYNC_ONEDRIVE_CLIENT_ID }}
         run: npm run build
+
+      - name: Write build-time GitHub OAuth config
+        env:
+          CLOWDER_GITHUB_OAUTH_CLIENT_ID: ${{ vars.CLOWDER_GITHUB_OAUTH_CLIENT_ID }}
+        run: >-
+          node -e 'const fs=require("node:fs"); const p="electron/bridges/githubRepo/oauthClientConfig.json"; const id=(process.env.CLOWDER_GITHUB_OAUTH_CLIENT_ID||"").trim(); if (id) fs.writeFileSync(p, JSON.stringify({ clientId: id }) + "\n", "utf8"); else fs.rmSync(p, { force: true });'
 
       # Explicit targets + --arm64 build only arm64 (the config also lists
       # x64; CLI targets override it). afterPack ad-hoc signs the app; with no
@@ -401,15 +426,20 @@ jobs:
           npm run fetch:mosh -- --platform=linux --arch=x64 --resolve-release
           npm run fetch:et -- --platform=linux --arch=x64 --resolve-release
 
-      # Optional OAuth client ids from repository *variables* (not secrets).
+      # Optional OAuth client ids from repository variables; Google client secret from repository secrets.
       - name: Build renderer
         env:
-          CLOWDER_GITHUB_OAUTH_CLIENT_ID: ${{ vars.CLOWDER_GITHUB_OAUTH_CLIENT_ID }}
           VITE_SYNC_GITHUB_CLIENT_ID: ${{ vars.VITE_SYNC_GITHUB_CLIENT_ID }}
           VITE_SYNC_GOOGLE_CLIENT_ID: ${{ vars.VITE_SYNC_GOOGLE_CLIENT_ID }}
-          VITE_SYNC_GOOGLE_CLIENT_SECRET: ${{ vars.VITE_SYNC_GOOGLE_CLIENT_SECRET }}
+          VITE_SYNC_GOOGLE_CLIENT_SECRET: ${{ secrets.VITE_SYNC_GOOGLE_CLIENT_SECRET }}
           VITE_SYNC_ONEDRIVE_CLIENT_ID: ${{ vars.VITE_SYNC_ONEDRIVE_CLIENT_ID }}
         run: npm run build
+
+      - name: Write build-time GitHub OAuth config
+        env:
+          CLOWDER_GITHUB_OAUTH_CLIENT_ID: ${{ vars.CLOWDER_GITHUB_OAUTH_CLIENT_ID }}
+        run: >-
+          node -e 'const fs=require("node:fs"); const p="electron/bridges/githubRepo/oauthClientConfig.json"; const id=(process.env.CLOWDER_GITHUB_OAUTH_CLIENT_ID||"").trim(); if (id) fs.writeFileSync(p, JSON.stringify({ clientId: id }) + "\n", "utf8"); else fs.rmSync(p, { force: true });'
 
       - name: Prepare native modules for Linux
         run: bash scripts/ensure-node-pty-linux.sh prepare x64
@@ -492,7 +522,7 @@ jobs:
             echo
             echo "- **Windows x64** (\`*-win-x64.exe\`): close Netcatty/Clowder and run the NSIS installer. On SmartScreen, click **More info -> Run anyway**. Existing Netcatty data is migrated automatically from \`%APPDATA%\\netcatty\` to \`%APPDATA%\\Clowder\` on first launch."
             echo "- **macOS Apple Silicon** (\`*-mac-arm64.dmg\` / \`.zip\`): ad-hoc signed bundle. Clear the Gatekeeper quarantine attribute (or run \`scripts/clowder/install-mac.sh\`) before launching; data migrates automatically from \`~/Library/Application Support/netcatty\`."
-            echo "- **Linux x64** (\`*-linux-*.AppImage\` / \`.tar.gz\`): run \`chmod +x\` on the AppImage or extract the tarball. On tiling WMs (Hyprland, Sway, i3), launch with \`--password-store=gnome-libsecret\` (or \`kwallet6\`) with a Secret Service daemon running."
+            echo "- **Linux x64** (\`*-linux-*.AppImage\` / \`.tar.gz\`): run \`chmod +x\` on the AppImage or extract the tarball. On tiling WMs (Hyprland, Sway, i3, Niri), Clowder automatically configures Secret Service (\`gnome-keyring\` / \`kwallet\`) for \`safeStorage\` encryption—ensure your keyring daemon is running."
             echo
             echo "### Documentation & Checksums"
             echo

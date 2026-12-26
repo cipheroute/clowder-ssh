@@ -29,6 +29,7 @@ import { usePluginContributions } from "../application/state/usePluginContributi
 import { PluginContributionHost } from "./plugins/PluginContributionHost";
 import { matchesKeyBinding } from "../domain/models";
 import { isPrimaryModifierWBinding } from "../application/state/windowCommandClose";
+import { isAppLockOverlayActive } from "../infrastructure/appLockOverlayDom";
 
 const LazySettingsApplicationTab = lazy(() => import("./SettingsApplicationTab"));
 const LazySettingsAppearanceTab = lazy(() => import("./settings/tabs/SettingsAppearanceTab"));
@@ -433,14 +434,19 @@ const SettingsPageContent: React.FC<{
 
     useEffect(() => {
         const onKeyDown = (event: KeyboardEvent) => {
-            const isFind = (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f";
+            if (event.defaultPrevented || event.isComposing) return;
+            if (isAppLockOverlayActive() || settings.isHotkeyRecording) return;
+            if (document.querySelector('[role="dialog"][data-state="open"], [data-quick-switcher-open="true"]')) {
+                return;
+            }
+            const isFind = (event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f";
             if (!isFind) return;
             event.preventDefault();
             openSearch();
         };
         window.addEventListener("keydown", onKeyDown);
         return () => window.removeEventListener("keydown", onKeyDown);
-    }, [openSearch]);
+    }, [openSearch, settings.isHotkeyRecording]);
 
     const handleClose = useCallback(() => {
         if (onClose) {
@@ -454,8 +460,8 @@ const SettingsPageContent: React.FC<{
         if (!embedded) return;
         const onEscape = (event: KeyboardEvent) => {
             if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
-            if (settings.isHotkeyRecording) return;
-            if (document.querySelector('[role="dialog"][data-state="open"], [data-radix-popper-content-wrapper]')) {
+            if (isAppLockOverlayActive() || settings.isHotkeyRecording) return;
+            if (document.querySelector('[role="dialog"][data-state="open"], [data-radix-popper-content-wrapper], [data-quick-switcher-open="true"]')) {
                 return;
             }
             event.preventDefault();
@@ -549,7 +555,7 @@ const SettingsPageContent: React.FC<{
                 className="flex-1 flex overflow-hidden"
             >
                 <div className="w-14 sm:w-48 md:w-56 border-r border-border flex flex-col shrink-0 px-1.5 sm:px-3 py-3 overflow-y-auto">
-                    <div className="hidden sm:block">
+                    <div>
                         <SettingsSearchControl includePlugins={pluginRuntimeAvailable} />
                     </div>
                     <TabsList className="flex flex-col h-auto bg-transparent gap-1 p-0 justify-start">

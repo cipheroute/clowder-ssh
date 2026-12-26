@@ -28,6 +28,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { flushSync } from 'react-dom';
 
 import { useI18n } from '../../application/i18n/I18nProvider';
+import { clearGitHubProjectMemoryState } from '../../application/state/projects/githubRepoManager';
 import { leaveProject } from '../../application/state/projects/projectLifecycle';
 import { createWindowProjectLifecycleEnvironment } from '../../application/state/projects/projectLifecycleEnvironment';
 import { useApplicationBackend } from '../../application/state/useApplicationBackend';
@@ -296,6 +297,7 @@ export const GitHubProjectSettings: React.FC<GitHubProjectSettingsProps> = ({
           return;
         }
       }
+      clearGitHubProjectMemoryState(project.id, project.projectId);
       setLeaveConfirmOpen(false);
       toast.success(
         tx(t, 'githubProject.leave.doneToast', 'Disconnected "{project}" from this device. Your local items stayed personal.', {
@@ -311,7 +313,7 @@ export const GitHubProjectSettings: React.FC<GitHubProjectSettingsProps> = ({
     } finally {
       setLeaving(false);
     }
-  }, [leaving, onLeave, onLeft, project.id, project.name, t]);
+  }, [leaving, onLeave, onLeft, project.id, project.name, project.projectId, t]);
 
   return (
     <div className="min-w-0 space-y-6" data-github-project-settings={project.id}>

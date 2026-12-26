@@ -1,7 +1,7 @@
 "use strict";
 
 // Fork (clowder v2): preload wiring for GitHub Private Repo E2E sync
-// (`window.netcatty.githubRepo`, 29 channels) and 1-click VPS SSH auto-deployer
+// (`window.netcatty.githubRepo`, 30 channels) and 1-click VPS SSH auto-deployer
 // (`window.netcatty.vpsDeploy`, 5 invoke channels + progress event subscription).
 
 const assert = require("node:assert/strict");
@@ -24,7 +24,7 @@ function createMockIpcMain() {
   };
 }
 
-test("preload: githubRepo methods match all 29 githubRepoBridge IPC channels 1-to-1", async () => {
+test("preload: githubRepo methods match all 30 githubRepoBridge IPC channels 1-to-1", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "clowder-v2-gh-bridge-"));
   try {
     const mockIpcMain = createMockIpcMain();
@@ -51,6 +51,7 @@ test("preload: githubRepo methods match all 29 githubRepoBridge IPC channels 1-t
       startDeviceAuth: [{ scope: "repo" }],
       pollDeviceAuth: [{ deviceCode: "dc-1", pollId: "p-1" }],
       cancelDeviceAuth: [{ pollId: "p-1" }],
+      signInWithToken: [{ token: "github_pat_sample_token" }],
       getAuthStatus: [],
       signOut: [],
       createPrivateRepo: [{ name: "team-vault" }],
@@ -80,7 +81,7 @@ test("preload: githubRepo methods match all 29 githubRepoBridge IPC channels 1-t
     };
 
     const methodNames = Object.keys(api.githubRepo).sort();
-    assert.equal(methodNames.length, 29, "expected all 29 githubRepo methods");
+    assert.equal(methodNames.length, 30, "expected all 30 githubRepo methods");
     assert.deepEqual(methodNames, Object.keys(sampleInputs).sort());
 
     const invokedChannels = new Set();

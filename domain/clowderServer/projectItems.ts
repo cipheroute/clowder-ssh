@@ -19,7 +19,24 @@
  */
 
 import { CLOWDER_META_FORMAT, type ClowderMetaRemoved, type ClowderMetaRemovedKind } from '../clowderProjects';
-import type { GroupConfig } from '../models';
+import type { GroupConfig, Host, KnownHost, PortForwardingRule, VaultNote } from '../models';
+import {
+  assertNoForbiddenAISecrets,
+  isLegacyProjectSyncCategories,
+  preserveHostSftpBookmarks,
+  stripHostSftpBookmarks,
+  type ProjectAIRules,
+  type ProjectSftpBookmark,
+} from '../projectCategories';
+import {
+  canEmitDeletionForCategory,
+  isSyncCategoryEnabled,
+  LEGACY_PROJECT_SYNC_CATEGORIES,
+  normalizeProjectSyncCategories,
+  type ProjectSyncCategories,
+  type ProjectSyncCategoriesInput,
+  type ProjectSyncCategoryKey,
+} from '../projectSyncScope';
 import type { SyncDeletionRecord } from '../sync';
 import { normalizeTeamGroupPath, type TeamSyncPayload } from '../teamSync';
 
@@ -27,6 +44,13 @@ export type ServerItemKind = 'hosts' | 'keys' | 'identities' | 'proxyProfiles' |
 
 export const SERVER_ENTITY_KINDS = ['hosts', 'keys', 'identities', 'proxyProfiles', 'snippets'] as const;
 type ServerEntityKind = (typeof SERVER_ENTITY_KINDS)[number];
+
+/** Map each server wire item kind to its owning sync category. */
+export function serverItemCategory(kind: ServerItemKind): ProjectSyncCategoryKey {
+  if (kind === 'keys' || kind === 'identities' || kind === 'proxyProfiles') return 'credentials';
+  if (kind === 'snippets') return 'snippets';
+  return 'hosts';
+}
 
 /** Removed only by an explicit removal (projects-design 3.13), never because they are missing. */
 const CREDENTIAL_KINDS = new Set<ServerItemKind>(['keys', 'identities', 'proxyProfiles']);
@@ -37,6 +61,13 @@ export interface ServerPathsData {
   teamGroupPath: string;
   customGroups: string[];
   snippetPackages: string[];
+  /** Optional v2 project sync categories (omitted on legacy 1.x/default payloads). */
+  notes?: VaultNote[];
+  noteGroups?: string[];
+  portForwardingRules?: PortForwardingRule[];
+  knownHosts?: KnownHost[];
+  sftpBookmarks?: ProjectSftpBookmark[];
+  aiRules?: ProjectAIRules;
 }
 
 export interface ServerLogicalItem {
@@ -92,11 +123,24 @@ const sortedPaths = (paths: readonly string[] | undefined): string[] =>
   [...new Set((paths ?? []).map((path) => normalizeTeamGroupPath(path)).filter(Boolean))].sort();
 
 /** The items of a project file (what the round uploads). */
-export function serverItemsOfPayload(payload: TeamSyncPayload): ServerLogicalItem[] {
+export function serverItemsOfPayload(
+  payload: TeamSyncPayload,
+  syncCategories?: ProjectSyncCategoriesInput | ProjectSyncCategories | null,
+): ServerLogicalItem[] {
+  const legacyMode = isLegacyProjectSyncCategories(syncCategories);
+  const categories = syncCategories == null
+    ? LEGACY_PROJECT_SYNC_CATEGORIES
+    : normalizeProjectSyncCategories(syncCategories, 'legacy');
   const out: ServerLogicalItem[] = [];
   for (const kind of SERVER_ENTITY_KINDS) {
+    if (!isSyncCategoryEnabled(categories, serverItemCategory(kind))) continue;
     for (const item of (payload[kind] ?? []) as Array<{ id?: unknown }>) {
-      if (typeof item?.id === 'string' && item.id) out.push({ kind, key: item.id, data: item });
+      if (typeof item?.id !== 'string' || !item.id) continue;
+      if (kind === 'hosts' && !legacyMode && !categories.sftpBookmarks) {
+        out.push({ kind, key: item.id, data: stripHostSftpBookmarks(item as Host) });
+      } else {
+        out.push({ kind, key: item.id, data: item });
+      }
     }
   }
   for (const config of payload.groupConfigs ?? []) {
@@ -108,8 +152,27 @@ export function serverItemsOfPayload(payload: TeamSyncPayload): ServerLogicalIte
     const data: ServerPathsData = {
       teamGroupPath,
       customGroups: sortedPaths(payload.customGroups),
-      snippetPackages: sortedPaths(payload.snippetPackages),
+      snippetPackages: categories.snippets ? sortedPaths(payload.snippetPackages) : [],
     };
+    if (!legacyMode) {
+      if (categories.notes && (Array.isArray(payload.notes) || Array.isArray(payload.noteGroups))) {
+        data.notes = payload.notes ?? [];
+        data.noteGroups = sortedPaths(payload.noteGroups);
+      }
+      if (categories.portForwarding && Array.isArray(payload.portForwardingRules)) {
+        data.portForwardingRules = payload.portForwardingRules;
+      }
+      if (categories.knownHosts && Array.isArray(payload.knownHosts)) {
+        data.knownHosts = payload.knownHosts;
+      }
+      if (categories.sftpBookmarks && Array.isArray(payload.sftpBookmarks)) {
+        data.sftpBookmarks = payload.sftpBookmarks;
+      }
+      if (categories.aiRules && payload.aiRules !== undefined) {
+        assertNoForbiddenAISecrets(payload.aiRules);
+        data.aiRules = payload.aiRules;
+      }
+    }
     out.push({ kind: 'paths', key: PATHS_ITEM_KEY, data });
   }
   return out;
@@ -134,10 +197,18 @@ const liveItems = (mirror: ServerMirror): ServerMirrorItem[] => Object.values(mi
  */
 export function serverProjectFile(
   mirror: ServerMirror,
-  context: { uid: string; name?: string; baseSyncedAt?: number },
+  context: {
+    uid: string;
+    name?: string;
+    baseSyncedAt?: number;
+    syncCategories?: ProjectSyncCategoriesInput | ProjectSyncCategories | null;
+  },
 ): TeamSyncPayload | null {
   const live = liveItems(mirror);
   if (live.length === 0 && mirror.cursor === 0) return null;
+  const categories = context.syncCategories == null
+    ? null
+    : normalizeProjectSyncCategories(context.syncCategories, 'legacy');
   const byKind = <T>(kind: ServerEntityKind): T[] =>
     live.filter((item) => item.kind === kind).map((item) => item.data as T).filter((data) => data && typeof data === 'object');
   const paths = live.find((item) => item.kind === 'paths')?.data as Partial<ServerPathsData> | undefined;
@@ -145,6 +216,7 @@ export function serverProjectFile(
   const removed: ClowderMetaRemoved[] = [];
   for (const item of Object.values(mirror.items)) {
     if (!item.deleted) continue;
+    if (categories && !isSyncCategoryEnabled(categories, serverItemCategory(item.kind))) continue;
     if (CREDENTIAL_KINDS.has(item.kind)) {
       if (item.hash) {
         removed.push({ kind: item.kind as ClowderMetaRemovedKind, id: item.key, at: item.updatedAt, by: item.authorId, hash: item.hash });
@@ -154,15 +226,37 @@ export function serverProjectFile(
     }
   }
   const syncedAt = Math.max(1, mirror.cursor);
+  const extended: Partial<TeamSyncPayload> = {};
+  if (paths) {
+    if ((!categories || categories.notes) && (Array.isArray(paths.notes) || Array.isArray(paths.noteGroups))) {
+      extended.notes = Array.isArray(paths.notes) ? [...paths.notes] : [];
+      extended.noteGroups = Array.isArray(paths.noteGroups) ? [...paths.noteGroups] : [];
+    }
+    if ((!categories || categories.portForwarding) && Array.isArray(paths.portForwardingRules)) {
+      extended.portForwardingRules = [...paths.portForwardingRules];
+    }
+    if ((!categories || categories.knownHosts) && Array.isArray(paths.knownHosts)) {
+      extended.knownHosts = [...paths.knownHosts];
+    }
+    if ((!categories || categories.sftpBookmarks) && Array.isArray(paths.sftpBookmarks)) {
+      extended.sftpBookmarks = [...paths.sftpBookmarks];
+    }
+    if ((!categories || categories.aiRules) && paths.aiRules !== undefined) {
+      extended.aiRules = paths.aiRules;
+    }
+  }
   return {
     hosts: byKind('hosts'),
-    keys: byKind('keys'),
-    identities: byKind('identities'),
-    proxyProfiles: byKind('proxyProfiles'),
-    snippets: byKind('snippets'),
+    keys: !categories || categories.credentials ? byKind('keys') : [],
+    identities: !categories || categories.credentials ? byKind('identities') : [],
+    proxyProfiles: !categories || categories.credentials ? byKind('proxyProfiles') : [],
+    snippets: !categories || categories.snippets ? byKind('snippets') : [],
     groupConfigs: live.filter((item) => item.kind === 'groupConfigs').map((item) => item.data as GroupConfig),
     customGroups: Array.isArray(paths?.customGroups) ? [...paths.customGroups] : [],
-    snippetPackages: Array.isArray(paths?.snippetPackages) ? [...paths.snippetPackages] : [],
+    snippetPackages: (!categories || categories.snippets) && Array.isArray(paths?.snippetPackages)
+      ? [...paths.snippetPackages]
+      : [],
+    ...extended,
     teamGroupPath: typeof paths?.teamGroupPath === 'string' ? paths.teamGroupPath : '',
     syncedAt,
     syncMeta: {
@@ -220,10 +314,56 @@ export function planServerPush(
   outgoing: TeamSyncPayload,
   mirror: ServerMirror,
   removals: readonly ServerRemovalRecord[] = [],
+  syncCategories?: ProjectSyncCategoriesInput | ProjectSyncCategories | null,
 ): ServerPushPlan {
+  const legacyMode = isLegacyProjectSyncCategories(syncCategories);
+  const categories = syncCategories == null
+    ? LEGACY_PROJECT_SYNC_CATEGORIES
+    : normalizeProjectSyncCategories(syncCategories, 'legacy');
   const ops: ServerPushOp[] = [];
-  const wanted = new Map(serverItemsOfPayload(outgoing).map((item) => [serverItemSlot(item.kind, item.key), item]));
+  const wantedItems = serverItemsOfPayload(outgoing, syncCategories);
+  const knownPathsItem = mirror.items[serverItemSlot('paths', PATHS_ITEM_KEY)];
+  const knownPaths = knownPathsItem && !knownPathsItem.deleted
+    ? (knownPathsItem.data as Partial<ServerPathsData> | undefined)
+    : undefined;
+
+  const adjustedWanted = wantedItems.map((item) => {
+    if (item.kind === 'hosts' && !legacyMode && !categories.sftpBookmarks) {
+      const known = mirror.items[serverItemSlot('hosts', item.key)];
+      if (known && !known.deleted && known.data && typeof known.data === 'object') {
+        const [preserved] = preserveHostSftpBookmarks([item.data as Host], [known.data as Host]);
+        return { ...item, data: preserved };
+      }
+    }
+    if (item.kind === 'paths' && knownPaths) {
+      const pathsData: ServerPathsData = { ...(item.data as ServerPathsData) };
+      if (!categories.snippets && Array.isArray(knownPaths.snippetPackages)) {
+        pathsData.snippetPackages = sortedPaths(knownPaths.snippetPackages);
+      }
+      if (!categories.notes) {
+        if (Array.isArray(knownPaths.notes)) pathsData.notes = knownPaths.notes;
+        if (Array.isArray(knownPaths.noteGroups)) pathsData.noteGroups = knownPaths.noteGroups;
+      }
+      if (!categories.portForwarding && Array.isArray(knownPaths.portForwardingRules)) {
+        pathsData.portForwardingRules = knownPaths.portForwardingRules;
+      }
+      if (!categories.knownHosts && Array.isArray(knownPaths.knownHosts)) {
+        pathsData.knownHosts = knownPaths.knownHosts;
+      }
+      if (!categories.sftpBookmarks && Array.isArray(knownPaths.sftpBookmarks)) {
+        pathsData.sftpBookmarks = knownPaths.sftpBookmarks;
+      }
+      if (!categories.aiRules && knownPaths.aiRules !== undefined) {
+        pathsData.aiRules = knownPaths.aiRules;
+      }
+      return { ...item, data: pathsData };
+    }
+    return item;
+  });
+
+  const wanted = new Map(adjustedWanted.map((item) => [serverItemSlot(item.kind, item.key), item]));
   for (const [slot, item] of wanted) {
+    if (!isSyncCategoryEnabled(categories, serverItemCategory(item.kind))) continue;
     const known = mirror.items[slot];
     if (known && !known.deleted && sameServerItemData(known.data, item.data)) continue;
     ops.push({ op: 'put', kind: item.kind, key: item.key, baseRevision: known?.revision ?? 0, data: item.data });
@@ -231,6 +371,7 @@ export function planServerPush(
   const removing = new Map(removals.map((record) => [serverItemSlot(record.kind as ServerItemKind, record.id), record]));
   for (const [slot, known] of Object.entries(mirror.items)) {
     if (known.deleted || wanted.has(slot) || known.kind === 'paths') continue;
+    if (!canEmitDeletionForCategory(categories, serverItemCategory(known.kind))) continue;
     if (CREDENTIAL_KINDS.has(known.kind)) {
       const record = removing.get(slot);
       if (record) ops.push({ op: 'delete', kind: known.kind, key: known.key, baseRevision: known.revision, hash: record.hash });

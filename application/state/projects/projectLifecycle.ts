@@ -537,13 +537,35 @@ function removeKeysWithPrefix(storage: ProjectLifecycleEnvironment['storage'], p
   for (const key of keysWithPrefix(storage, prefix)) storage.removeItem(key);
 }
 
+/** Per-project GitHub storage prefixes cleaned on leave/disconnect. */
+const GITHUB_PROJECT_STORAGE_PREFIXES = [
+  'clowder_github_last_sync_v1:',
+  'clowder_github_personal_mirror_v1:',
+  'clowder_github_personal_conflicts_v1:',
+  'clowder_github_mirror_v1:',
+  'clowder_github_conflicts_v1:',
+] as const;
+
 /** The keys «Покинуть проект» erases here (3.17), exactly. */
-export function projectKeysToErase(storage: ProjectLifecycleEnvironment['storage'], projectId: ClowderProjectId): string[] {
+export function projectKeysToErase(
+  storage: ProjectLifecycleEnvironment['storage'],
+  projectId: ClowderProjectId,
+  extraProjectIds: readonly string[] = [],
+): string[] {
   const manager = projectId === FREEDOM_PROJECT_ID ? TEAM_SYNC_STORAGE_PREFIX : `${PROJECT_SYNC_STORAGE_PREFIX}${projectId}::`;
-  return [
+  const ids = [...new Set([projectId, ...extraProjectIds.filter((id) => typeof id === 'string' && id.length > 0)])];
+  const githubKeys: string[] = [];
+  for (const id of ids) {
+    for (const prefix of GITHUB_PROJECT_STORAGE_PREFIXES) {
+      const exactKey = `${prefix}${id}`;
+      if (storage.getItem(exactKey) !== null) githubKeys.push(exactKey);
+    }
+  }
+  return [...new Set([
     ...keysWithPrefix(storage, manager),
     ...keysWithPrefix(storage, `${CLOWDER_PROJECT_LOCAL_STORAGE_PREFIX}${projectId}::`),
-  ];
+    ...githubKeys,
+  ])];
 }
 
 export type LeaveProjectResult =
@@ -616,6 +638,16 @@ export async function leaveProject(env: ProjectLifecycleEnvironment, projectId: 
 async function leaveProjectNow(env: ProjectLifecycleEnvironment, projectId: ClowderProjectId): Promise<LeaveProjectResult> {
   const registry = readRegistry(env);
   if (registry === 'unreadable') return { status: 'refused', reason: 'registryUnreadable' };
+  const existingEntry = findClowderProjectEntry(registry, projectId);
+  const extraGithubIds: string[] = [];
+  if (existingEntry?.status === 'github_repo') {
+    if (existingEntry.project.projectId && existingEntry.project.projectId !== projectId) {
+      extraGithubIds.push(existingEntry.project.projectId);
+    }
+    if (existingEntry.project.uid && existingEntry.project.uid !== projectId) {
+      extraGithubIds.push(existingEntry.project.uid);
+    }
+  }
   // The registry first: from now on no round, runner or window takes the project.
   if (!writeClowderProjectsRegistry(env.registry, markClowderProjectLeft(registry, projectId))) {
     return { status: 'refused', reason: 'storageFailed' };
@@ -628,7 +660,7 @@ async function leaveProjectNow(env: ProjectLifecycleEnvironment, projectId: Clow
   env.resetManager(projectId);
   await env.clearSessionPassword(projectId).catch(() => undefined);
   const erase = () => {
-    for (const key of projectKeysToErase(env.storage, projectId)) env.storage.removeItem(key);
+    for (const key of projectKeysToErase(env.storage, projectId, extraGithubIds)) env.storage.removeItem(key);
     if (projectId === FREEDOM_PROJECT_ID) env.resetFreedomAfterLeave();
   };
   if (projectId === FREEDOM_PROJECT_ID && env.followLastRun) env.followLastRun(erase);

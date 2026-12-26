@@ -241,10 +241,13 @@ func TestReleaseSignChecksEverything(t *testing.T) {
 
 	out = rt.mustRun("publish", "--dir", dir, "--dry-run")
 	fp := sha256.Sum256(der)
-	for _, want := range []string{"gh release create server-v0.2.0", "--repo cipheroute/clowder-ssh", "SHA256SUMS.sig", "--latest", hex.EncodeToString(fp[:])} {
+	for _, want := range []string{"gh release create server-v0.2.0", "--repo cipheroute/clowder-ssh", "SHA256SUMS.sig", "--latest=false", hex.EncodeToString(fp[:])} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("publish --dry-run lacks %q:\n%s", want, out)
 		}
+	}
+	if regexp.MustCompile(`--latest(\s|$)`).MatchString(out) {
+		t.Fatalf("publish --dry-run must pass --latest=false (not bare --latest):\n%s", out)
 	}
 	os.Remove(filepath.Join(dir, "SHA256SUMS.sig"))
 	if out, code := rt.run("publish", "--dir", dir, "--dry-run"); code == 0 {
@@ -415,5 +418,55 @@ func TestReleaseFingerprintPublished(t *testing.T) {
 	out := rt.mustRun("publish", "--dir", dir, "--dry-run", "--fingerprint-at", "https://example.org/clowder-release-key")
 	if !strings.Contains(out, "https://example.org/clowder-release-key") || strings.Contains(out, "server/README.md") {
 		t.Errorf("the notes must name where the fingerprint is published:\n%s", out)
+	}
+}
+
+func TestReleaseVerifyTagCleansTempDir(t *testing.T) {
+	rt := newReleaseTree(t)
+	rt.mustRun("keygen", "--key", rt.key, "--pass", testPass)
+	dir := rt.dist(fakePrograms(rt.repoKey()))
+	rt.mustRun("sign", "--dir", dir, "--key", rt.key, "--passin", testPass, "--yes")
+
+	fakeBin := t.TempDir()
+	// Stub curl that copies signed files from dir on success, or fails when FAKE_CURL_FAIL=1.
+	curlStub := `#!/bin/bash
+if [[ "${FAKE_CURL_FAIL:-0}" == 1 ]]; then exit 22; fi
+out="" url=""
+while (($# > 0)); do
+  case "$1" in
+    -o) out="$2"; shift ;;
+    https://*) url="$1" ;;
+  esac
+  shift
+done
+cp "` + dir + `/${url##*/}" "$out"
+`
+	if err := os.WriteFile(filepath.Join(fakeBin, "curl"), []byte(curlStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, fail := range []string{"0", "1"} {
+		tmp := t.TempDir()
+		c := exec.Command("bash", filepath.Join(rt.root, "scripts/release.sh"), "verify", "--tag", "server-v0.2.0")
+		c.Env = append(os.Environ(),
+			"HOME="+t.TempDir(),
+			"TMPDIR="+tmp,
+			"FAKE_CURL_FAIL="+fail,
+			"PATH="+fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"),
+		)
+		out, err := c.CombinedOutput()
+		if fail == "0" && err != nil {
+			t.Fatalf("verify --tag failed: %v\n%s", err, out)
+		}
+		if fail == "1" && err == nil {
+			t.Fatalf("verify --tag unexpectedly succeeded on curl error:\n%s", out)
+		}
+		entries, err := os.ReadDir(tmp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("verify --tag (fail=%s) leaked temp dirs in TMPDIR: %v", fail, entries)
+		}
 	}
 }

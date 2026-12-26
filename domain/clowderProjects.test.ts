@@ -470,7 +470,7 @@ test("registry: duplicates are never accepted, joining again leaves `left`", () 
   assert.throws(() => addClowderProject(registry, bucketProject(P_A)), /already in the registry/);
   // Not even next to an entry this version cannot use.
   assert.throws(() => addClowderProject(registryWith({ id: P_A, type: "server" }), bucketProject(P_A)), /already/);
-  assert.throws(() => addClowderProject(null, { ...bucketProject(P_A), type: "server" }), TypeError);
+  assert.throws(() => addClowderProject(null, { ...bucketProject(P_A), type: "server" } as unknown as ClowderProject), TypeError);
   const duplicated = registryWith(bucketProject(P_A), bucketProject(P_A, { name: "again" }));
   assert.deepEqual(listClowderProjectEntries(duplicated).map((entry) => entry.status), ["duplicate", "duplicate"]);
   assert.deepEqual(listClowderBucketProjects(duplicated), []);

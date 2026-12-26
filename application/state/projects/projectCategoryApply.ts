@@ -426,7 +426,7 @@ export function applyProjectCategoriesToLocal(
 ): ApplyProjectCategoriesResult {
   const categories = options.syncCategories == null
     ? { ...LEGACY_PROJECT_SYNC_CATEGORIES }
-    : normalizeProjectSyncCategories(options.syncCategories, 'new');
+    : normalizeProjectSyncCategories(options.syncCategories, 'legacy');
   const mode: ProjectCategoryApplyMode = options.mode ?? 'merge';
   const ctx = resolveProjectCategoryScope(
     scope,

@@ -17,7 +17,12 @@ const nodeCrypto = require("node:crypto");
 const { checkServerInfo, request } = require("./http.cjs");
 const steps = require("./sshDeploySteps.cjs");
 
-const DEFAULT_RELEASE_URL = "https://github.com/cipheroute/clowder-ssh/releases/latest/download";
+const DEFAULT_RELEASE_REPO = "cipheroute/clowder-ssh";
+const DEFAULT_RELEASE_API_URL = `https://api.github.com/repos/${DEFAULT_RELEASE_REPO}/releases?per_page=30`;
+const DEFAULT_RELEASE_URL = `https://github.com/${DEFAULT_RELEASE_REPO}/releases/latest/download`;
+const SERVER_RELEASE_TAG_RE = /^server-v[0-9A-Za-z._-]+$/;
+const SERVER_RELEASE_SEMVER_RE = /^server-v(\d+)\.(\d+)\.(\d+)$/;
+const DEFAULT_RELEASE_API_TIMEOUT_MS = 15_000;
 const DEFAULT_INSTALL_SCRIPT_PATH = path.resolve(__dirname, "../../../server/install.sh");
 const DEFAULT_PREFLIGHT_TIMEOUT_MS = 30_000;
 const DEFAULT_UPLOAD_TIMEOUT_MS = 60_000;
@@ -118,24 +123,30 @@ function loadClowderSshStack() {
 /**
  * Open a single reusable SSH session using Clowder's real SSH auth & bounded exec engine.
  */
-async function openClowderSshSession(target, { signal, event } = {}) {
+async function openClowderSshSession(target, { signal, event, sshStack } = {}) {
   throwIfAborted(signal);
-  const ssh = loadClowderSshStack();
+  const ssh = sshStack || loadClowderSshStack();
+  const secrets = collectSecretsFromTarget(target);
   const sender = event?.sender || null;
   const sessionId = target.sessionId || nodeCrypto.randomUUID();
   const { tcpConnectTimeoutMs, authReadyTimeoutMs } = ssh.resolveSshConnectionTimeouts(target);
   const enableKeyboardInteractive = Boolean(target.enableKeyboardInteractive && sender);
   const hasCertificate = typeof target.certificate === "string" && target.certificate.trim().length > 0;
+  const useSshAgent = target.authMethod === "agent" || target.useSshAgent === true;
 
-  const fallbackAgentSocket = target.useSshAgent === false
+  const fallbackAgentSocket = target.useSshAgent === false && target.authMethod !== "agent"
     ? null
-    : target.useSshAgent === true
+    : useSshAgent
       ? undefined
       : (process.platform === "win32" ? null : ssh.getSshAgentSocket());
 
+  const agentTarget = useSshAgent && target.useSshAgent !== true
+    ? { ...target, useSshAgent: true }
+    : target;
+
   const systemAuthAgent = hasCertificate
     ? null
-    : await ssh.prepareSystemSshAgentForAuth(target, "[VPS Deploy]");
+    : await ssh.prepareSystemSshAgentForAuth(agentTarget, "[VPS Deploy]");
 
   const defaultKeys = target.authMethod === "auto" && !(systemAuthAgent && target.identitiesOnly)
     ? await ssh.findAllDefaultPrivateKeys()
@@ -215,8 +226,9 @@ async function openClowderSshSession(target, { signal, event } = {}) {
       })
       .once("ready", () => finish(null))
       .once("error", (err) => {
-        const msg = String(err?.message || "SSH connection failed");
-        const isAuth = err?.level === "client-authentication" || /authentication|permission denied/i.test(msg);
+        const rawMsg = String(err?.message || "SSH connection failed");
+        const isAuth = err?.level === "client-authentication" || /authentication|permission denied/i.test(rawMsg);
+        const msg = steps.redactSecrets(rawMsg, secrets);
         finish(new steps.DeployError(isAuth ? "ssh_auth_failed" : "ssh_connect_failed", msg, { step: "preflight" }));
       })
       .once("timeout", () => {
@@ -274,7 +286,7 @@ async function openClowderSshSession(target, { signal, event } = {}) {
       logPrefix: "[VPS Deploy]",
       defaultKeys,
       sshAgentSocketOverride: fallbackAgentSocket,
-      allowAgentFallback: target.useSshAgent !== false,
+      allowAgentFallback: useSshAgent || target.useSshAgent !== false,
     });
     ssh.applyAuthToConnOpts(connectOpts, authConfig);
 
@@ -337,13 +349,13 @@ async function openClowderSshSession(target, { signal, event } = {}) {
         };
       } catch (err) {
         if (err?.code === "ABORT_ERR" || options.signal?.aborted) {
-          throw createAbortError(err?.message || "Deployment was cancelled");
+          throw createAbortError(steps.redactSecrets(err?.message || "Deployment was cancelled", secrets));
         }
         throw new steps.DeployError(
           err?.code === "SSH_EXEC_RUN_TIMEOUT" || err?.code === "SSH_EXEC_OPEN_TIMEOUT"
             ? "ssh_timeout"
             : "ssh_connect_failed",
-          err?.message || "SSH command execution failed",
+          steps.redactSecrets(err?.message || "SSH command execution failed", secrets),
         );
       }
     },
@@ -461,6 +473,149 @@ function probeTlsFingerprint(serverUrl, { timeoutMs = 8_000, signal } = {}) {
   });
 }
 
+function parseServerReleaseSemver(tag) {
+  const m = typeof tag === "string" ? SERVER_RELEASE_SEMVER_RE.exec(tag) : null;
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+function compareServerReleases(a, b) {
+  const sa = parseServerReleaseSemver(a.tag_name);
+  const sb = parseServerReleaseSemver(b.tag_name);
+  if (sa && sb) {
+    for (let i = 0; i < 3; i += 1) {
+      if (sa[i] !== sb[i]) return sb[i] - sa[i];
+    }
+  }
+  const ta = Date.parse(a.published_at || a.created_at || "") || 0;
+  const tb = Date.parse(b.published_at || b.created_at || "") || 0;
+  return tb - ta;
+}
+
+/**
+ * Resolve the newest published server-v* release download URL via GitHub API,
+ * ignoring desktop v* releases, drafts, prereleases, and unsigned releases.
+ */
+async function resolveLatestServerReleaseUrl({
+  fetchImpl = globalThis.fetch,
+  apiUrl = DEFAULT_RELEASE_API_URL,
+  repo = DEFAULT_RELEASE_REPO,
+  signal,
+  timeoutMs = DEFAULT_RELEASE_API_TIMEOUT_MS,
+} = {}) {
+  throwIfAborted(signal);
+  if (typeof fetchImpl !== "function") {
+    throw new steps.DeployError(
+      "install_failed",
+      "HTTP client unavailable to look up latest clowder-server release. Set CLOWDER_SERVER_RELEASE_URL or provide a custom release URL.",
+      { step: "install", details: "release_lookup_failed" },
+    );
+  }
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort(signal.reason);
+  if (signal) {
+    if (signal.aborted) controller.abort(signal.reason);
+    else signal.addEventListener("abort", onParentAbort, { once: true });
+  }
+  const timer = setTimeout(() => controller.abort(new Error("GitHub releases lookup timed out")), timeoutMs);
+  timer.unref?.();
+  let res;
+  try {
+    res = await fetchImpl(apiUrl, {
+      method: "GET",
+      headers: {
+        Accept: "application/vnd.github+json",
+        "User-Agent": "clowder-ssh-vps-deployer",
+      },
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (signal?.aborted) throw createAbortError();
+    throw new steps.DeployError(
+      "install_failed",
+      `Could not query GitHub releases for latest clowder-server: ${err?.message || "network error"}. Set CLOWDER_SERVER_RELEASE_URL or provide a custom release URL.`,
+      { step: "install", details: "release_lookup_failed" },
+    );
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener?.("abort", onParentAbort);
+  }
+  if (!res?.ok) {
+    throw new steps.DeployError(
+      "install_failed",
+      `GitHub releases lookup failed (HTTP ${res?.status ?? 0}). Set CLOWDER_SERVER_RELEASE_URL or provide a custom release URL.`,
+      { step: "install", details: "release_lookup_failed" },
+    );
+  }
+  let releases;
+  try {
+    releases = await res.json();
+  } catch {
+    throw new steps.DeployError(
+      "install_failed",
+      "GitHub releases API returned invalid JSON. Set CLOWDER_SERVER_RELEASE_URL or provide a custom release URL.",
+      { step: "install", details: "release_lookup_failed" },
+    );
+  }
+  if (!Array.isArray(releases)) {
+    throw new steps.DeployError(
+      "install_failed",
+      "GitHub releases API returned an unexpected payload. Set CLOWDER_SERVER_RELEASE_URL or provide a custom release URL.",
+      { step: "install", details: "release_lookup_failed" },
+    );
+  }
+  const candidates = releases.filter((rel) => (
+    rel
+    && typeof rel === "object"
+    && !rel.draft
+    && !rel.prerelease
+    && typeof rel.tag_name === "string"
+    && SERVER_RELEASE_TAG_RE.test(rel.tag_name)
+    && Array.isArray(rel.assets)
+    && rel.assets.some((asset) => asset && asset.name === "SHA256SUMS.sig")
+  ));
+  if (candidates.length === 0) {
+    throw new steps.DeployError(
+      "install_failed",
+      `No published clowder-server release (server-v* with SHA256SUMS.sig) was found in ${repo}. Publish a server-v* release first, or set CLOWDER_SERVER_RELEASE_URL / pass a custom release URL.`,
+      { step: "install", details: "no_server_release" },
+    );
+  }
+  candidates.sort(compareServerReleases);
+  return steps.validateReleaseUrl(`https://github.com/${repo}/releases/download/${candidates[0].tag_name}`);
+}
+
+function readInstallScriptFile({
+  overridePath,
+  installScriptPath = DEFAULT_INSTALL_SCRIPT_PATH,
+  resourcesPath = process.resourcesPath,
+} = {}) {
+  const candidates = [];
+  if (overridePath) {
+    candidates.push(steps.validateSafePath(overridePath, "installScriptPath"));
+  } else {
+    candidates.push(installScriptPath);
+    if (typeof resourcesPath === "string" && resourcesPath.length > 0) {
+      candidates.push(path.join(resourcesPath, "server", "install.sh"));
+      candidates.push(path.join(resourcesPath, "app.asar.unpacked", "server", "install.sh"));
+    }
+  }
+  let lastErr = null;
+  for (const candidate of [...new Set(candidates)]) {
+    try {
+      return fs.readFileSync(candidate, "utf8");
+    } catch (err) {
+      lastErr = err;
+      if (err?.code !== "ENOENT") break;
+    }
+  }
+  throw new steps.DeployError(
+    "install_failed",
+    `Bundled server/install.sh could not be read: ${lastErr?.message || "missing file"}`,
+    { step: "install" },
+  );
+}
+
 function createVpsDeployer({
   resolveHost,
   registerAccount,
@@ -471,7 +626,9 @@ function createVpsDeployer({
   getTlsFingerprint,
   installScriptPath = DEFAULT_INSTALL_SCRIPT_PATH,
   installScriptContent,
-  defaultReleaseUrl = process.env.CLOWDER_SERVER_RELEASE_URL || DEFAULT_RELEASE_URL,
+  resourcesPath,
+  defaultReleaseUrl,
+  releaseApiUrl = DEFAULT_RELEASE_API_URL,
   appVersion = () => "1.2.0",
   now = () => Date.now(),
 } = {}) {
@@ -512,18 +669,11 @@ function createVpsDeployer({
     if (typeof installScriptContent === "string" && installScriptContent.length > 0 && !overridePath) {
       return installScriptContent;
     }
-    const resolvedPath = overridePath
-      ? steps.validateSafePath(overridePath, "installScriptPath")
-      : installScriptPath;
-    try {
-      return fs.readFileSync(resolvedPath, "utf8");
-    } catch (err) {
-      throw new steps.DeployError(
-        "install_failed",
-        `Bundled server/install.sh could not be read: ${err?.message || "missing file"}`,
-        { step: "install" },
-      );
-    }
+    return readInstallScriptFile({
+      overridePath,
+      installScriptPath,
+      resourcesPath: resourcesPath !== undefined ? resourcesPath : process.resourcesPath,
+    });
   }
 
   function buildPrivExecOptions(preflightReport, target) {
@@ -808,9 +958,11 @@ function createVpsDeployer({
     const email = steps.validateEmail(config.email);
     const sha256 = steps.validateSha256(config.releaseSha256 ?? config.sha256);
     const binaryPath = config.binaryPath ? steps.validateSafePath(config.binaryPath, "binaryPath") : "";
-    const releaseUrl = binaryPath
+    const configuredReleaseUrl = config.releaseUrl
+      || (defaultReleaseUrl !== undefined ? defaultReleaseUrl : (process.env.CLOWDER_SERVER_RELEASE_URL || ""));
+    const explicitReleaseUrl = binaryPath || !configuredReleaseUrl
       ? ""
-      : steps.validateReleaseUrl(config.releaseUrl || defaultReleaseUrl, {
+      : steps.validateReleaseUrl(configuredReleaseUrl, {
         allowLocalHttp: Boolean(config.allowLocalHttp),
       });
     const installRoot = config.installRoot ? steps.validateSafePath(config.installRoot, "installRoot") : "";
@@ -981,7 +1133,29 @@ function createVpsDeployer({
       const expectedServerUrl = `https://${resolvedDomain}`;
       emit(parser.setStep("preflight", "completed", `VPS ready (${pre.osPrettyName}, ${pre.arch}, ${resolvedDomain})`));
 
-      // Step 2: Upload & verify bundled install.sh
+      // Step 2: Resolve latest server-v* release (unless binaryPath or explicit releaseUrl is set) & upload install.sh
+      throwIfAborted(signal);
+      let releaseUrl = explicitReleaseUrl;
+      if (!binaryPath && !releaseUrl) {
+        emit(parser.setStep("install", "running", "Resolving latest clowder-server release"));
+        try {
+          releaseUrl = await resolveLatestServerReleaseUrl({
+            fetchImpl,
+            apiUrl: releaseApiUrl,
+            signal,
+          });
+        } catch (err) {
+          if (signal.aborted || err?.code === "cancelled") {
+            throw createAbortError();
+          }
+          const code = err?.code || "install_failed";
+          const msg = steps.redactSecrets(err?.message || "Failed to resolve latest clowder-server release", secrets);
+          emit(parser.setStep("install", "failed", msg, {
+            error: { code, message: msg, step: "install" },
+          }));
+          throw err;
+        }
+      }
       throwIfAborted(signal);
       emit(parser.setStep("install", "running", "Uploading and verifying Clowder installer"));
       const scriptContent = loadInstallScript(config.installScriptPath);
@@ -1052,7 +1226,7 @@ function createVpsDeployer({
           for (const evt of parser.push(chunk, "stderr")) emit(evt);
         },
       });
-      for (const evt of parser.flush("stdout")) emit(evt);
+      for (const evt of parser.flush()) emit(evt);
 
       throwIfAborted(signal);
       if (installRes.code !== 0) {
@@ -1185,8 +1359,12 @@ function createVpsDeployer({
 }
 
 module.exports = {
+  DEFAULT_RELEASE_REPO,
+  DEFAULT_RELEASE_API_URL,
   DEFAULT_RELEASE_URL,
   DEFAULT_INSTALL_SCRIPT_PATH,
+  resolveLatestServerReleaseUrl,
+  readInstallScriptFile,
   createVpsDeployer,
   openClowderSshSession,
   probeTlsFingerprint,

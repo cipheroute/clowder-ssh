@@ -153,7 +153,17 @@ const VAULT = {
   knownHosts: [],
 };
 
-function createFakeGitHubBridge(overrides: Partial<NetcattyGitHubRepoBridge> = {}): NetcattyGitHubRepoBridge {
+function createFakeGitHubBridge(
+  overrides: Partial<NetcattyGitHubRepoBridge> = {},
+  fileStore: Map<string, { sha: string; content: string }> = new Map(),
+): NetcattyGitHubRepoBridge {
+  const b64Encode = (obj: unknown) => encodeBase64Url(new TextEncoder().encode(JSON.stringify(obj)));
+  const b64Decode = (b64: string) => JSON.parse(new TextDecoder().decode(Buffer.from(b64, 'base64url')));
+  const ivStub = encodeBase64Url(new Uint8Array(12).fill(5));
+  const pubA = encodeBase64Url(new Uint8Array(32).fill(1));
+  const pubB = encodeBase64Url(new Uint8Array(32).fill(2));
+  const fileKey = (owner: string, repo: string, filePath: string) => `${owner}/${repo}:${filePath}`;
+  let shaSeq = 1;
   return {
     startDeviceAuth: async () => ({
       ok: true,
@@ -228,17 +238,95 @@ function createFakeGitHubBridge(overrides: Partial<NetcattyGitHubRepoBridge> = {
         },
       };
     },
-    getTree: async () => ({ ok: true, commitSha: 'abc', treeSha: 'def', branch: 'main', truncated: false, entries: [] }),
-    getFile: async ({ path }) => ({ ok: true, exists: false, path }),
-    putFile: async ({ path }) => ({ ok: true, path, sha: 'sha1', commitSha: 'c1' }),
-    deleteFile: async ({ path }) => ({ ok: true, path, commitSha: 'c2' }),
+    getTree: async ({ owner, repo }) => {
+      const prefix = `${owner}/${repo}:`;
+      const entries = [];
+      for (const [key, f] of fileStore.entries()) {
+        if (!key.startsWith(prefix)) continue;
+        entries.push({
+          path: key.slice(prefix.length),
+          sha: f.sha,
+          type: 'blob' as const,
+          mode: '100644',
+          size: f.content.length,
+        });
+      }
+      return {
+        ok: true,
+        commitSha: 'abc',
+        treeSha: 'def',
+        branch: 'main',
+        truncated: false,
+        entries,
+      };
+    },
+    getFile: async ({ owner, repo, path }) => {
+      const hit = fileStore.get(fileKey(owner, repo, path)) ?? fileStore.get(path);
+      if (!hit) return { ok: true, exists: false, path };
+      return { ok: true, exists: true, path, sha: hit.sha, content: hit.content, encoding: 'utf8', size: hit.content.length };
+    },
+    putFile: async ({ owner, repo, path, content }) => {
+      const sha = `sha-${shaSeq++}`;
+      fileStore.set(fileKey(owner, repo, path), { sha, content });
+      return { ok: true, path, sha, commitSha: `c-${shaSeq}` };
+    },
+    deleteFile: async ({ owner, repo, path }) => {
+      fileStore.delete(fileKey(owner, repo, path));
+      fileStore.delete(path);
+      return { ok: true, path, commitSha: `c-${shaSeq++}` };
+    },
     listCommits: async () => ({ ok: true, commits: [] }),
     getCommitSnapshot: async ({ sha }) => ({ ok: true, sha, files: [] }),
     listCollaborators: async () => ({ ok: true, collaborators: [] }),
     setCollaboratorRole: async ({ role }) => ({ ok: true, invited: true, role }),
     removeCollaborator: async () => ({ ok: true, removed: true }),
-    encryptItem: async () => ({ ok: false, error: { code: 'unknown' } }),
-    decryptItem: async () => ({ ok: false, error: { code: 'unknown' } }),
+    encryptItem: async ({ projectId, itemId, revision, keyVersion, plaintext, updatedBy, updatedAt }) => ({
+      ok: true,
+      keyVersion: keyVersion ?? 1,
+      envelope: {
+        v: 1,
+        projectId,
+        itemId,
+        kind: plaintext.kind,
+        revision,
+        keyVersion: keyVersion ?? 1,
+        alg: 'AES-256-GCM',
+        iv: ivStub,
+        ciphertext: b64Encode(plaintext),
+        updatedBy,
+        updatedAt: updatedAt ?? Date.now(),
+      },
+    }),
+    decryptItem: async ({ envelope }) => ({
+      ok: true,
+      keyVersion: envelope.keyVersion,
+      plaintext: b64Decode(envelope.ciphertext),
+    }),
+    encryptMeta: async ({ projectId, keyVersion, meta, updatedBy, updatedAt }) => ({
+      ok: true,
+      keyVersion: keyVersion ?? meta.keyVersion ?? 1,
+      envelope: {
+        v: 1,
+        projectId,
+        keyVersion: keyVersion ?? meta.keyVersion ?? 1,
+        alg: 'AES-256-GCM',
+        iv: ivStub,
+        ciphertext: b64Encode(meta),
+        updatedBy: updatedBy ?? meta.updatedBy,
+        updatedAt: updatedAt ?? meta.updatedAt,
+      },
+    }),
+    decryptMeta: async ({ envelope }) => ({
+      ok: true,
+      keyVersion: envelope.keyVersion,
+      meta: b64Decode(envelope.ciphertext),
+    }),
+    getDevicePublicKeys: async () => ({
+      ok: true,
+      boxPub: pubA,
+      signPub: pubB,
+      fingerprint: 'aaaa bbbb cccc dddd',
+    }),
     createInvite: async () => ({ ok: false, error: { code: 'unknown' } }),
     acceptInvite: async () => ({
       ok: true,
@@ -251,8 +339,8 @@ function createFakeGitHubBridge(overrides: Partial<NetcattyGitHubRepoBridge> = {
       memberRecord: {
         githubLogin: 'alice',
         role: 'write',
-        boxPub: 'a',
-        signPub: 'b',
+        boxPub: pubA,
+        signPub: pubB,
         fingerprint: '1111 2222',
         addedAt: Date.now(),
         keyVersion: 2,
@@ -261,30 +349,30 @@ function createFakeGitHubBridge(overrides: Partial<NetcattyGitHubRepoBridge> = {
     rotateProjectKey: async () => ({ ok: false, error: { code: 'unknown' } }),
     getPins: async () => ({ ok: true, pin: null }),
     verifyPin: async () => ({ ok: true, status: 'verified' }),
-    initProjectKey: async () => ({
+    initProjectKey: async ({ projectId }) => ({
       ok: true,
       keyVersion: 1,
       keyPin: 'pin1',
       memberRecord: {
         githubLogin: 'alice',
         role: 'admin',
-        boxPub: 'a',
-        signPub: 'b',
+        boxPub: pubA,
+        signPub: pubB,
         fingerprint: 'aaaa bbbb',
         addedAt: Date.now(),
         keyVersion: 1,
       },
       keyWrap: {
         v: 1,
-        projectId: 'p1',
+        projectId,
         keyVersion: 1,
         recipientLogin: 'alice',
-        ephemeralPub: 'e',
+        ephemeralPub: pubA,
         alg: 'X25519-HKDF-SHA256-AES-256-GCM',
-        iv: 'iv',
-        ciphertext: 'ct',
+        iv: ivStub,
+        ciphertext: b64Encode({ k: 'wrap' }),
         signerLogin: 'alice',
-        signature: 'sig',
+        signature: encodeBase64Url(new Uint8Array(64).fill(3)),
         createdAt: Date.now(),
       },
     }),
@@ -1071,4 +1159,148 @@ test('GitHubQuickSetupCard: Connect Existing Private Repo refuses public repos a
   await click(view2.container.querySelector('[data-github-existing-submit="true"]')!);
   await flush();
   assert.match(view2.container.querySelector('[data-github-error="true"]')?.textContent ?? '', /invite code/i);
+});
+
+test('GitHubQuickSetupCard: bootstraps meta/members/key_wrap, passes ref:branch, fails closed on metaCheck error, promotes Connect Existing for PAT, and joins existing personal vault on 2nd device', async () => {
+  // 1. PAT sign-in promotes Connect Existing Private Repo as primary and demotes Create Private Project Repo
+  const getFileCalls: Array<Record<string, unknown>> = [];
+  let initCalledOnError = 0;
+  const failClosedBridge = createFakeGitHubBridge({
+    getAuthStatus: async () => ({
+      ok: true,
+      authenticated: true,
+      account: { id: 42, login: 'alice', name: 'Alice Dev' },
+      authMethod: 'pat',
+    }),
+    getRepoInfo: async ({ owner, repo }) => ({
+      ok: true,
+      repo: {
+        id: 3001,
+        owner,
+        repo,
+        fullName: `${owner}/${repo}`,
+        private: true,
+        defaultBranch: 'trunk',
+        htmlUrl: `https://github.com/${owner}/${repo}`,
+        role: 'admin',
+      },
+    }),
+    getFile: async (input) => {
+      getFileCalls.push({ ...input });
+      return { ok: false, error: { code: 'forbidden', status: 403, message: 'PAT lacks contents scope' } };
+    },
+    initProjectKey: async () => {
+      initCalledOnError += 1;
+      return { ok: false, error: { code: 'unknown' } };
+    },
+  });
+
+  const viewPat = await mount(<GitHubQuickSetupCard bridge={failClosedBridge} />);
+  await flush();
+
+  const createBtn = viewPat.container.querySelector('[data-github-action="create-project"]') as HTMLButtonElement;
+  const connectBtn = viewPat.container.querySelector('[data-github-action="connect-existing"]') as HTMLButtonElement;
+  assert.match(connectBtn.className, /\bbg-primary\b/, 'PAT promotes Connect Existing to primary variant');
+  assert.doesNotMatch(createBtn.className, /\bbg-primary\b/, 'PAT demotes Create Private Repo from primary variant');
+
+  // Connect Existing passes ref: "trunk" and fails closed on metaCheck.ok === false (never calls initProjectKey!)
+  await click(connectBtn);
+  await typeInto(viewPat.container.querySelector<HTMLInputElement>('[data-github-existing-repo-input="true"]')!, 'alice/pat-repo');
+  await click(viewPat.container.querySelector('[data-github-existing-submit="true"]')!);
+  await flush();
+
+  assert.equal(getFileCalls.length, 1);
+  assert.equal(getFileCalls[0].ref, 'trunk', 'must pass ref: branch instead of branch');
+  assert.equal('branch' in getFileCalls[0], false);
+  assert.equal(initCalledOnError, 0, 'must fail closed and NOT call initProjectKey when metaCheck fails');
+  assert.match(viewPat.container.querySelector('[data-github-error="true"]')?.textContent ?? '', /PAT lacks contents scope/);
+  await viewPat.unmount();
+
+  // 2. Successful Connect Existing bootstraps .clowder/meta.enc (with valid ownerSignPub), .clowder/members.json, and .clowder/key_wraps/alice.enc
+  const files = new Map<string, { sha: string; content: string }>();
+  const bootstrapBridge = createFakeGitHubBridge(
+    {
+      getAuthStatus: async () => ({
+        ok: true,
+        authenticated: true,
+        account: { id: 42, login: 'alice', name: 'Alice Dev' },
+        authMethod: 'pat',
+      }),
+    },
+    files,
+  );
+  const viewBoot = await mount(<GitHubQuickSetupCard bridge={bootstrapBridge} />);
+  await flush();
+  await click(viewBoot.container.querySelector('[data-github-action="connect-existing"]')!);
+  await typeInto(viewBoot.container.querySelector<HTMLInputElement>('[data-github-existing-repo-input="true"]')!, 'alice/fresh-pat-vault');
+  await click(viewBoot.container.querySelector('[data-github-existing-submit="true"]')!);
+  await flush();
+
+  assert.ok(files.has('alice/fresh-pat-vault:.clowder/meta.enc'), 'meta.enc must be bootstrapped');
+  assert.ok(files.has('alice/fresh-pat-vault:.clowder/members.json'), 'members.json must be bootstrapped');
+  assert.ok(files.has('alice/fresh-pat-vault:.clowder/key_wraps/alice.enc'), 'key wrap for owner must be bootstrapped');
+  const metaEnv = JSON.parse(files.get('alice/fresh-pat-vault:.clowder/meta.enc')!.content);
+  const metaPlain = JSON.parse(Buffer.from(metaEnv.ciphertext, 'base64url').toString('utf8'));
+  assert.ok(metaPlain.owners?.[0]?.signPub && metaPlain.owners[0].signPub.length > 0, 'ownerSignPub must be non-empty');
+  await viewBoot.unmount();
+  window.localStorage.clear();
+
+  // 3. Enable Personal Sync on 2nd device detects existing .clowder/meta.enc, adopts spaceId & keyVersion, uses projectId='personal', and skips initProjectKey
+  const EXISTING_SPACE_ID = 'ppersonalspaceaa';
+  const personalMetaPlain = {
+    v: 1,
+    projectId: 'personal',
+    spaceId: EXISTING_SPACE_ID,
+    projectName: 'Alice Personal Vault',
+    keyVersion: 3,
+    owners: [{ githubLogin: 'alice', signPub: encodeBase64Url(new Uint8Array(32).fill(2)) }],
+    createdAt: 1,
+    updatedAt: 2,
+    updatedBy: 'alice',
+    mode: 'personal',
+  };
+  const personalMetaEnv = {
+    v: 1,
+    projectId: 'personal',
+    keyVersion: 3,
+    alg: 'AES-256-GCM',
+    iv: encodeBase64Url(new Uint8Array(12).fill(7)),
+    ciphertext: encodeBase64Url(new TextEncoder().encode(JSON.stringify(personalMetaPlain))),
+    updatedBy: 'alice',
+    updatedAt: 2,
+  };
+  const secondDeviceFiles = new Map<string, { sha: string; content: string }>([
+    ['.clowder/meta.enc', { sha: 'existing-meta-sha', content: JSON.stringify(personalMetaEnv) }],
+  ]);
+  let personalInitCalls = 0;
+  let joinedPersonalRecord: { id: string; projectId?: string; keyVersion: number } | null = null;
+  const secondDeviceBridge = createFakeGitHubBridge(
+    {
+      getAuthStatus: async () => ({
+        ok: true,
+        authenticated: true,
+        account: { id: 42, login: 'alice', name: 'Alice Dev' },
+      }),
+      initProjectKey: async () => {
+        personalInitCalls += 1;
+        return { ok: false, error: { code: 'unknown' } };
+      },
+    },
+    secondDeviceFiles,
+  );
+
+  const view2nd = await mount(
+    <GitHubQuickSetupCard
+      bridge={secondDeviceBridge}
+      onPersonalSyncEnabled={(_id, rec) => {
+        joinedPersonalRecord = { id: rec.id, projectId: rec.projectId, keyVersion: rec.keyVersion };
+      }}
+    />,
+  );
+  await flush();
+  await click(view2nd.container.querySelector('[data-github-action="enable-personal"]')!);
+  await flush();
+
+  assert.equal(personalInitCalls, 0, '2nd-device personal join must NOT call initProjectKey');
+  assert.deepEqual(joinedPersonalRecord, { id: EXISTING_SPACE_ID, projectId: 'personal', keyVersion: 3 });
 });

@@ -249,7 +249,7 @@ Clowder's sync, cryptography, and SSH deployment guarantees are continuously ver
 | Verification Suite | What It Proves | Result |
 | :--- | :--- | :--- |
 | **Formal Property Proofs (`fast-check`)** | 25 invariants across category isolation, zero AI key leaks, disabled-category zero-deletion, CRDT merge algebra (commutativity, associativity, idempotency), AEAD/AAD tamper rejection, forward-secret key rotation, monotonic pin anti-rollback, POSIX shell quoting, RFC 1918 `sslip.io` rejection, and log secret redaction | **25 / 25 invariants · 10,800 trials** |
-| **Headless 3-Profile Electron E2E** | Real Electron 42 runtime with 3 isolated profiles (`Lead`, `Editor`, `View Only`) verifying Device Flow, zero plaintext on wire, disabled-category safety, read-only write block, member removal + `v1 -> v2` key rotation, and anti-rollback | **13 / 13 scenarios** |
+| **Headless 3-Profile Electron E2E** | Real Electron 42 runtime with isolated profiles (`Lead`, `Editor`, `View Only`, `PAT`) verifying Device Flow, Fine-grained PAT + existing-repo connect, zero plaintext on wire, disabled-category safety, read-only write block, member removal + `v1 -> v2` key rotation, and anti-rollback | **14 / 14 scenarios** |
 | **VPS & Self-Hosted Server E2E** | Real Go `clowder-server` binary + sandboxed `server/install.sh` verifying preflight, `--domain-auto-sslip`, zero log leaks, `status`/`doctor --json`, 256 KiB item limits, revision restore, and concurrent last-owner protection | **9 / 9 scenarios** |
 | **Go Server Race Suite** | `go test -race -count=1 ./...` across all 7 server packages (`api`, `store`, `doctor`, `release`, `s3`, `installtest`, `cmd`) | **7 / 7 packages** |
 | **Unit, Component & i18n Suites** | IPC bridge contracts, JSDOM UI tests, Linux tiling WM + Secret Service detection, EN/RU locale parity, ESLint | **835 tests · 0 lint errors** |
@@ -279,14 +279,15 @@ Other targets (Intel macOS, Linux `arm64`, `.deb` / `.rpm` / `.pacman`, Windows 
 >
 > Full platform instructions live in [docs/build-and-install.md](docs/build-and-install.md).
 
-### 2. 1-Click GitHub Sync Setup
+### 2. 1-Click GitHub Sync Setup (OAuth or Fine-Grained PAT)
 
-1. Open **Settings → Sync & Cloud → Projects** (or click the Clowder sync button in the top bar).
-2. Choose **GitHub Private Repo** and click **Sign in with GitHub**.
-3. Copy the one-time Device Flow code, confirm in your browser, and create a project or personal vault in one click.
+1. Open **Settings → Sync & Cloud → Projects** (or click the Clowder sync button in the top bar—Settings opens directly inside the main window).
+2. Choose **GitHub Private Repo** and sign in with either method:
+   - **1-Click GitHub OAuth (Device Flow):** Click **Sign in with GitHub**, copy the one-time browser code, confirm in your browser, and create a private project or personal vault (or connect an existing private repo).
+   - **Fine-grained PAT (1 repo, least privilege):** Click **Use Fine-grained PAT (1 repo)**, paste a token scoped to a single pre-created private repository (`Contents: Read and write`), and click **Connect Existing Private Repo**.
 
 > [!TIP]
-> **Custom GitHub OAuth App:** If you build from source or want your organization's own GitHub OAuth App (Device Flow enabled, no `client_secret` required), launch Clowder with:
+> **Custom GitHub OAuth App:** Clowder ships with a built-in public GitHub OAuth Client ID out of the box. If you build from source or want your organization's own GitHub OAuth App (Device Flow enabled, no `client_secret` required), override it at build time or launch Clowder with:
 > ```bash
 > CLOWDER_GITHUB_OAUTH_CLIENT_ID=<your_public_client_id> clowder
 > ```

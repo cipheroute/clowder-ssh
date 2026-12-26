@@ -168,10 +168,19 @@ func TestRisk3UnrotatedOwnerDoesNotSatisfyKeyOwnerGuard(t *testing.T) {
 		t.Fatalf("unexpected keyOwner flags: %s", mem.raw)
 	}
 
-	// Carol (not a key-owner) cannot manage members or rotate the key.
+	// Carol (not a key-owner) cannot manage members, invites, delete the project, or rotate the key.
+	aliceInv := e.invite(alice, p, "viewer")
 	e.expect(e.do("DELETE", "/v1/projects/"+p+"/members/"+dave.id, carol.token, nil), 403, "not_key_owner")
 	e.expect(e.do("PATCH", "/v1/projects/"+p+"/members/"+dave.id, carol.token, map[string]string{"role": "viewer"}), 403, "not_key_owner")
 	e.expect(e.rotate(carol, p, rotation{from: 1, wraps: []string{alice.id, bob.id, carol.id, dave.id}}), 403, "not_key_owner")
+	e.expect(e.do("POST", "/v1/projects/"+p+"/invites", carol.token, map[string]any{
+		"role": "viewer", "tokenHash": rb(32), "keyVersion": 1, "keyBlobEnc": rb(120),
+	}), 403, "not_key_owner")
+	e.expect(e.do("DELETE", "/v1/projects/"+p+"/invites/"+aliceInv.id, carol.token, nil), 403, "not_key_owner")
+	e.expect(e.do("DELETE", "/v1/projects/"+p, carol.token, nil), 403, "not_key_owner")
+	// Project and Alice's invite remain intact after Carol's rejected attempts.
+	e.expect(e.do("GET", "/v1/projects/"+p, alice.token, nil), 200)
+	e.expect(e.do("DELETE", "/v1/projects/"+p+"/invites/"+aliceInv.id, alice.token, nil), 204)
 
 	// Alice and Bob try to leave simultaneously while Carol is still unrotated.
 	start := make(chan struct{})
@@ -305,4 +314,29 @@ func TestRisk3DisableLastKeyOwnerRefusedWithoutForce(t *testing.T) {
 		t.Fatalf("disabling bob when carol only joined via invite: %v, want ErrLastOwner", err)
 	}
 	_ = fmt.Sprint
+}
+
+// Once an unrotated owner is named as a key-owner via rotation, they can
+// create invites, revoke invites, and delete the project.
+func TestKeyOwnerCanManageInvitesAndDeleteProjectAfterRotation(t *testing.T) {
+	e := newEnv(t)
+	alice := e.register("alice", "admin")
+	bob := e.register("bob", "user")
+	p := e.createProject(alice)
+	e.addMember(p, bob, "editor")
+	e.expect(e.do("PATCH", "/v1/projects/"+p+"/members/"+bob.id, alice.token, map[string]string{"role": "owner"}), 204)
+
+	invByAlice := e.invite(alice, p, "viewer")
+	e.expect(e.do("POST", "/v1/projects/"+p+"/invites", bob.token, map[string]any{
+		"role": "viewer", "tokenHash": rb(32), "keyVersion": 1, "keyBlobEnc": rb(120),
+	}), 403, "not_key_owner")
+	e.expect(e.do("DELETE", "/v1/projects/"+p+"/invites/"+invByAlice.id, bob.token, nil), 403, "not_key_owner")
+	e.expect(e.do("DELETE", "/v1/projects/"+p, bob.token, nil), 403, "not_key_owner")
+
+	// Rotate naming bob as a key-owner.
+	e.expect(e.rotate(alice, p, rotation{from: 1, wraps: []string{alice.id, bob.id}}), 200)
+	invByBob := e.invite(bob, p, "viewer")
+	e.expect(e.do("DELETE", "/v1/projects/"+p+"/invites/"+invByBob.id, bob.token, nil), 204)
+	e.expect(e.do("DELETE", "/v1/projects/"+p, bob.token, nil), 204)
+	e.expect(e.do("GET", "/v1/projects/"+p, alice.token, nil), 404)
 }

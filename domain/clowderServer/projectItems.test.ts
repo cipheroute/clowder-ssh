@@ -114,3 +114,61 @@ test('CRY-2: the results of an upload never lower a revision this device has', (
   assert.equal(after.items[serverItemSlot('hosts', 'h-1')].revision, 5);
   assert.equal((after.items[serverItemSlot('hosts', 'h-1')].data as { label: string }).label, 'h-1', 'nothing of that result is taken');
 });
+
+test('P0 #2: server syncCategories disables pushes & deletes for disabled categories and roundtrips enabled v2 categories', () => {
+  const full = file({
+    hosts: [host('h-1', { identityFileId: 'k-1', sftpBookmarks: [{ id: 'bm-1', path: '/srv/app', label: 'App' }] })],
+    snippets: [{ id: 'sn-1', label: 'Deploy', command: 'echo ok', package: 'P2' } as never],
+    snippetPackages: ['P2'],
+    notes: [{ id: 'n-1', title: 'Runbook', content: 'step 1', group: 'P2', createdAt: 1, updatedAt: 2 } as never],
+    noteGroups: ['P2'],
+    portForwardingRules: [{ id: 'pf-1', label: 'DB', type: 'local', localPort: 15432, bindAddress: '127.0.0.1', hostId: 'h-1', status: 'inactive', createdAt: 1 } as never],
+    aiRules: { commandBlocklist: ['rm -rf /'] },
+  });
+  const allEnabled = {
+    hosts: true as const,
+    credentials: true,
+    snippets: true,
+    notes: true,
+    portForwarding: true,
+    knownHosts: true,
+    sftpBookmarks: true,
+    aiRules: true,
+  };
+  const items: ServerPulledItem[] = serverItemsOfPayload(full, allEnabled).map((item, index) => ({
+    ...item, deleted: false, revision: 1, seq: index + 1, authorId: 'a'.repeat(32), updatedAt: 100,
+  }));
+  const mirror = applyServerPull(emptyServerMirror(), { items, next: 10, instanceId: 'i'.repeat(32), keyVersion: 1 }).mirror;
+
+  // All enabled: roundtrips extended categories through serverProjectFile
+  const hydrated = serverProjectFile(mirror, { uid: 'pabcdefghijklmno', syncCategories: allEnabled })!;
+  assert.deepEqual(hydrated.notes?.map((n) => n.id), ['n-1']);
+  assert.deepEqual(hydrated.portForwardingRules?.map((r) => r.id), ['pf-1']);
+  assert.deepEqual(hydrated.aiRules, { commandBlocklist: ['rm -rf /'] });
+
+  // Member disables snippets, credentials, notes, sftpBookmarks and updates host h-1 label:
+  // MUST NOT emit deletes for snippets/keys, MUST carry forward snippetPackages, notes, and host.sftpBookmarks!
+  const disabledCats = {
+    ...allEnabled,
+    credentials: false,
+    snippets: false,
+    notes: false,
+    sftpBookmarks: false,
+  };
+  const outgoing = file({
+    hosts: [host('h-1', { identityFileId: 'k-1', label: 'renamed' })],
+    keys: [],
+    snippets: [],
+    snippetPackages: [],
+    portForwardingRules: full.portForwardingRules,
+    aiRules: full.aiRules,
+  });
+  const plan = planServerPush(outgoing, mirror, [{ kind: 'keys', id: 'k-1', hash: 'h' }], disabledCats);
+  assert.equal(plan.ops.some((op) => op.op === 'delete' && (op.kind === 'snippets' || op.kind === 'keys')), false);
+  assert.equal(plan.ops.some((op) => op.kind === 'snippets' || op.kind === 'keys'), false);
+  const hostPut = plan.ops.find((op) => op.op === 'put' && op.kind === 'hosts' && op.key === 'h-1');
+  assert.ok(hostPut);
+  assert.deepEqual((hostPut!.data as { sftpBookmarks?: unknown }).sftpBookmarks, [{ id: 'bm-1', path: '/srv/app', label: 'App' }]);
+  // paths was unchanged because disabled snippetPackages & notes were carried forward from mirror!
+  assert.equal(plan.ops.some((op) => op.kind === 'paths'), false);
+});

@@ -2,7 +2,10 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const http = require("node:http");
+const os = require("node:os");
+const path = require("node:path");
 
 const {
   CLOWDER_GITHUB_CLIENT_ID,
@@ -60,16 +63,23 @@ test("normalizeOAuthBaseUrl allows https and loopback http, rejects non-loopback
   }
 });
 
-test("resolveClientId uses explicit, then env override CLOWDER_GITHUB_OAUTH_CLIENT_ID, then default placeholder", () => {
+test("resolveClientId uses explicit, then env CLOWDER_GITHUB_OAUTH_CLIENT_ID, then build-time oauthClientConfig.json, then built-in default", (t) => {
   const prev = process.env.CLOWDER_GITHUB_OAUTH_CLIENT_ID;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "clowder-gh-oauth-cfg-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const missingConfig = path.join(tmpDir, "missing.json");
+  const buildConfig = path.join(tmpDir, "oauthClientConfig.json");
+  fs.writeFileSync(buildConfig, JSON.stringify({ clientId: "build-time-client-id-999" }), "utf8");
+
   try {
     delete process.env.CLOWDER_GITHUB_OAUTH_CLIENT_ID;
-    assert.equal(resolveClientId(), CLOWDER_GITHUB_CLIENT_ID);
-    assert.equal(resolveClientId("custom-explicit-id"), "custom-explicit-id");
+    assert.equal(resolveClientId(undefined, { configPath: missingConfig }), CLOWDER_GITHUB_CLIENT_ID);
+    assert.equal(resolveClientId(undefined, { configPath: buildConfig }), "build-time-client-id-999");
+    assert.equal(resolveClientId("custom-explicit-id", { configPath: buildConfig }), "custom-explicit-id");
 
     process.env.CLOWDER_GITHUB_OAUTH_CLIENT_ID = "env-client-id-123";
-    assert.equal(resolveClientId(), "env-client-id-123");
-    assert.equal(resolveClientId("explicit-wins"), "explicit-wins");
+    assert.equal(resolveClientId(undefined, { configPath: buildConfig }), "env-client-id-123");
+    assert.equal(resolveClientId("explicit-wins", { configPath: buildConfig }), "explicit-wins");
   } finally {
     if (prev === undefined) delete process.env.CLOWDER_GITHUB_OAUTH_CLIENT_ID;
     else process.env.CLOWDER_GITHUB_OAUTH_CLIENT_ID = prev;

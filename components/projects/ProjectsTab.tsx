@@ -27,7 +27,7 @@ import { readLocalClowderProjectsRegistry } from '../../application/state/projec
 import { findProjectForTab, useProjectConfig, useProjectsList, type ProjectListEntry } from '../../application/state/projects/useProjectsList';
 import { useServerProjectState } from '../../application/state/projects/useServerProjectState';
 import { createWindowVaultLag, subscribeWindowVaultLag, withWindowVaultLagCheck } from '../../application/state/projects/vaultReplace';
-import { applyTeamSyncResult } from '../../application/state/teamSyncApply';
+import { applyTeamSyncResult, buildTeamSyncLocalData } from '../../application/state/teamSyncApply';
 import { TEAM_PROVIDER_ORDER, type TeamSyncApplyContext } from '../../application/state/teamSyncRound';
 import { listTeamGroupPaths } from '../../application/state/teamSyncView';
 import { useCloudSync } from '../../application/state/useCloudSync';
@@ -36,6 +36,7 @@ import {
   clowderProjectLocalStorageKey,
   clowderProjectLocalStoragePrefix,
   findClowderProjectEntry,
+  getClowderProjectProviderKind,
   listClowderGitHubProjects,
   readClowderProjectsRegistry,
   withClowderGitHubProjectKeyVersion,
@@ -48,8 +49,10 @@ import {
 } from '../../domain/clowderProjects';
 import { serverHost } from '../../domain/clowderServer/accounts';
 import { githubRoleToClowderRole, type GitHubRole } from '../../domain/githubRepoContract';
+import type { PortForwardingRule } from '../../domain/models';
+import type { ProjectAIRules, ProjectSftpBookmark } from '../../domain/projectCategories';
 import type { ProjectSyncCategories } from '../../domain/projectSyncScope';
-import { isProviderReadyForSync } from '../../domain/sync';
+import { isProviderReadyForSync, type SyncPayload } from '../../domain/sync';
 import type { TeamSyncApplyResult } from '../../domain/teamSync';
 import { STORAGE_KEY_TEAM_SYNC_CONFIG } from '../../infrastructure/config/storageKeys';
 import type { NetcattyGitHubRepoBridge } from '../../types/global/netcatty-bridge-github-repo';
@@ -259,6 +262,13 @@ export interface VpsDeployWizardSlotProps {
 }
 
 export type ProjectsTabProps = Omit<TeamSyncSettingsProps, 'footer' | 'syncOnOpen'> & {
+  /** Fork (clowder v2): optional extended sync categories forwarded to all sync providers. */
+  portForwardingRules?: PortForwardingRule[];
+  sftpBookmarks?: ProjectSftpBookmark[];
+  aiRules?: ProjectAIRules;
+  settings?: SyncPayload['settings'];
+  importPortForwardingRules?: (rules: PortForwardingRule[]) => void;
+  onSettingsApplied?: () => void;
   /** 1.2 «Новая группа…»: adds a top-level group to this window's vault (once a project is created on it). */
   onCreateGroup?: (groupPath: string) => void;
   /** Worker #10 slot: renders GitHubProjectSettings when a GitHub project card is opened. */
@@ -423,7 +433,11 @@ const GitHubProjectCard: React.FC<{
   const question = useProjectRoundQuestion(project.id);
   const waiting = useOtherDeviceSummary().some((summary) => summary.projectId === project.id && summary.needsAnswer);
   const needsAnswer = Boolean(question) || waiting || local.conflictCount > 0;
-  const status = needsAnswer || local.hasProblem ? 'error' : 'connected';
+  const status = needsAnswer || local.hasProblem
+    ? 'error'
+    : local.lastSyncAt !== null
+      ? 'connected'
+      : 'disconnected';
   const roleText = githubRoleLabel(t, project.role);
   const repoSlug = `${project.owner}/${project.repo}`;
 
@@ -496,6 +510,8 @@ const DefaultGitHubProjectView: React.FC<{
   project: GitHubProjectRecord;
   vault: TeamSyncSettingsProps['vault'];
   importDataFromString: TeamSyncSettingsProps['importDataFromString'];
+  importPortForwardingRules?: (rules: PortForwardingRule[]) => void;
+  onSettingsApplied?: () => void;
   onBuildLocalPayload: TeamSyncSettingsProps['onBuildLocalPayload'];
   vaultReady: boolean;
   syncOnOpen: boolean;
@@ -507,6 +523,8 @@ const DefaultGitHubProjectView: React.FC<{
   project,
   vault,
   importDataFromString,
+  importPortForwardingRules,
+  onSettingsApplied,
   onBuildLocalPayload,
   vaultReady,
   syncOnOpen,
@@ -556,12 +574,14 @@ const DefaultGitHubProjectView: React.FC<{
       applyTeamSyncResult(result, {
         buildPreApplyPayload: onBuildLocalPayload,
         importVaultData: importDataFromString,
+        importPortForwardingRules,
+        onSettingsApplied,
         currentHosts: localDataRef.current.hosts,
         translateProtectiveBackupFailure: (message) =>
           formatProtectiveBackupFailureMessage(t as Translate, message),
         context: withWindowVaultLagCheck(context, windowLag),
       }),
-    [importDataFromString, onBuildLocalPayload, t, windowLag],
+    [importDataFromString, importPortForwardingRules, onBuildLocalPayload, onSettingsApplied, t, windowLag],
   );
 
   const runSync = useCallback(
@@ -671,6 +691,7 @@ const DefaultGitHubProjectView: React.FC<{
         onRestoreSnapshot={handleRestoreSnapshot}
         onKeyRotated={handleKeyRotated}
         categoriesSection={categoriesSection}
+        hideMembers={Boolean(project.isPersonal)}
         onLeft={onLeft}
         bridge={bridge ?? undefined}
         onOpenExternal={onOpenExternal}
@@ -732,10 +753,22 @@ export const ProjectsTab: React.FC<ProjectsTabProps> = (props) => {
     if (open && !opened && !openedGitHub) setOpen(null);
   }, [open, opened, openedGitHub]);
 
+  // Enrich vault with extended v2 categories so bucket, server, and GitHub sync
+  // all read notes, portForwardingRules, knownHosts, sftpBookmarks, and sanitized AI rules.
+  const enrichedVault = useMemo(
+    () => buildTeamSyncLocalData(props.vault, {
+      portForwardingRules: props.portForwardingRules,
+      sftpBookmarks: props.sftpBookmarks,
+      aiRules: props.aiRules,
+      settings: props.settings,
+    }),
+    [props.aiRules, props.portForwardingRules, props.settings, props.sftpBookmarks, props.vault],
+  );
+
   // 3.2, № 10: a new project takes a top-level group no project takes.
-  const allGroupPaths = useMemo(() => listTeamGroupPaths(props.vault), [props.vault]);
+  const allGroupPaths = useMemo(() => listTeamGroupPaths(enrichedVault), [enrichedVault]);
   // 1.2 «Новая группа…»: a new group never takes a personal snippet package (3.1).
-  const scriptPaths = useMemo(() => listSnippetPackagePaths(props.vault), [props.vault]);
+  const scriptPaths = useMemo(() => listSnippetPackagePaths(enrichedVault), [enrichedVault]);
   const freeGroups = useMemo(
     () => listGroupsForNewProject(allGroupPaths),
     // The projects' groups change with the list too.
@@ -786,7 +819,7 @@ export const ProjectsTab: React.FC<ProjectsTabProps> = (props) => {
       <ProjectSyncCategoriesPanel
         categories={project.syncCategories}
         projectId={project.id}
-        providerKind={project.type}
+        providerKind={getClowderProjectProviderKind(project)}
         readOnly={readOnly}
         disabled={!props.vaultReady}
         projectWording={project.id !== FREEDOM_PROJECT_ID}
@@ -808,7 +841,7 @@ export const ProjectsTab: React.FC<ProjectsTabProps> = (props) => {
             project: openedGitHub,
             projectId: openedGitHub.id,
             projectName: openedGitHub.name,
-            vault: props.vault,
+            vault: enrichedVault,
             importDataFromString: props.importDataFromString,
             onBuildLocalPayload: props.onBuildLocalPayload,
             vaultReady: props.vaultReady,
@@ -819,8 +852,10 @@ export const ProjectsTab: React.FC<ProjectsTabProps> = (props) => {
         ) : (
           <DefaultGitHubProjectView
             project={openedGitHub}
-            vault={props.vault}
+            vault={enrichedVault}
             importDataFromString={props.importDataFromString}
+            importPortForwardingRules={props.importPortForwardingRules}
+            onSettingsApplied={props.onSettingsApplied}
             onBuildLocalPayload={props.onBuildLocalPayload}
             vaultReady={props.vaultReady}
             syncOnOpen={open.syncOnOpen}
@@ -847,7 +882,7 @@ export const ProjectsTab: React.FC<ProjectsTabProps> = (props) => {
             key={opened.id}
             projectId={opened.id}
             projectName={opened.name}
-            vault={props.vault}
+            vault={enrichedVault}
             importDataFromString={props.importDataFromString}
             onBuildLocalPayload={props.onBuildLocalPayload}
             vaultReady={props.vaultReady}
@@ -858,6 +893,7 @@ export const ProjectsTab: React.FC<ProjectsTabProps> = (props) => {
         ) : opened.isFreedom ? (
           <TeamSyncSettings
             {...props}
+            vault={enrichedVault}
             syncOnOpen={open.syncOnOpen}
             footer={opened.inRegistry ? (
               <div className="space-y-6">
@@ -871,7 +907,7 @@ export const ProjectsTab: React.FC<ProjectsTabProps> = (props) => {
             key={opened.id}
             projectId={opened.id}
             projectName={opened.name}
-            vault={props.vault}
+            vault={enrichedVault}
             importDataFromString={props.importDataFromString}
             onBuildLocalPayload={props.onBuildLocalPayload}
             vaultReady={props.vaultReady}

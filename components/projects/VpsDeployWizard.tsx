@@ -355,6 +355,13 @@ export function isSshDeployableHost(host: Host): boolean {
   return !host.protocol || host.protocol === 'ssh';
 }
 
+type VpsDeployVaultHostTargetWithAgent = VpsDeployVaultHostTarget & { useSshAgent?: boolean };
+type VpsDeployTargetWithAgent = VpsDeployTarget & { useSshAgent?: boolean };
+
+function isBlockingPortUse(portCheck: { inUse: boolean; process?: string } | undefined): boolean {
+  return Boolean(portCheck?.inUse && portCheck.process?.trim().toLowerCase() !== 'caddy');
+}
+
 export function resolveVaultHostTarget(
   host: Host,
   options?: {
@@ -362,7 +369,7 @@ export function resolveVaultHostTarget(
     identities?: readonly Identity[];
     sudoPassword?: string;
   },
-): VpsDeployVaultHostTarget {
+): VpsDeployVaultHostTargetWithAgent {
   const identity = host.identityId
     ? options?.identities?.find((item) => item.id === host.identityId)
     : undefined;
@@ -390,6 +397,7 @@ export function resolveVaultHostTarget(
     port,
     username,
     authMethod,
+    ...(authMethod === 'agent' ? { useSshAgent: true } : {}),
     ...(password ? { password } : {}),
     ...(privateKey ? { privateKey } : {}),
     ...(passphrase ? { passphrase } : {}),
@@ -688,6 +696,7 @@ export const VpsDeployWizardPanel: React.FC<VpsDeployWizardPanelProps> = ({
     setPreflightError(null);
     setDoctor(null);
     setDoctorError(null);
+    setSudoPassword('');
   }, []);
 
   const currentHostAddress = targetMode === 'vault'
@@ -733,13 +742,14 @@ export const VpsDeployWizardPanel: React.FC<VpsDeployWizardPanelProps> = ({
     ? tx(t, 'vpsDeploy.domain.custom.invalid')
     : undefined;
 
-  const buildTarget = useCallback((): VpsDeployTarget | null => {
+  const buildTarget = useCallback((): VpsDeployTargetWithAgent | null => {
+    const effectiveSudoPassword = showSudoPasswordField && sudoPassword ? sudoPassword : undefined;
     if (targetMode === 'vault') {
       if (!selectedHost) return null;
       return resolveVaultHostTarget(selectedHost, {
         keys: resolvedKeys,
         identities: resolvedIdentities,
-        sudoPassword: sudoPassword || undefined,
+        sudoPassword: effectiveSudoPassword,
       });
     }
     const host = manualHost.trim();
@@ -754,6 +764,7 @@ export const VpsDeployWizardPanel: React.FC<VpsDeployWizardPanelProps> = ({
       port,
       username,
       authMethod: manualAuthMethod,
+      ...(manualAuthMethod === 'agent' ? { useSshAgent: true } : {}),
       ...(manualAuthMethod === 'password' ? { password: manualPassword } : {}),
       ...(manualAuthMethod === 'key'
         ? {
@@ -761,7 +772,7 @@ export const VpsDeployWizardPanel: React.FC<VpsDeployWizardPanelProps> = ({
             ...(manualPassphrase ? { passphrase: manualPassphrase } : {}),
           }
         : {}),
-      ...(sudoPassword ? { sudoPassword } : {}),
+      ...(effectiveSudoPassword ? { sudoPassword: effectiveSudoPassword } : {}),
     };
   }, [
     manualAuthMethod,
@@ -774,6 +785,7 @@ export const VpsDeployWizardPanel: React.FC<VpsDeployWizardPanelProps> = ({
     resolvedIdentities,
     resolvedKeys,
     selectedHost,
+    showSudoPasswordField,
     sudoPassword,
     targetMode,
   ]);
@@ -1240,8 +1252,8 @@ export const VpsDeployWizardPanel: React.FC<VpsDeployWizardPanelProps> = ({
       || !preflight.archSupported
       || !preflight.hasSystemd
       || (!preflight.isRoot && !preflight.hasSudo)
-      || preflight.ports.http80.inUse
-      || preflight.ports.https443.inUse
+      || isBlockingPortUse(preflight.ports.http80)
+      || isBlockingPortUse(preflight.ports.https443)
       || preflight.blockers.length > 0
     ),
   );
@@ -1711,8 +1723,8 @@ export const VpsDeployWizardPanel: React.FC<VpsDeployWizardPanelProps> = ({
                 <div className="min-w-0 rounded-md border border-border/70 bg-muted/20 p-2">
                   <dt className="text-muted-foreground">{tx(t, 'vpsDeploy.preflight.ports')}</dt>
                   <dd className="mt-0.5 space-y-0.5 font-medium [overflow-wrap:anywhere]">
-                    <div className="flex items-center gap-1.5">
-                      {!preflight.ports.http80.inUse
+                    <div className="flex items-center gap-1.5" data-vps-port-status="80" data-vps-port-blocking={String(isBlockingPortUse(preflight.ports.http80))}>
+                      {!isBlockingPortUse(preflight.ports.http80)
                         ? <CheckCircle2 size={13} className="shrink-0 text-emerald-600 dark:text-emerald-400" />
                         : <XCircle size={13} className="shrink-0 text-red-600 dark:text-red-400" />}
                       <span className="min-w-0 [overflow-wrap:anywhere]">
@@ -1724,8 +1736,8 @@ export const VpsDeployWizardPanel: React.FC<VpsDeployWizardPanelProps> = ({
                             : tx(t, 'vpsDeploy.preflight.portBusy')}
                       </span>
                     </div>
-                    <div className="flex items-center gap-1.5">
-                      {!preflight.ports.https443.inUse
+                    <div className="flex items-center gap-1.5" data-vps-port-status="443" data-vps-port-blocking={String(isBlockingPortUse(preflight.ports.https443))}>
+                      {!isBlockingPortUse(preflight.ports.https443)
                         ? <CheckCircle2 size={13} className="shrink-0 text-emerald-600 dark:text-emerald-400" />
                         : <XCircle size={13} className="shrink-0 text-red-600 dark:text-red-400" />}
                       <span className="min-w-0 [overflow-wrap:anywhere]">
@@ -2445,7 +2457,7 @@ export const VpsDeployWizard: React.FC<VpsDeployWizardProps> = ({
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent
-        className="max-h-[85vh] overflow-y-auto sm:max-w-[580px]"
+        className="grid-cols-[minmax(0,1fr)] max-h-[85vh] overflow-y-auto sm:max-w-[580px]"
         hideCloseButton={closeLocked}
         onEscapeKeyDown={(event) => {
           if (closeLocked) event.preventDefault();

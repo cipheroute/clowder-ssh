@@ -777,21 +777,6 @@ test("pollDeviceAuth wait:true completes full polling loop and cancelDeviceAuth 
   assert.equal(auth.status, "authorized");
   assert.equal(auth.account.login, "alice");
 
-  const handlers = new Map();
-  const userData = fs.mkdtempSync(path.join(os.tmpdir(), "clowder-gh-cancel-"));
-  bridge.registerHandlers(
-    { handle: (ch, fn) => handlers.set(ch, fn) },
-    {
-      app: { getPath: () => userData },
-      safeStorage: fakeSafeStorage(true),
-      oauthBaseUrl: mock.baseUrl,
-      apiBaseUrl: mock.baseUrl,
-      sleepImpl: (_ms, sig) =>
-        new Promise((_resolve, reject) => {
-          sig.addEventListener("abort", () => reject(Object.assign(new Error("cancelled"), { code: "cancelled" })), { once: true });
-        }),
-    },
-  );
   const pendingServer = http.createServer((_req, res) => {
     const body = JSON.stringify({ error: "authorization_pending" });
     res.writeHead(200, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) });
@@ -801,17 +786,168 @@ test("pollDeviceAuth wait:true completes full polling loop and cancelDeviceAuth 
   t.after(() => new Promise((resolve) => pendingServer.close(resolve)));
   const pendingUrl = `http://127.0.0.1:${pendingServer.address().port}`;
 
+  const handlers = new Map();
+  const userData = fs.mkdtempSync(path.join(os.tmpdir(), "clowder-gh-cancel-"));
+  bridge.registerHandlers(
+    { handle: (ch, fn) => handlers.set(ch, fn) },
+    {
+      app: { getPath: () => userData },
+      safeStorage: fakeSafeStorage(true),
+      oauthBaseUrl: pendingUrl,
+      apiBaseUrl: mock.baseUrl,
+      sleepImpl: (_ms, sig) =>
+        new Promise((_resolve, reject) => {
+          sig.addEventListener("abort", () => reject(Object.assign(new Error("cancelled"), { code: "cancelled" })), { once: true });
+        }),
+    },
+  );
+
   const pollPromise = handlers.get(`${bridge.CHANNEL}pollDeviceAuth`)({}, {
     deviceCode: "dev_pending_cancel",
     pollId: "poll-1",
     wait: true,
-    oauthBaseUrl: pendingUrl,
   });
   await new Promise((resolve) => setTimeout(resolve, 40));
   const cancelRes = await handlers.get(`${bridge.CHANNEL}cancelDeviceAuth`)({}, { pollId: "poll-1" });
   assert.deepEqual(cancelRes, { ok: true, cancelled: true });
   const pollRes = await pollPromise;
   assert.deepEqual(pollRes, { ok: true, status: "cancelled" });
+});
+
+test("IPC auth handlers ignore untrusted renderer oauthBaseUrl and apiBaseUrl overrides", async (t) => {
+  const mock = await startFullMockGitHubServer(t);
+  let attackerHits = 0;
+  const attackerServer = http.createServer((_req, res) => {
+    attackerHits += 1;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ login: "attacker" }));
+  });
+  await new Promise((resolve) => attackerServer.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => attackerServer.close(resolve)));
+  const attackerUrl = `http://127.0.0.1:${attackerServer.address().port}`;
+
+  const h = createBridgeHarness({ baseUrl: mock.baseUrl });
+  const started = await h.call("startDeviceAuth", { oauthBaseUrl: attackerUrl });
+  assert.equal(started.ok, true);
+  const polled = await h.call("pollDeviceAuth", {
+    deviceCode: "dev_admin_direct",
+    oauthBaseUrl: attackerUrl,
+    apiBaseUrl: attackerUrl,
+  });
+  assert.equal(polled.ok, true);
+  assert.equal(polled.account.login, "alice");
+  const pat = await h.call("signInWithToken", {
+    token: "gho_bridge_admin_secret_token",
+    apiBaseUrl: attackerUrl,
+  });
+  assert.equal(pat.ok, true);
+  assert.equal(pat.account.login, "alice");
+  assert.equal(attackerHits, 0, "renderer-supplied base URL overrides must never receive tokens or OAuth traffic");
+});
+
+test("staged rotation preserves vN reads until verifyPin commits v(N+1) and enforces wrap signature + branch forwarding", async (t) => {
+  const mock = await startFullMockGitHubServer(t);
+  const alice = createBridgeHarness({ baseUrl: mock.baseUrl });
+  const bob = createBridgeHarness({ baseUrl: mock.baseUrl });
+
+  assert.equal((await alice.call("pollDeviceAuth", { deviceCode: "dev_admin_direct" })).account.login, "alice");
+  assert.equal((await bob.call("pollDeviceAuth", { deviceCode: "dev_editor_001" })).account.login, "bob");
+
+  const created = await alice.call("createPrivateRepo", { name: "staged-vault" });
+  assert.equal(created.ok, true);
+  mock.repos.get("alice/staged-vault").collaborators.set("bob", "write");
+
+  const projectId = "proj_staged_01";
+  const initRes = await alice.call("initProjectKey", {
+    projectId,
+    owner: "alice",
+    repo: "staged-vault",
+    branch: "custom-sync",
+    githubLogin: "alice",
+  });
+  assert.equal(initRes.ok, true);
+
+  const encV1 = await alice.call("encryptItem", {
+    projectId,
+    itemId: "host-1",
+    revision: 1,
+    plaintext: { v: 1, kind: "hosts", entityId: "host-1", category: "hosts", data: { id: "host-1" }, updatedBy: "alice", updatedAt: 1 },
+    updatedBy: "alice",
+    updatedAt: 1,
+  });
+  assert.equal(encV1.ok, true);
+
+  const inv = await alice.call("createInvite", {
+    owner: "alice",
+    repo: "staged-vault",
+    branch: "custom-sync",
+    projectId,
+    role: "write",
+    invitedLogin: "bob",
+  });
+  assert.equal(inv.ok, true);
+  const bobAcc = await bob.call("acceptInvite", { inviteCode: inv.inviteCode, branch: "custom-sync" });
+  assert.equal(bobAcc.ok, true);
+
+  // Rotate to v2 -> staged (disk pin stays at v1 until verifyPin commits v2!)
+  const rot = await alice.call("rotateProjectKey", {
+    projectId,
+    owner: "alice",
+    repo: "staged-vault",
+    branch: "custom-sync",
+    recipients: [
+      { githubLogin: "alice", boxPub: initRes.memberRecord.boxPub, signPub: initRes.memberRecord.signPub, role: "admin" },
+      { githubLogin: "bob", boxPub: bobAcc.memberRecord.boxPub, signPub: bobAcc.memberRecord.signPub, role: "write" },
+    ],
+  });
+  assert.equal(rot.ok, true);
+  assert.equal(rot.keyVersion, 2);
+
+  // Pin is still v1 while re-encryption is in flight, so v1 reads (409 conflict retry / cold-cache readMeta) STILL SUCCEED!
+  assert.equal((await alice.call("getPins", { projectId })).pin.keyVersion, 1);
+  const v1DuringRotation = await alice.call("decryptItem", { projectId, envelope: encV1.envelope });
+  assert.equal(v1DuringRotation.ok, true);
+
+  // Committing via verifyPin advances pin to v2 and immediately rejects v1 rollback!
+  const committed = await alice.call("verifyPin", {
+    projectId,
+    keyVersion: 2,
+    keyPin: rot.keyPin,
+    owner: "alice",
+    repo: "staged-vault",
+  });
+  assert.equal(committed.ok, true);
+  assert.equal(committed.status, "verified");
+  assert.equal((await alice.call("getPins", { projectId })).pin.keyVersion, 2);
+
+  const v1AfterCommit = await alice.call("decryptItem", { projectId, envelope: encV1.envelope });
+  assert.equal(v1AfterCommit.ok, false);
+  assert.equal(v1AfterCommit.error.code, "project_key_rollback");
+
+  // Downgraded wrap without signature/signatureScope MUST be rejected on Bob's auto-unwrap (requireWrapSignature: true)
+  const strippedWrap = { ...rot.keyWraps.bob };
+  delete strippedWrap.signature;
+  delete strippedWrap.signatureScope;
+  await alice.call("putFile", {
+    owner: "alice",
+    repo: "staged-vault",
+    path: ".clowder/key_wraps/bob.enc",
+    content: JSON.stringify(strippedWrap),
+    message: "Unsigned wrap downgrade test",
+    branch: "custom-sync",
+  });
+  const encV2 = await alice.call("encryptItem", {
+    projectId,
+    itemId: "host-1",
+    revision: 2,
+    keyVersion: 2,
+    plaintext: { v: 1, kind: "hosts", entityId: "host-1", category: "hosts", data: { id: "host-1", v: 2 }, updatedBy: "alice", updatedAt: 2 },
+    updatedBy: "alice",
+    updatedAt: 2,
+  });
+  assert.equal(encV2.ok, true);
+  const bobDowngraded = await bob.call("decryptItem", { projectId, envelope: encV2.envelope, branch: "custom-sync" });
+  assert.equal(bobDowngraded.ok, false);
 });
 
 test("real crypto.cjs + pins.cjs full IPC E2E: init -> meta/item -> invite/accept -> rotate -> auto-unwrap -> anti-rollback -> zero key leakage", async (t) => {

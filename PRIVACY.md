@@ -1,89 +1,50 @@
-# Netcatty Privacy Policy
+# Clowder Privacy Policy
 
-Effective date: July 27, 2026
-
-This policy applies to the Netcatty desktop application distributed through
-the official Netcatty GitHub repository. It does not cover third-party
-websites, services, plugins, command-line agents, or servers that you choose to
-use with Netcatty.
+This policy applies to the **Clowder** desktop application and optional self-hosted `clowder-server` distributed through the official [cipheroute/clowder-ssh](https://github.com/cipheroute/clowder-ssh) repository (forked from Netcatty under `GPL-3.0-or-later`). It does not cover third-party websites, sync storage providers, AI endpoints, plugins, or remote servers that you choose to connect to.
 
 ## Summary
 
-Netcatty does not operate a centralized user account, advertising, analytics,
-or crash-reporting service. The Netcatty maintainers do not automatically
-receive your saved hosts, credentials, terminal contents, files, chat history,
-or diagnostic logs.
+Clowder collects **zero telemetry**. It does not operate a centralized user account system, analytics pipeline, advertising SDK, or automatic crash-reporting service. The Clowder maintainers never receive your saved hosts, credentials, private keys, terminal contents, files, notes, chat history, or diagnostic logs.
 
-Netcatty stores application data on your device by default. It connects to
-external services only when required for a feature you use, including update
-checks, remote connections, cloud sync, AI providers, and user-installed or
-user-configured integrations.
+By default, Clowder operates **locally only** on your device. It initiates network connections exclusively when required for a feature you explicitly trigger or configure, such as SSH/SFTP sessions, encrypted vault sync, AI providers, or manual release links.
 
-## Data stored on your device
+## Data Stored on Your Device
 
-Depending on the features you use, Netcatty may store:
+Depending on the features you use, Clowder stores data locally in your OS application-data directory:
 
-- hosts, groups, usernames, notes, snippets, terminal settings, and workspace
-  state;
-- passwords, private keys, passphrases, access tokens, and provider
-  credentials;
+- hosts, groups, usernames, notes, snippets, port-forwarding rules, known hosts, SFTP bookmarks, terminal settings, and workspace state;
+- passwords, private SSH keys, passphrases, GitHub OAuth / Fine-grained PAT tokens, self-hosted server sessions, project encryption keys, anti-rollback key pins, and provider credentials;
 - terminal, file-transfer, editor, and AI conversation state;
-- preferences, update settings, permission decisions, and local diagnostic
-  information.
+- preferences, App Lock settings, permission decisions, and local diagnostic logs.
 
-Sensitive fields are protected using operating-system-backed storage where it
-is available in the packaged desktop application. You remain responsible for
-protecting your device, operating-system account, exported backups, and any
-unencrypted files that you create or export.
+Secrets and cryptographic material are protected inside the Electron main process using operating-system-backed encryption (`safeStorage`: macOS Keychain, Windows DPAPI, Linux `org.freedesktop.secrets` via `gnome-keyring` or `kwallet`). On Linux, Clowder refuses insecure plaintext fallback when a Secret Service daemon is unavailable. Raw project keys, OAuth/PAT tokens, and private identity keys never cross the IPC boundary into the renderer.
 
-You can remove local Netcatty data by deleting it in the application or by
-uninstalling Netcatty and removing its application-data directory. Data kept
-by a third-party service must be removed through that service.
+You remain responsible for securing your device, OS user account, exported backups, and any unencrypted files you manually export. You can remove local Clowder data at any time inside the application or by deleting Clowder's application-data directory. Data stored on external sync backends must be removed through those services or your self-hosted server.
 
-## Network connections and third parties
+## Network Connections and Sync Backends
 
-Netcatty sends data directly to third parties in the following situations:
+Clowder communicates directly with remote systems only for features you enable or invoke:
 
-- **Updates:** Netcatty may contact GitHub to check for and download official
-  releases. GitHub receives normal connection information such as your IP
-  address and request metadata.
-- **Remote access and file transfer:** When you connect through SSH, Telnet,
-  serial, Mosh, SFTP, SCP, port forwarding, or related tools, connection data,
-  terminal input and output, authentication data, and transferred files are
-  exchanged with the destination systems that you select. Private keys remain
-  on your device unless you explicitly transfer or export them.
-- **Cloud sync:** If you enable sync, Netcatty sends an encrypted vault to the
-  provider you choose: GitHub Gist, Google Drive, Microsoft OneDrive, WebDAV,
-  or an S3-compatible service. Encryption and decryption occur on your device.
-  Authentication and account metadata are exchanged with the selected
-  provider.
-- **AI and agent features:** If you configure or use an AI provider or coding
-  agent, prompts, conversation content, selected terminal or workspace
-  context, tool inputs and outputs, and related request metadata may be sent to
-  that provider. The exact data and retention rules are controlled by the
-  provider and your provider account or configuration.
-- **Plugins and custom endpoints:** User-installed plugins, custom AI
-  endpoints, proxy servers, WebDAV servers, S3-compatible services, and other
-  integrations may process data under their own policies.
+- **Remote access and file transfer:** When you connect via SSH, Mosh, Eternal Terminal (ET), Telnet, Serial, SFTP, SCP, or port forwarding, connection traffic, authentication material, and transferred files go directly to the destination hosts you choose. Private SSH keys remain on your device unless you explicitly sync or export them.
+- **Tier 1 — GitHub Private Repo E2E Sync:** If you enable GitHub Private Repo sync, Clowder talks directly to GitHub (`github.com` and `api.github.com`) with no Clowder proxy backend:
+  - You can authenticate via **GitHub Device Flow OAuth (RFC 8628)** (using a public Client ID only—never a `client_secret`) or a **Fine-grained Personal Access Token (PAT)** scoped to a single private repository (`Contents: Read and write`).
+  - All vault items, tombstones, and project metadata are encrypted locally (`AES-256-GCM` with authenticated AAD framing, `X25519` per-member key wraps, and `Ed25519` owner endorsements) before upload. GitHub receives only ciphertext blobs, Git commit metadata, repository collaborator permissions, and the public member/key directory (`.clowder/members.json`).
+- **Tier 2 — Self-Hosted `clowder-server` (Zero-Knowledge Sync & 1-Click VPS Deploy):** If you deploy or connect to a self-hosted `clowder-server` instance, Clowder communicates directly with the server you operate. The server stores only client-encrypted ciphertexts, salted `Argon2id` authentication hashes, and opaque revision metadata. During 1-click SSH deployment, SSH credentials travel directly to your target VPS and secrets are scrubbed from streamed deploy logs.
+- **Tier 3 — Optional Cloud Buckets & Providers:** If you configure Amazon S3, Backblaze B2, MinIO, Cloudflare R2, WebDAV, Google Drive, or Microsoft OneDrive, Clowder encrypts vault data locally on your device before upload. Authentication and storage requests are governed by the chosen provider's privacy policy.
+- **AI providers and plugins:** If you configure an AI provider, custom endpoint, local coding CLI, or user-installed plugin, prompts and selected context are sent only to that provider/tool. When syncing the optional *AI safety rules* (`aiRules`) project category, Clowder strips all personal AI API keys, provider credentials, and web-search tokens before encryption.
+- **Release checks:** Automatic background updates are disabled in Clowder. If you manually check for updates or open release/issue links, Clowder contacts `github.com` / `api.github.com` for `cipheroute/clowder-ssh`, which exposes standard HTTP connection metadata (such as IP address) to GitHub.
 
-These services are not operated by the Netcatty maintainers. Review their
-privacy policies and terms before enabling the corresponding feature.
+See [docs/sync-and-security.md](docs/sync-and-security.md) for the complete cryptographic architecture and [SECURITY.md](SECURITY.md) for the threat model.
 
-## Diagnostics and support
+## Diagnostics and Support
 
-Netcatty does not automatically upload application logs or crash reports to
-the maintainers. If you attach logs, screenshots, configuration, or other
-diagnostic material to a GitHub issue, discussion, or support request, that
-information is shared by your choice and is governed by the service through
-which you submit it. Remove passwords, private keys, access tokens, host
-details, and other secrets before sharing diagnostic material.
+Clowder never uploads logs or crash reports automatically. If you voluntarily share logs, screenshots, or configuration snippets on GitHub Issues, that content is governed by GitHub's privacy policy—always redact passwords, private keys, tokens, hostnames, and other secrets before posting.
 
-## Changes to this policy
+## Changes to This Policy
 
-Material changes to this policy will be published in the Netcatty repository.
-The effective date at the top of this document identifies the current version.
+Material updates to this policy are published in the [cipheroute/clowder-ssh](https://github.com/cipheroute/clowder-ssh) repository.
 
 ## Contact
 
-For privacy questions, open a GitHub discussion or contact
-`binaricat.io@gmail.com`.
+- General privacy questions: open an issue at [cipheroute/clowder-ssh/issues](https://github.com/cipheroute/clowder-ssh/issues).
+- Security or privacy vulnerabilities (private disclosure): submit a report via [GitHub Security Advisories](https://github.com/cipheroute/clowder-ssh/security/advisories/new).

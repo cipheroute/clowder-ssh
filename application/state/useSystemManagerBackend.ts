@@ -198,10 +198,12 @@ export function useSystemManagerBackend() {
   ) => {
     const sessionRuntime = getAppSessionRuntime();
     if (sessionRuntime?.createSessionFromCloneSource && payload.sourceSession) {
+      const parentWorkspaceId = payload.sourceSession.workspaceId
+        ?? sessionRuntime.sessions?.find((session) => session.id === payload.parentSessionId)?.workspaceId;
       const sessionId = sessionRuntime.createSessionFromCloneSource(payload.sourceSession, {
         customName: payload.title,
         startupCommand: payload.startupCommand,
-        insertAfterTabId: payload.parentSessionId,
+        insertAfterTabId: parentWorkspaceId ?? payload.parentSessionId,
       });
       return { success: true as const, popupId: sessionId };
     }

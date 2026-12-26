@@ -184,7 +184,7 @@ function registerHandlers(
     const flow = await deviceAuth.startDeviceAuth({
       clientId: input?.clientId || clientId,
       scope: input?.scope,
-      oauthBaseUrl: input?.oauthBaseUrl || oauthBaseUrl,
+      oauthBaseUrl,
       fetchImpl: effectiveFetch,
     });
     if (pollIntervals.size >= 64) {
@@ -226,7 +226,7 @@ function registerHandlers(
           interval: knownInterval,
           expiresAt: input?.expiresAt,
           maxAttempts: input?.maxAttempts,
-          oauthBaseUrl: input?.oauthBaseUrl || oauthBaseUrl,
+          oauthBaseUrl,
           fetchImpl: effectiveFetch,
           signal: controller.signal,
           sleepImpl,
@@ -252,7 +252,7 @@ function registerHandlers(
       // Fetch viewer profile with the new token and store token encrypted in main process only.
       const tempClient = createGitHubApiClient({
         token: result.accessToken,
-        apiBaseUrl: input?.apiBaseUrl || apiBaseUrl,
+        apiBaseUrl,
         fetchImpl: effectiveFetch,
       });
       const account = await tempClient.getViewer();
@@ -296,7 +296,7 @@ function registerHandlers(
     }
     const tempClient = createGitHubApiClient({
       token,
-      apiBaseUrl: input?.apiBaseUrl || apiBaseUrl,
+      apiBaseUrl,
       fetchImpl: effectiveFetch,
     });
     const account = await tempClient.getViewer();
@@ -435,7 +435,11 @@ function registerHandlers(
 
     const sha = typeof input?.sha === "string" && input.sha.trim() ? input.sha.trim() : undefined;
     const branch = typeof input?.branch === "string" && input.branch.trim() ? input.branch.trim() : undefined;
-    const result = await apiClient.putFile(owner, repo, filePath, content, message, sha, { branch, encoding });
+    const result = await apiClient.putFile(owner, repo, filePath, content, message, sha, {
+      branch,
+      encoding,
+      ...(input?.isEmptyRepo === true ? { isEmptyRepo: true } : {}),
+    });
     return { ok: true, path: result.path, sha: result.sha, commitSha: result.commitSha };
   });
 

@@ -282,7 +282,7 @@ const MemberRow: React.FC<{
         {owner && !member.me ? (
           <>
             <Select value={member.role} disabled={busy} onValueChange={(value) => onRole(value as ClowderServerProjectRole)}>
-              <SelectTrigger className="h-8 w-[150px]" aria-label={t('clowderServer.members.role')}>
+              <SelectTrigger className="h-8 w-[150px] max-w-full" aria-label={t('clowderServer.members.role')}>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -314,18 +314,18 @@ const InviteCodeDialog: React.FC<{ t: Translate; code: string | null; onClose: (
   };
   return (
     <Dialog open={code !== null} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="sm:max-w-[520px] z-[70]">
-        <DialogHeader>
-          <DialogTitle>{t('clowderServer.invites.codeTitle')}</DialogTitle>
-          <DialogDescription>{t('clowderServer.invites.codeDesc')}</DialogDescription>
+      <DialogContent className="grid-cols-[minmax(0,1fr)] max-h-[85vh] overflow-y-auto sm:max-w-[520px] z-[70]">
+        <DialogHeader className="min-w-0">
+          <DialogTitle className="[overflow-wrap:anywhere]">{t('clowderServer.invites.codeTitle')}</DialogTitle>
+          <DialogDescription className="[overflow-wrap:anywhere]">{t('clowderServer.invites.codeDesc')}</DialogDescription>
         </DialogHeader>
-        <Textarea readOnly rows={4} value={code ?? ''} spellCheck={false} className="font-mono text-xs" data-server-invite-code />
-        <DialogFooter>
-          <Button variant="outline" className="gap-1.5" onClick={() => void copy()}>
-            <Copy size={14} />
+        <Textarea readOnly rows={4} value={code ?? ''} spellCheck={false} className="min-w-0 font-mono text-xs" data-server-invite-code />
+        <DialogFooter className="flex-wrap gap-2">
+          <Button variant="outline" className={`gap-1.5 ${WRAP_SM_BUTTON}`} onClick={() => void copy()}>
+            <Copy size={14} className="shrink-0" />
             {t('clowderServer.invites.copy')}
           </Button>
-          <Button onClick={onClose}>{t('clowderServer.invites.close')}</Button>
+          <Button className={WRAP_SM_BUTTON} onClick={onClose}>{t('clowderServer.invites.close')}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -347,15 +347,15 @@ const InvitesSection: React.FC<{
       <div className="text-xs font-medium">{t('clowderServer.invites.title')}</div>
       <div className="flex flex-wrap items-center gap-2">
         <Select value={role} disabled={busy} onValueChange={(value) => setRole(value as ClowderServerProjectRole)}>
-          <SelectTrigger className="h-8 w-[170px]" aria-label={t('clowderServer.members.role')}>
+          <SelectTrigger className="h-8 w-[170px] max-w-full" aria-label={t('clowderServer.members.role')}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
             {INVITE_ROLES.map((item) => <SelectItem key={item} value={item}>{t(`clowderServer.role.${item}`)}</SelectItem>)}
           </SelectContent>
         </Select>
-        <Button size="sm" className="gap-1.5" disabled={busy} onClick={() => onCreate(role)}>
-          <UserPlus size={14} />
+        <Button size="sm" className={`gap-1.5 ${WRAP_SM_BUTTON}`} disabled={busy} onClick={() => onCreate(role)}>
+          <UserPlus size={14} className="shrink-0" />
           {t('clowderServer.invites.create')}
         </Button>
       </div>
@@ -372,7 +372,7 @@ const InvitesSection: React.FC<{
                   : t('clowderServer.invites.until', { time: new Date(invite.expiresAt).toLocaleString() })}
               </span>
               {invite.status === 'pending' ? (
-                <Button size="sm" variant="ghost" className="h-7" disabled={busy} onClick={() => onRevoke(invite)}>
+                <Button size="sm" variant="ghost" className="h-auto min-h-7 max-w-full whitespace-normal py-0.5 text-center [overflow-wrap:anywhere]" disabled={busy} onClick={() => onRevoke(invite)}>
                   {t('clowderServer.invites.revoke')}
                 </Button>
               ) : null}

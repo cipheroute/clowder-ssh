@@ -38,7 +38,7 @@ test("macOS status and unlock use Touch ID systemPreferences", async () => {
     reason: null,
   });
   assert.deepEqual(await bridge.requestUnlock(), { ok: true });
-  assert.equal(promptReason, "Unlock Netcatty");
+  assert.equal(promptReason, "Unlock Clowder");
 });
 
 test("macOS cancellation maps to cancelled", async () => {
@@ -83,7 +83,7 @@ test("Windows status and unlock call helper with HWND", async () => {
   assert.deepEqual(calls[0].args, ["status"]);
   assert.equal(calls[0].options.windowsHide, true);
   assert.equal(calls[0].options.timeout, 15000);
-  assert.deepEqual(calls[1].args, ["verify", "--hwnd", "1234605616436508552", "--message", "Unlock Netcatty"]);
+  assert.deepEqual(calls[1].args, ["verify", "--hwnd", "1234605616436508552", "--message", "Unlock Clowder"]);
   assert.equal(calls[1].options.timeout, 120000);
 });
 

@@ -4,7 +4,7 @@ import { publishAppLocalUi } from './appLocalUiStore';
 import { activeTabStore, toEditorTabId, fromEditorTabId, isEditorTabId } from '../state/activeTabStore';
 import { useAutoSync } from '../state/useAutoSync';
 import { useTeamAutoSync } from '../state/useTeamSync';
-import { applyTeamSyncResult } from '../state/teamSyncApply';
+import { applyTeamSyncResult, buildTeamSyncLocalData, readLocalSafeAiRulesSettings } from '../state/teamSyncApply';
 import { useClowderProjectsStartup } from '../state/projects/useClowderProjectsStartup'; // Fork (clowder projects)
 import { ensureClowderLastRunChecked, noteClowderLastRun } from '../state/projects/clowderLastRun'; // Fork (clowder projects, 6.4)
 import { usePersonalApplyVault, withPersonalApplyMarks } from '../state/projects/projectOtherDevice'; // Fork (clowder projects, 3.22, 3.23)
@@ -26,7 +26,7 @@ import {
   getConnectionLogsSnapshot,
   subscribeConnectionLogs,
 } from '../state/connectionLogsStore';
-import { getNotesSnapshot } from '../state/notesStore';
+import { getNotesSnapshot, useNotesStore } from '../state/notesStore';
 import { useVaultAgentBridge } from '../state/useVaultAgentBridge';
 import { useWindowControls } from '../state/useWindowControls';
 import { closeInWindowSettings, isInWindowSettingsOpen } from '../state/inWindowSettingsStore';
@@ -357,7 +357,7 @@ export function AppSideEffects() {
     () =>
       portForwardingRules.map((rule) => ({
         ...rule,
-        status: "inactive",
+        status: "inactive" as const,
         error: undefined,
         lastUsedAt: undefined,
       })),
@@ -583,11 +583,35 @@ export function AppSideEffects() {
     onApplyConvergentPayload: handleApplyConvergentSyncPayload,
   });
 
-  // Fork (Clowder team sync): second pipeline for the shared team group. It
-  // only touches the team slice; settings, notes, port forwarding, known
-  // hosts and plugin data are never part of a team apply.
+  // Fork (Clowder team sync): second pipeline for shared team projects.
+  // Passes extended categories (notes, port forwarding, known hosts, SFTP
+  // bookmarks, sanitized AI rules) through buildTeamSyncLocalData; each
+  // project's syncCategories gates what actually leaves or applies.
+  const { notes, noteGroups } = useNotesStore({ enabled: !isPeerSessionWindow });
   const teamSyncLocalData = useMemo(
-    () => ({
+    () => {
+      void settings.settingsVersion;
+      return buildTeamSyncLocalData(
+        {
+          hosts,
+          keys,
+          identities,
+          proxyProfiles,
+          snippets,
+          customGroups,
+          snippetPackages,
+          groupConfigs,
+          notes,
+          noteGroups,
+          knownHosts: getEffectiveKnownHosts(knownHosts),
+        },
+        {
+          portForwardingRules: portForwardingRulesForSync,
+          settings: readLocalSafeAiRulesSettings(),
+        },
+      );
+    },
+    [
       hosts,
       keys,
       identities,
@@ -596,20 +620,33 @@ export function AppSideEffects() {
       customGroups,
       snippetPackages,
       groupConfigs,
-    }),
-    [hosts, keys, identities, proxyProfiles, snippets, customGroups, snippetPackages, groupConfigs],
+      notes,
+      noteGroups,
+      knownHosts,
+      portForwardingRulesForSync,
+      settings.settingsVersion,
+    ],
   );
   const handleApplyTeamSyncResult = useCallback(
     (result: TeamSyncApplyResult, context?: TeamSyncApplyContext) =>
       applyTeamSyncResult(result, {
         buildPreApplyPayload: () => buildCurrentSyncPayload(),
         importVaultData: importDataFromString,
+        importPortForwardingRules,
+        onSettingsApplied: settings.rehydrateAllFromStorage,
         currentHosts: hosts,
         translateProtectiveBackupFailure: (message) =>
           formatProtectiveBackupFailureMessage(t, message),
         context, // Fork (clowder projects): compare-and-set and backup scope (3.23, 5.2)
       }),
-    [buildCurrentSyncPayload, hosts, importDataFromString, t],
+    [
+      buildCurrentSyncPayload,
+      hosts,
+      importDataFromString,
+      importPortForwardingRules,
+      settings.rehydrateAllFromStorage,
+      t,
+    ],
   );
   useTeamAutoSync({
     enabled: !isPeerSessionWindow && startupSyncSafetyReady,
@@ -1171,7 +1208,7 @@ export function AppSideEffects() {
       workspaceIds: workspaces.map((workspace) => workspace.id),
       logViewIds: logViews.map((logView) => logView.id),
       pluginViewTabIds: pluginViewTabs.map((tab) => tab.id),
-      hasOpenDialog: Boolean(topmostDialogClose),
+      hasOpenDialog: Boolean(topmostOpenDialog),
       hasInWindowSettingsOpen: isInWindowSettingsOpen(),
       closeTabShortcutEnabled: isPrimaryModifierWBinding(closeTabKeyStr, matchesKeyBinding, true),
     });
@@ -1245,6 +1282,7 @@ export function AppSideEffects() {
     if (appLockLocked) return;
     const onCaptureKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
+      if (isInWindowSettingsOpen()) return;
       const target = e.target;
       if (!(target instanceof HTMLElement) || !target.closest('.xterm')) return;
       _handleEscapeKeyDown(e);

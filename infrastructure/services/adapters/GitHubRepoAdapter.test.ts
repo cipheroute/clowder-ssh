@@ -136,7 +136,9 @@ test('getClowderTree indexes .clowder entries via parseGitHubRepoPath, handles e
           { path: 'README.md', sha: 's0', type: 'blob', mode: '100644' },
           { path: '.clowder/meta.enc', sha: 's-meta', type: 'blob', mode: '100644' },
           { path: '.clowder/members.json', sha: 's-mem', type: 'blob', mode: '100644' },
-          { path: '.clowder/key_wraps/Alice.enc', sha: 's-ka', type: 'blob', mode: '100644' },
+          { path: '.clowder/key_wraps/alice.enc', sha: 's-ka', type: 'blob', mode: '100644' },
+          { path: '.clowder/key_wraps/Alice.enc', sha: 's-ka-upper', type: 'blob', mode: '100644' },
+          { path: '.clowder/key_wraps/invite-0123456789abcdef0123456789abcdef.enc', sha: 's-inv', type: 'blob', mode: '100644' },
           { path: '.clowder/items/hosts__h-1.enc', sha: 's-h1', type: 'blob', mode: '100644' },
           { path: '.clowder/items/../evil.enc', sha: 's-bad', type: 'blob', mode: '100644' },
           { path: '.clowder/tombstones/hosts__h-2.enc', sha: 's-t2', type: 'blob', mode: '100644' },
@@ -181,6 +183,7 @@ test('getClowderTree indexes .clowder entries via parseGitHubRepoPath, handles e
   assert.equal(tree.meta?.sha, 's-meta');
   assert.equal(tree.members?.sha, 's-mem');
   assert.equal(tree.keyWraps.get('alice')?.sha, 's-ka');
+  assert.equal(tree.keyWraps.size, 1, 'mixed-case Alice.enc and invite-*.enc must not pollute keyWraps');
   assert.deepEqual([...tree.items.keys()], ['hosts__h-1']);
   assert.deepEqual([...tree.tombstones.keys()], ['hosts__h-2']);
 
@@ -199,6 +202,126 @@ test('getClowderTree indexes .clowder entries via parseGitHubRepoPath, handles e
   await assert.rejects(
     adapter.readMeta(target),
     (err: unknown) => err instanceof GitHubRepoClientError && err.code === 'project_key_changed',
+  );
+});
+
+test('putFileText omits/retries without branch on empty repos, getClowderTree handles 409 empty, and readMeta does not pass editor updatedBy as signerLogin', async () => {
+  const putInputs: Array<{ path: string; branch?: string; sha?: string }> = [];
+  const verifyPinInputs: Array<Record<string, unknown>> = [];
+  let repoHasCommit = false;
+  let outerUpdatedBy = 'bob-editor';
+
+  const projectId = 'pemptyrepotest01';
+  const makeEnvelope = (): MetaEnvelope => ({
+    v: GITHUB_CRYPTO_VERSION,
+    projectId,
+    keyVersion: 1,
+    alg: GITHUB_AEAD_ALG,
+    iv: encodeBase64Url(crypto.randomBytes(12)),
+    ciphertext: encodeBase64Url(crypto.randomBytes(32)),
+    updatedBy: outerUpdatedBy,
+    updatedAt: 1_700_000_000_000,
+  });
+
+  const partialBridge: Partial<NetcattyGitHubRepoBridge> = {
+    createPrivateRepo: async ({ name }) => ({
+      ok: true,
+      repo: {
+        id: 77,
+        owner: 'alice',
+        repo: name,
+        fullName: `alice/${name}`,
+        private: true,
+        defaultBranch: 'main',
+        htmlUrl: `https://github.com/alice/${name}`,
+        role: 'admin',
+      },
+    }),
+    getTree: async () => ({
+      ok: false,
+      error: { code: 'conflict', status: 409, message: 'Git Repository is empty.' },
+    }),
+    putFile: async (input) => {
+      putInputs.push({ path: input.path, branch: input.branch, sha: input.sha });
+      if (!repoHasCommit && input.branch) {
+        return { ok: false, error: { code: 'not_found', status: 404, message: `Branch ${input.branch} not found` } };
+      }
+      repoHasCommit = true;
+      return { ok: true, path: input.path, sha: 'sha-1', commitSha: 'commit-1' };
+    },
+    getFile: async ({ path }) => ({
+      ok: true,
+      exists: true,
+      path,
+      sha: 'meta-sha',
+      content: JSON.stringify(makeEnvelope()),
+      encoding: 'utf8',
+      size: 120,
+    }),
+    decryptMeta: async () => ({
+      ok: true,
+      keyVersion: 1,
+      meta: {
+        v: GITHUB_CRYPTO_VERSION,
+        projectId,
+        spaceId: projectId,
+        projectName: 'Editor Updated',
+        keyVersion: 1,
+        owners: [{ githubLogin: 'alice', signPub: encodeBase64Url(crypto.randomBytes(32)) }],
+        createdAt: 1,
+        updatedAt: 2,
+        updatedBy: 'bob-editor',
+      },
+    }),
+    verifyPin: async (input) => {
+      verifyPinInputs.push({ ...input });
+      if (input.signerLogin && input.signerLogin !== 'alice') {
+        return { ok: true, status: 'unknown_owner' };
+      }
+      return { ok: true, status: 'verified', pinnedKeyVersion: 1 };
+    },
+    getAuthStatus: async () => ({ ok: false, error: { code: 'app_locked', message: 'Locked' } }),
+  };
+
+  const adapter = new GitHubRepoAdapter(partialBridge as NetcattyGitHubRepoBridge);
+
+  // 1. mapBridgeError preserves newly added KNOWN_ERROR_CODES (app_locked, invite_wrong_user, store_unreadable, token_unreadable)
+  await assert.rejects(
+    adapter.getAuthStatus(),
+    (err: unknown) => err instanceof GitHubRepoClientError && err.code === 'app_locked',
+  );
+
+  // 2. getClowderTree handles HTTP 409 conflict "Git Repository is empty." cleanly
+  const target = adapter.createTeamTarget({ owner: 'alice', repo: 'brand-new', projectId });
+  const emptyTree = await adapter.getClowderTree(target);
+  assert.equal(emptyTree.commitSha, '');
+  assert.equal(emptyTree.meta, null);
+
+  // 3. putFileText on tracked empty repo omits branch upfront and succeeds on first PUT
+  const put1 = await adapter.putFileText(target, { path: '.clowder/meta.enc', text: '{}', message: 'init' });
+  assert.equal(put1.sha, 'sha-1');
+  assert.equal(putInputs[0].branch, undefined);
+
+  // 4. putFileText on untracked empty repo retries without branch on 404 "Branch main not found"
+  repoHasCommit = false;
+  const untrackedTarget = adapter.createTeamTarget({ owner: 'alice', repo: 'untracked-empty', projectId });
+  const beforeUntracked = putInputs.length;
+  await adapter.putFileText(untrackedTarget, { path: '.clowder/meta.enc', text: '{}', message: 'init untracked' });
+  assert.equal(putInputs.length - beforeUntracked, 2);
+  assert.equal(putInputs[beforeUntracked].branch, 'main');
+  assert.equal(putInputs[beforeUntracked + 1].branch, undefined);
+
+  // 5. readMeta succeeds when editor (bob-editor) updated meta.enc (must NOT pass updatedBy as signerLogin)
+  const metaRes = await adapter.readMeta(target, { verifyPin: true });
+  assert.ok(metaRes);
+  assert.equal(metaRes.meta.updatedBy, 'bob-editor');
+  assert.ok(verifyPinInputs.every((call) => call.signerLogin === undefined));
+
+  // 6. readMeta rejects tampered outer envelope.updatedBy !== decrypted.meta.updatedBy
+  outerUpdatedBy = 'mallory';
+  await assert.rejects(
+    adapter.readMeta(target, { verifyPin: true }),
+    (err: unknown) => err instanceof GitHubRepoClientError && err.code === 'decrypt_failed',
   );
 });
 

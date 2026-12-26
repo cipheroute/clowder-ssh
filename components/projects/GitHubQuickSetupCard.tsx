@@ -16,11 +16,18 @@ import {
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { useI18n } from '../../application/i18n/I18nProvider';
+import {
+  bootstrapGitHubRepoVault,
+  isGitHubRepoClientError,
+  readGitHubRepoMetaForSetup,
+  upsertJoinedGitHubMemberRecord,
+} from '../../application/state/projects/githubRepoManager';
 import { useApplicationBackend } from '../../application/state/useApplicationBackend';
 import {
   addClowderGitHubProject,
   clowderProjectLocalStoragePrefix,
   generateClowderProjectId,
+  isClowderProjectId,
   listClowderGitHubProjects,
   readClowderProjectsRegistry,
   writeClowderProjectsRegistry,
@@ -506,10 +513,14 @@ export const GitHubQuickSetupCard: React.FC<GitHubQuickSetupCardProps> = ({
         owner: repoInfo.owner,
         repo: repoInfo.repo,
         path: '.clowder/meta.enc',
-        branch,
+        ref: branch,
       });
       if (unmountedRef.current) return false;
-      if (metaCheck.ok && metaCheck.exists) {
+      if (metaCheck.ok === false) {
+        setError(metaCheck.error.message || metaCheck.error.code);
+        return false;
+      }
+      if (metaCheck.exists) {
         setError(
           tr(
             t,
@@ -522,21 +533,31 @@ export const GitHubQuickSetupCard: React.FC<GitHubQuickSetupCardProps> = ({
     }
     const displayName = (optionalProjectName ?? '').trim() || repoInfo.repo;
     const localId = generateClowderProjectId();
+    const target = {
+      owner: repoInfo.owner,
+      repo: repoInfo.repo,
+      branch,
+      projectId: localId,
+      mode: 'team' as const,
+    };
     let keyVersion = 1;
-    if (typeof activeBridge.initProjectKey === 'function') {
-      const initRes = await activeBridge.initProjectKey({
-        projectId: localId,
-        owner: repoInfo.owner,
-        repo: repoInfo.repo,
-        githubLogin: targetAccount.login,
-        displayName: targetAccount.name,
+    try {
+      const bootstrapped = await bootstrapGitHubRepoVault({
+        bridge: activeBridge,
+        target,
+        spaceId: localId,
+        projectName: displayName,
+        groupPath,
+        account: targetAccount,
+        mode: 'team',
       });
       if (unmountedRef.current) return false;
-      if (initRes.ok === false) {
-        setError(initRes.error.message || initRes.error.code);
-        return false;
+      keyVersion = bootstrapped.keyVersion;
+    } catch (err) {
+      if (!unmountedRef.current) {
+        setError(isGitHubRepoClientError(err) ? (err.message || err.code) : (err instanceof Error ? err.message : String(err)));
       }
-      keyVersion = initRes.keyVersion;
+      return false;
     }
     const registered = registerGitHubProjectInLocalRegistry(
       {
@@ -691,23 +712,26 @@ export const GitHubQuickSetupCard: React.FC<GitHubQuickSetupCardProps> = ({
         return;
       }
       const repoInfo = created.repo;
+      const branch = repoInfo.defaultBranch || GITHUB_REPO_DEFAULT_BRANCH;
       const localId = generateClowderProjectId();
-      let keyVersion = 1;
-      if (typeof activeBridge.initProjectKey === 'function') {
-        const initRes = await activeBridge.initProjectKey({
-          projectId: localId,
-          owner: repoInfo.owner,
-          repo: repoInfo.repo,
-          githubLogin: account.login,
-          displayName: account.name,
-        });
-        if (unmountedRef.current) return;
-        if (initRes.ok === false) {
-          setError(initRes.error.message || initRes.error.code);
-          return;
-        }
-        keyVersion = initRes.keyVersion;
-      }
+      const target = {
+        owner: repoInfo.owner,
+        repo: repoInfo.repo,
+        branch,
+        projectId: localId,
+        mode: 'team' as const,
+      };
+      const bootstrapped = await bootstrapGitHubRepoVault({
+        bridge: activeBridge,
+        target,
+        spaceId: localId,
+        projectName: trimmedProjectName,
+        groupPath: selectedGroup || null,
+        account,
+        mode: 'team',
+      });
+      if (unmountedRef.current) return;
+      const keyVersion = bootstrapped.keyVersion;
       const registered = registerGitHubProjectInLocalRegistry(
         {
           id: localId,
@@ -717,7 +741,7 @@ export const GitHubQuickSetupCard: React.FC<GitHubQuickSetupCardProps> = ({
           createdAt: Date.now(),
           owner: repoInfo.owner,
           repo: repoInfo.repo,
-          branch: repoInfo.defaultBranch || GITHUB_REPO_DEFAULT_BRANCH,
+          branch,
           githubLogin: normalizeGitHubLogin(account.login),
           role: repoInfo.role || 'admin',
           keyVersion,
@@ -781,28 +805,71 @@ export const GitHubQuickSetupCard: React.FC<GitHubQuickSetupCardProps> = ({
           return;
         }
       }
-      const localId = generateClowderProjectId();
+      const personalProjectId = 'personal';
+      const personalTarget = {
+        owner: repoInfo.owner,
+        repo: repoInfo.repo,
+        branch,
+        projectId: personalProjectId,
+        mode: 'personal' as const,
+      };
+      const defaultPersonalName = tr(t, 'syncWizard.github.personalProjectName', 'Personal GitHub Sync');
+      let localId: ClowderProjectId = generateClowderProjectId();
+      let personalName = defaultPersonalName;
       let keyVersion = 1;
-      if (typeof activeBridge.initProjectKey === 'function') {
-        const initRes = await activeBridge.initProjectKey({
-          projectId: localId,
-          owner: repoInfo.owner,
-          repo: repoInfo.repo,
-          githubLogin: account.login,
-          displayName: account.name,
-        });
+
+      const metaCheck = typeof activeBridge.getFile === 'function'
+        ? await activeBridge.getFile({
+            owner: repoInfo.owner,
+            repo: repoInfo.repo,
+            path: '.clowder/meta.enc',
+            ref: branch,
+          })
+        : ({ ok: true as const, exists: false as const, path: '.clowder/meta.enc' });
+      if (unmountedRef.current) return;
+      if (metaCheck.ok === false) {
+        setError(metaCheck.error.message || metaCheck.error.code);
+        return;
+      }
+
+      if (metaCheck.exists) {
+        const existingMeta = await readGitHubRepoMetaForSetup(activeBridge, personalTarget);
         if (unmountedRef.current) return;
-        if (initRes.ok === false) {
-          setError(initRes.error.message || initRes.error.code);
+        if (!existingMeta) {
+          setError(
+            tr(
+              t,
+              'syncWizard.github.existingAlreadyInitialized',
+              'This repository already contains an encrypted Clowder vault. Use "Join with invite code" from your other device or project Lead so the encryption key matches.',
+            ),
+          );
           return;
         }
-        keyVersion = initRes.keyVersion;
+        if (existingMeta.meta.spaceId && isClowderProjectId(existingMeta.meta.spaceId)) {
+          localId = existingMeta.meta.spaceId;
+        }
+        if (existingMeta.meta.projectName) {
+          personalName = existingMeta.meta.projectName;
+        }
+        keyVersion = existingMeta.keyVersion;
+      } else {
+        const bootstrapped = await bootstrapGitHubRepoVault({
+          bridge: activeBridge,
+          target: personalTarget,
+          spaceId: localId,
+          projectName: personalName,
+          account,
+          mode: 'personal',
+        });
+        if (unmountedRef.current) return;
+        keyVersion = bootstrapped.keyVersion;
       }
+
       const registered = registerGitHubProjectInLocalRegistry({
         id: localId,
         uid: localId,
-        projectId: localId,
-        name: tr(t, 'syncWizard.github.personalProjectName', 'Personal GitHub Sync'),
+        projectId: personalProjectId,
+        name: personalName,
         createdAt: Date.now(),
         owner: repoInfo.owner,
         repo: repoInfo.repo,
@@ -866,26 +933,53 @@ export const GitHubQuickSetupCard: React.FC<GitHubQuickSetupCardProps> = ({
         return;
       }
       let branch: string = GITHUB_REPO_DEFAULT_BRANCH;
+      let effectiveRole: GitHubRole = accepted.role;
       try {
         const info = await activeBridge.getRepoInfo({ owner: accepted.owner, repo: accepted.repo });
-        if (info.ok && info.repo.defaultBranch) branch = info.repo.defaultBranch;
+        if (info.ok) {
+          if (info.repo.defaultBranch) branch = info.repo.defaultBranch;
+          if (info.repo.role) effectiveRole = info.repo.role;
+        }
       } catch {
         // Default branch fallback is fine if repo info lookup fails temporarily.
       }
       if (unmountedRef.current) return;
-      const localId = generateClowderProjectId();
+      const joinTarget = {
+        owner: accepted.owner,
+        repo: accepted.repo,
+        branch,
+        projectId: accepted.projectId,
+        mode: 'team' as const,
+      };
+      const existingMeta = await readGitHubRepoMetaForSetup(activeBridge, joinTarget);
+      if (unmountedRef.current) return;
+      if (accepted.memberRecord) {
+        await upsertJoinedGitHubMemberRecord(
+          activeBridge,
+          joinTarget,
+          accepted.memberRecord,
+          effectiveRole,
+          Math.max(accepted.keyVersion, existingMeta?.keyVersion ?? 1),
+        );
+      }
+      if (unmountedRef.current) return;
+      const localId: ClowderProjectId = existingMeta?.meta.spaceId && isClowderProjectId(existingMeta.meta.spaceId)
+        ? existingMeta.meta.spaceId
+        : generateClowderProjectId();
+      const joinedName = existingMeta?.meta.projectName || accepted.repo;
+      const joinedKeyVersion = Math.max(accepted.keyVersion, existingMeta?.keyVersion ?? 1);
       const registered = registerGitHubProjectInLocalRegistry({
         id: localId,
         uid: localId,
         projectId: accepted.projectId,
-        name: accepted.repo,
+        name: joinedName,
         createdAt: Date.now(),
         owner: accepted.owner,
         repo: accepted.repo,
         branch,
         githubLogin: normalizeGitHubLogin(account.login),
-        role: accepted.role,
-        keyVersion: accepted.keyVersion,
+        role: effectiveRole,
+        keyVersion: joinedKeyVersion,
         isPersonal: false,
         syncCategories: { ...DEFAULT_NEW_PROJECT_SYNC_CATEGORIES },
       });
@@ -1220,7 +1314,7 @@ export const GitHubQuickSetupCard: React.FC<GitHubQuickSetupCardProps> = ({
             <Button
               type="button"
               size="sm"
-              variant="default"
+              variant={authMethod === 'pat' ? (activePanel === 'create' ? 'secondary' : 'outline') : 'default'}
               className={`gap-1.5 ${WRAP_BUTTON}`}
               data-github-action="create-project"
               disabled={busyAction !== null}
@@ -1253,7 +1347,7 @@ export const GitHubQuickSetupCard: React.FC<GitHubQuickSetupCardProps> = ({
             <Button
               type="button"
               size="sm"
-              variant={activePanel === 'existing' ? 'secondary' : 'outline'}
+              variant={authMethod === 'pat' ? 'default' : (activePanel === 'existing' ? 'secondary' : 'outline')}
               className={`gap-1.5 ${WRAP_BUTTON}`}
               data-github-action="connect-existing"
               disabled={busyAction !== null}

@@ -22,7 +22,7 @@ body:
     id: solution
     attributes:
       label: Proposed solution
-      description: What would you like Netcatty to do?
+      description: What would you like Clowder to do?
     validations:
       required: true
 
@@ -44,10 +44,10 @@ body:
         - SFTP
         - Host vault / keychain
         - Port forwarding
-        - Snippets
+        - Snippets / notes
         - AI assistant
-        - Settings / sync
-        - UI / UX
+        - GitHub Private Repo / VPS / Cloud sync
+        - Settings / UI / UX
         - Other
     validations:
       required: true

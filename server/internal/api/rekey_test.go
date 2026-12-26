@@ -1,6 +1,7 @@
 package api
 
 import (
+	"sync"
 	"testing"
 	"time"
 )
@@ -87,4 +88,47 @@ func TestRekeyLimitedPerDay(t *testing.T) {
 		t.Fatal("a refused rekey replaced the keys")
 	}
 	e.expect(e.do("POST", "/v1/account/keys", owner.token, rekeyBody(owner)), 200)
+}
+
+// Concurrent rekey requests must never race past rekeysPerDay.
+func TestRekeyConcurrentLimit(t *testing.T) {
+	e := newEnv(t)
+	_, editor, _, _ := e.team()
+
+	const n = 5 // within loginPerUserIP (5/min), above rekeysPerDay (3/day)
+	start := make(chan struct{})
+	res := make([]resp, n)
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		i := i
+		body := rekeyBody(editor)
+		body["revokeOtherSessions"] = false
+		go func() {
+			defer wg.Done()
+			<-start
+			res[i] = e.do("POST", "/v1/account/keys", editor.token, body)
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	okCount, limitedCount := 0, 0
+	for _, r := range res {
+		switch r.status {
+		case 200:
+			okCount++
+		case 429:
+			if r.str("error") != "rate_limited" {
+				t.Fatalf("unexpected 429 error: %s", r.raw)
+			}
+			limitedCount++
+		default:
+			t.Fatalf("unexpected status %d: %s", r.status, r.raw)
+		}
+	}
+	if okCount != rekeysPerDay || limitedCount != n-rekeysPerDay {
+		t.Fatalf("concurrent rekeys: got %d ok and %d rate_limited, want %d and %d",
+			okCount, limitedCount, rekeysPerDay, n-rekeysPerDay)
+	}
 }

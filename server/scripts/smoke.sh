@@ -199,11 +199,13 @@ check "код ответа удалённому" "$(jget "${WORK}/body" error)" 
 expect 200 "проект ждёт смены ключа" GET "/v1/projects/${P}" "$T_OWNER"
 check "rotationPending" "$(jget "${WORK}/body" rotationPending)" "true"
 OWNER_ID="$(jget "${WORK}/body" createdBy)"
+api GET "/v1/projects/${P}/members" "$T_OWNER" >/dev/null
+MEMBERS_EPOCH="$(jget "${WORK}/body" membersEpoch)"
 ITEMS="$(api GET "/v1/projects/${P}/changes?since=0" "$T_OWNER" >/dev/null; python3 -c "
 import json,os,base64
 ch=json.load(open('${WORK}/body'))['changes']
 print(json.dumps([{'itemId':c['itemId'],'revision':c['revision'],'ciphertext':base64.urlsafe_b64encode(os.urandom(60)).rstrip(b'=').decode()} for c in ch]))")"
-expect 200 "смена ключа (v2)" POST "/v1/projects/${P}/rotate" "$T_OWNER" "{\"fromKeyVersion\":1,\"metaEnc\":\"$(rb 80)\",\"wraps\":[{\"accountId\":\"${OWNER_ID}\",\"wrappedKey\":\"$(rb 80)\"},{\"accountId\":\"${PYOTR_ID}\",\"wrappedKey\":\"$(rb 80)\"}],\"items\":${ITEMS}}"
+expect 200 "смена ключа (v2)" POST "/v1/projects/${P}/rotate" "$T_OWNER" "{\"fromKeyVersion\":1,\"membersEpoch\":${MEMBERS_EPOCH},\"metaEnc\":\"$(rb 80)\",\"wraps\":[{\"accountId\":\"${OWNER_ID}\",\"wrappedKey\":\"$(rb 80)\"},{\"accountId\":\"${PYOTR_ID}\",\"wrappedKey\":\"$(rb 80)\"}],\"items\":${ITEMS}}"
 check "новая версия ключа" "$(jget "${WORK}/body" keyVersion)" "2"
 expect 409 "запись под старым ключом" POST "/v1/projects/${P}/batch" "$T_PYOTR" "{\"keyVersion\":1,\"ops\":[{\"op\":\"put\",\"itemId\":\"z\",\"baseRevision\":0,\"ciphertext\":\"$(rb 10)\"}]}"
 expect 200 "журнал проекта" GET "/v1/projects/${P}/audit?limit=50" "$T_OWNER"

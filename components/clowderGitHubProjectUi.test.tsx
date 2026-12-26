@@ -269,6 +269,66 @@ const SAMPLE_VAULT = {
 
 function createMockBridge(overrides: Partial<NetcattyGitHubRepoBridge> = {}): NetcattyGitHubRepoBridge {
   const notImplemented = async () => ({ ok: false as const, error: { code: 'unknown', message: 'not mocked' } });
+  const encodeJson = (obj: unknown) => encodeBase64Url(new TextEncoder().encode(JSON.stringify(obj)));
+  const decodeJson = (b64: string) => JSON.parse(new TextDecoder().decode(Buffer.from(b64, 'base64url')));
+  const ivStub = encodeBase64Url(new Uint8Array(12).fill(7));
+  const sigStub = encodeBase64Url(new Uint8Array(64).fill(9));
+
+  const initialMeta = {
+    v: 1,
+    projectId: REMOTE_PROJECT_ID,
+    spaceId: PROJECT_LOCAL_ID,
+    projectName: 'Acme Production',
+    keyVersion: 3,
+    owners: [{ githubLogin: 'alice', signPub: B64_KEY_B }],
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_000_000,
+    updatedBy: 'alice',
+  };
+  const initialMetaEnv = {
+    v: 1,
+    projectId: REMOTE_PROJECT_ID,
+    keyVersion: 3,
+    alg: 'AES-256-GCM',
+    iv: ivStub,
+    ciphertext: encodeJson(initialMeta),
+    updatedBy: 'alice',
+    updatedAt: 1_700_000_000_000,
+  };
+  const initialHostPlain = {
+    v: 1,
+    kind: 'hosts',
+    entityId: 'h-prod',
+    category: 'hosts',
+    data: SAMPLE_VAULT.hosts[0],
+    updatedBy: 'alice',
+    updatedAt: 1_700_000_000_000,
+  };
+  const initialHostEnv = {
+    v: 1,
+    projectId: REMOTE_PROJECT_ID,
+    itemId: 'hosts__h-prod',
+    kind: 'hosts',
+    revision: 1,
+    keyVersion: 3,
+    alg: 'AES-256-GCM',
+    iv: ivStub,
+    ciphertext: encodeJson(initialHostPlain),
+    updatedBy: 'alice',
+    updatedAt: 1_700_000_000_000,
+  };
+
+  let liveCollaborators = DEFAULT_COLLABORATORS.map((c) => ({ ...c }));
+  let shaCounter = 1;
+  const files = new Map<string, { sha: string; content: string }>([
+    [GITHUB_REPO_MEMBERS_PATH, { sha: 'memsha1234567', content: DEFAULT_MEMBERS_JSON }],
+    ['.clowder/meta.enc', { sha: 'metasha1234567', content: JSON.stringify(initialMetaEnv) }],
+    ['.clowder/items/hosts__h-prod.enc', { sha: 'itemsha1234567', content: JSON.stringify(initialHostEnv) }],
+    ['.clowder/key_wraps/alice.enc', { sha: 'wrapsha-alice', content: '{}' }],
+    ['.clowder/key_wraps/bob.enc', { sha: 'wrapsha-bob', content: '{}' }],
+    ['.clowder/key_wraps/diana.enc', { sha: 'wrapsha-diana', content: '{}' }],
+  ]);
+
   return {
     startDeviceAuth: notImplemented,
     pollDeviceAuth: notImplemented,
@@ -290,23 +350,42 @@ function createMockBridge(overrides: Partial<NetcattyGitHubRepoBridge> = {}): Ne
       },
     }),
     ensurePersonalRepo: notImplemented,
-    getTree: notImplemented,
+    getTree: async ({ branch }) => ({
+      ok: true,
+      commitSha: `commit-${shaCounter}`,
+      treeSha: `tree-${shaCounter}`,
+      branch: branch ?? 'main',
+      truncated: false,
+      entries: [...files.entries()].map(([path, entry]) => ({
+        path,
+        sha: entry.sha,
+        type: 'blob' as const,
+        mode: '100644',
+        size: entry.content.length,
+      })),
+    }),
     getFile: async ({ path }) => {
-      if (path === GITHUB_REPO_MEMBERS_PATH) {
-        return {
-          ok: true,
-          exists: true,
-          path,
-          sha: 'memsha1234567',
-          content: DEFAULT_MEMBERS_JSON,
-          encoding: 'utf8',
-          size: DEFAULT_MEMBERS_JSON.length,
-        };
-      }
-      return { ok: true, exists: false, path };
+      const hit = files.get(path);
+      if (!hit) return { ok: true, exists: false, path };
+      return {
+        ok: true,
+        exists: true,
+        path,
+        sha: hit.sha,
+        content: hit.content,
+        encoding: 'utf8',
+        size: hit.content.length,
+      };
     },
-    putFile: notImplemented,
-    deleteFile: notImplemented,
+    putFile: async ({ path, content }) => {
+      const nextSha = `sha-${shaCounter++}`;
+      files.set(path, { sha: nextSha, content });
+      return { ok: true, path, sha: nextSha, commitSha: `commit-${shaCounter}` };
+    },
+    deleteFile: async ({ path }) => {
+      files.delete(path);
+      return { ok: true, path, commitSha: `commit-${shaCounter++}` };
+    },
     listCommits: async () => ({ ok: true, commits: DEFAULT_COMMITS, hasMore: false }),
     getCommitSnapshot: async ({ sha }) => ({
       ok: true,
@@ -321,13 +400,82 @@ function createMockBridge(overrides: Partial<NetcattyGitHubRepoBridge> = {}): Ne
     }),
     listCollaborators: async () => ({
       ok: true,
-      collaborators: DEFAULT_COLLABORATORS,
+      collaborators: liveCollaborators,
       pendingInvitations: DEFAULT_PENDING,
     }),
-    setCollaboratorRole: async ({ role }) => ({ ok: true, invited: true, role }),
-    removeCollaborator: async () => ({ ok: true, removed: true }),
-    encryptItem: notImplemented,
-    decryptItem: notImplemented,
+    setCollaboratorRole: async ({ username, role }) => {
+      liveCollaborators = liveCollaborators.map((c) => (c.login === username ? { ...c, role } : c));
+      return { ok: true, invited: true, role };
+    },
+    removeCollaborator: async ({ username }) => {
+      liveCollaborators = liveCollaborators.filter((c) => c.login !== username);
+      return { ok: true, removed: true };
+    },
+    encryptItem: async ({ projectId, itemId, revision, keyVersion, plaintext, updatedBy, updatedAt, isTombstone }) => {
+      const kv = keyVersion ?? 4;
+      const ts = updatedAt ?? Date.now();
+      return {
+        ok: true,
+        keyVersion: kv,
+        envelope: isTombstone
+          ? {
+              v: 1,
+              projectId,
+              itemId,
+              kind: plaintext.kind,
+              revision,
+              keyVersion: kv,
+              alg: 'AES-256-GCM',
+              iv: ivStub,
+              ciphertext: encodeJson(plaintext),
+              deletedBy: updatedBy,
+              deletedAt: ts,
+            }
+          : {
+              v: 1,
+              projectId,
+              itemId,
+              kind: plaintext.kind,
+              revision,
+              keyVersion: kv,
+              alg: 'AES-256-GCM',
+              iv: ivStub,
+              ciphertext: encodeJson(plaintext),
+              updatedBy,
+              updatedAt: ts,
+            },
+      };
+    },
+    decryptItem: async ({ envelope }) => ({
+      ok: true,
+      keyVersion: envelope.keyVersion,
+      plaintext: decodeJson(envelope.ciphertext),
+    }),
+    encryptMeta: async ({ projectId, keyVersion, meta, updatedBy, updatedAt }) => ({
+      ok: true,
+      keyVersion: keyVersion ?? meta.keyVersion,
+      envelope: {
+        v: 1,
+        projectId,
+        keyVersion: keyVersion ?? meta.keyVersion,
+        alg: 'AES-256-GCM',
+        iv: ivStub,
+        ciphertext: encodeJson(meta),
+        updatedBy: updatedBy ?? meta.updatedBy,
+        updatedAt: updatedAt ?? meta.updatedAt,
+      },
+    }),
+    decryptMeta: async ({ envelope }) => ({
+      ok: true,
+      keyVersion: envelope.keyVersion,
+      meta: decodeJson(envelope.ciphertext),
+    }),
+    getDevicePublicKeys: async () => ({
+      ok: true,
+      boxPub: B64_KEY_A,
+      signPub: B64_KEY_B,
+      fingerprint: 'aaaa bbbb cccc dddd',
+    }),
     createInvite: async ({ owner, repo, projectId, role, invitedLogin }) => ({
       ok: true,
       inviteCode: SAMPLE_INVITE_CODE,
@@ -343,14 +491,50 @@ function createMockBridge(overrides: Partial<NetcattyGitHubRepoBridge> = {}): Ne
       keyVersion: 3,
     }),
     acceptInvite: notImplemented,
-    rotateProjectKey: async () => ({
-      ok: true,
-      keyVersion: 4,
-      previousKeyVersion: 3,
-      keyPin: 'f'.repeat(64),
-      keyWraps: {},
-      owners: [{ githubLogin: 'alice', signPub: B64_KEY_B }],
-    }),
+    rotateProjectKey: async ({ projectId, recipients, removedLogin }) => {
+      const removed = removedLogin?.toLowerCase();
+      const wraps: Record<string, {
+        v: 1;
+        projectId: string;
+        keyVersion: number;
+        recipientLogin: string;
+        ephemeralPub: string;
+        alg: 'X25519-HKDF-SHA256-AES-256-GCM';
+        iv: string;
+        ciphertext: string;
+        signerLogin: string;
+        signature: string;
+        createdAt: number;
+      }> = {};
+      const owners: Array<{ githubLogin: string; signPub: string }> = [];
+      for (const r of recipients) {
+        if (removed && r.githubLogin.toLowerCase() === removed) continue;
+        wraps[r.githubLogin.toLowerCase()] = {
+          v: 1,
+          projectId,
+          keyVersion: 4,
+          recipientLogin: r.githubLogin.toLowerCase(),
+          ephemeralPub: B64_KEY_A,
+          alg: 'X25519-HKDF-SHA256-AES-256-GCM',
+          iv: ivStub,
+          ciphertext: encodeJson({ wrappedFor: r.githubLogin, kv: 4 }),
+          signerLogin: 'alice',
+          signature: sigStub,
+          createdAt: Date.now(),
+        };
+        if (r.role === 'admin' && r.signPub) {
+          owners.push({ githubLogin: r.githubLogin.toLowerCase(), signPub: r.signPub });
+        }
+      }
+      return {
+        ok: true,
+        keyVersion: 4,
+        previousKeyVersion: 3,
+        keyPin: 'f'.repeat(64),
+        keyWraps: wraps,
+        owners: owners.length > 0 ? owners : [{ githubLogin: 'alice', signPub: B64_KEY_B }],
+      };
+    },
     getPins: async () => ({ ok: true, pin: null }),
     verifyPin: async () => ({ ok: true, status: 'verified' }),
     ...overrides,
@@ -533,6 +717,8 @@ test('GitHubProjectSettings Leave / Disconnect Project confirms and safely disco
   const project = makeProject();
   window.localStorage.setItem('clowder_projects_v1', JSON.stringify({ v: 1, projects: [project] }));
   window.localStorage.setItem(`clowder_project_local_v1:${PROJECT_LOCAL_ID}::github_mirror_v1`, '{"v":1}');
+  window.localStorage.setItem(`clowder_github_last_sync_v1:${PROJECT_LOCAL_ID}`, '1700000000000');
+  window.localStorage.setItem(`clowder_github_last_sync_v1:${REMOTE_PROJECT_ID}`, '1700000000000');
 
   let leftCalled = 0;
   const bridge = createMockBridge();
@@ -562,6 +748,8 @@ test('GitHubProjectSettings Leave / Disconnect Project confirms and safely disco
   assert.deepEqual(registry.projects, []);
   assert.deepEqual(registry.left, [PROJECT_LOCAL_ID]);
   assert.equal(window.localStorage.getItem(`clowder_project_local_v1:${PROJECT_LOCAL_ID}::github_mirror_v1`), null);
+  assert.equal(window.localStorage.getItem(`clowder_github_last_sync_v1:${PROJECT_LOCAL_ID}`), null);
+  assert.equal(window.localStorage.getItem(`clowder_github_last_sync_v1:${REMOTE_PROJECT_ID}`), null);
 });
 
 // ---------------------------------------------------------------------------
@@ -694,6 +882,8 @@ test('GitHubProjectMembers Lead changes collaborator role in 1 click via dropdow
 
 test('GitHubProjectMembers Lead removes member -> removeCollaborator + rotateProjectKey -> shows scoped Secrets to rotate checklist and updates header key version', async () => {
   const removedUsers: string[] = [];
+  const writtenPaths: string[] = [];
+  const deletedPaths: string[] = [];
   const rotateCalls: Array<{
     projectId: string;
     owner: string;
@@ -702,6 +892,7 @@ test('GitHubProjectMembers Lead removes member -> removeCollaborator + rotatePro
     removedLogin?: string;
   }> = [];
   let collaborators = [...DEFAULT_COLLABORATORS];
+  const baseBridge = createMockBridge();
 
   const bridge = createMockBridge({
     listCollaborators: async () => ({ ok: true, collaborators, pendingInvitations: [] }),
@@ -710,16 +901,19 @@ test('GitHubProjectMembers Lead removes member -> removeCollaborator + rotatePro
       collaborators = collaborators.filter((c) => c.login !== username);
       return { ok: true, removed: true };
     },
+    putFile: async (input) => {
+      writtenPaths.push(input.path);
+      return baseBridge.putFile(input);
+    },
+    deleteFile: async (input) => {
+      deletedPaths.push(input.path);
+      return baseBridge.deleteFile(input);
+    },
+    getTree: (input) => baseBridge.getTree(input),
+    getFile: (input) => baseBridge.getFile(input),
     rotateProjectKey: async (input) => {
       rotateCalls.push(input);
-      return {
-        ok: true,
-        keyVersion: 4,
-        previousKeyVersion: 3,
-        keyPin: 'a'.repeat(64),
-        keyWraps: {},
-        owners: [{ githubLogin: 'alice', signPub: B64_KEY_B }],
-      };
+      return baseBridge.rotateProjectKey(input);
     },
   });
 
@@ -755,6 +949,12 @@ test('GitHubProjectMembers Lead removes member -> removeCollaborator + rotatePro
     ['alice', 'diana'],
     'rotateProjectKey receives remaining members excluding removed user',
   );
+  assert.ok(deletedPaths.includes('.clowder/key_wraps/bob.enc'), 'deletes removed member key wrap from repo');
+  assert.ok(writtenPaths.includes('.clowder/key_wraps/alice.enc'), 'uploads rotated key wrap for alice');
+  assert.ok(writtenPaths.includes('.clowder/key_wraps/diana.enc'), 'uploads rotated key wrap for diana');
+  assert.ok(writtenPaths.includes('.clowder/items/hosts__h-prod.enc'), 're-encrypts active items under new key');
+  assert.ok(writtenPaths.includes('.clowder/meta.enc'), 're-encrypts meta.enc under new key');
+  assert.ok(writtenPaths.includes(GITHUB_REPO_MEMBERS_PATH), 'updates .clowder/members.json removing bob');
   assert.equal(rotatedVersion, 4);
   assert.match(container.querySelector('[data-github-key-version="4"]')?.textContent ?? '', /Key v4/);
 
@@ -825,6 +1025,79 @@ test('GitHubProjectMembers shows retry key rotation action when rotateProjectKey
   await click(container.querySelector('[data-github-retry-rotate]'));
   assert.equal(rotateAttempt, 2);
   assert.equal(container.querySelector('[data-github-secrets-rotate-failed]'), null, 'Warning clears after successful retry');
+});
+
+test('GitHubProjectMembers falls back cleanly to .clowder/members.json without red error banner when listCollaborators returns 403 forbidden', async () => {
+  const bridge = createMockBridge({
+    listCollaborators: async () => ({
+      ok: false,
+      error: { code: 'forbidden', status: 403, message: 'Must have push access to view repository collaborators.' },
+    }),
+  });
+
+  const container = await mount(
+    <GitHubProjectMembers
+      localProjectId={PROJECT_LOCAL_ID}
+      remoteProjectId={REMOTE_PROJECT_ID}
+      projectName="Acme Production"
+      owner="acme-ops"
+      repo="infra-vault"
+      branch="main"
+      currentUserLogin="diana"
+      role="read"
+      keyVersion={3}
+      bridge={bridge}
+    />,
+  );
+
+  assert.equal(container.querySelector('[data-github-members-error]'), null, 'must NOT show red error banner on 403');
+  assert.ok(container.querySelector('[data-github-member="alice"] [data-github-member-role="admin"]'));
+  assert.ok(container.querySelector('[data-github-member="bob"] [data-github-member-role="write"]'));
+  assert.ok(container.querySelector('[data-github-member="diana"] [data-github-member-role="read"]'));
+});
+
+test('GitHubProjectMembers promoting member to Lead triggers key rotation and k4 dialog/select classes are present', async () => {
+  let rotateCalls = 0;
+  let rotatedTo = 0;
+  const baseBridge = createMockBridge();
+  const bridge = createMockBridge({
+    putFile: (input) => baseBridge.putFile(input),
+    getFile: (input) => baseBridge.getFile(input),
+    getTree: (input) => baseBridge.getTree(input),
+    listCollaborators: () => baseBridge.listCollaborators({ owner: 'acme-ops', repo: 'infra-vault' }),
+    setCollaboratorRole: (input) => baseBridge.setCollaboratorRole(input),
+    rotateProjectKey: async (input) => {
+      rotateCalls += 1;
+      return baseBridge.rotateProjectKey(input);
+    },
+  });
+
+  const container = await mount(
+    <GitHubProjectMembers
+      localProjectId={PROJECT_LOCAL_ID}
+      remoteProjectId={REMOTE_PROJECT_ID}
+      projectName="Acme Production"
+      owner="acme-ops"
+      repo="infra-vault"
+      branch="main"
+      currentUserLogin="alice"
+      role="admin"
+      keyVersion={3}
+      onKeyRotated={(res) => {
+        rotatedTo = res.keyVersion;
+      }}
+      bridge={bridge}
+    />,
+  );
+
+  const bobSelect = container.querySelector('[data-github-role-select="bob"]')!;
+  const addRoleSelect = container.querySelector('[data-github-add-role]')!;
+  assert.match(bobSelect.className, /\bmax-w-full\b/);
+  assert.match(addRoleSelect.className, /\bmax-w-full\b/);
+
+  await selectRadixOption(bobSelect, 'Lead / Admin');
+  assert.equal(rotateCalls, 1, 'promoting member to admin triggers owner-endorsed key rotation');
+  assert.equal(rotatedTo, 4);
 });
 
 // ---------------------------------------------------------------------------

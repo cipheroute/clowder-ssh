@@ -83,13 +83,13 @@ test.afterEach(async () => {
   window.localStorage.clear();
 });
 
-async function mount(element: React.ReactElement) {
+async function mount(element: React.ReactElement, locale: 'en' | 'ru' = 'en') {
   const container = window.document.createElement('div');
   window.document.body.appendChild(container);
   const root = createRoot(container);
   await act(async () => {
     root.render(
-      <I18nProvider locale="en">
+      <I18nProvider locale={locale}>
         <TooltipProvider>{element}</TooltipProvider>
       </I18nProvider>,
     );
@@ -903,4 +903,55 @@ test('1.2 project page: shows project ID and file name with Copy button (ru + en
   assert.match(freedomPage, /projectId=\{FREEDOM_PROJECT_ID\}/);
   assert.match(freedomPage, /projectUid=\{FREEDOM_PROJECT_ID\}/);
   assert.match(freedomPage, /projectFileName=\{FREEDOM_PROJECT_FILE_NAME\}/);
+});
+
+test('P1/P2: GitHubProjectCard disconnected status when unsynced, hideMembers on personal repo, and k4 layout hygiene', async () => {
+  const GH_PERS = 'pgithubpers22222';
+  window.localStorage.clear();
+  window.localStorage.setItem('clowder_projects_v1', JSON.stringify({
+    v: 1,
+    projects: [{
+      id: GH_PERS,
+      uid: GH_PERS,
+      type: 'github_repo',
+      kind: 'github_repo',
+      name: 'Personal Vault',
+      createdAt: 1,
+      owner: 'alice',
+      repo: 'clowder-personal-vault',
+      branch: 'main',
+      githubLogin: 'alice',
+      role: 'admin',
+      keyVersion: 1,
+      projectId: 'personal',
+      isPersonal: true,
+    }],
+  }));
+
+  // 1. Before any sync (lastSyncAt === null): card dot MUST be disconnected (neutral, not green)
+  const viewUnsynced = await mount(tab());
+  await flush();
+  const cardUnsynced = viewUnsynced.container.querySelector(`[data-project-id="${GH_PERS}"]`);
+  assert.ok(cardUnsynced, 'GitHub personal card renders');
+  assert.equal(cardUnsynced!.innerHTML.includes('bg-green-500'), false, 'unsynced card does not show green connected dot');
+  assert.ok(cardUnsynced!.innerHTML.includes('bg-muted-foreground/50'), 'unsynced card shows disconnected neutral dot');
+  await viewUnsynced.unmount();
+
+  // 2. After sync timestamp is stored: card dot switches to connected (green)
+  window.localStorage.setItem(`clowder_github_last_sync_v1:${GH_PERS}`, String(Date.now()));
+  const viewSynced = await mount(tab());
+  await flush();
+  const cardSynced = viewSynced.container.querySelector(`[data-project-id="${GH_PERS}"]`);
+  assert.ok(cardSynced!.innerHTML.includes('bg-green-500'), 'synced card shows green connected dot');
+  await viewSynced.unmount();
+
+  // 3. Personal GitHub settings hides members section & k4 layout invariants on ServerProjectMembers / ProjectMembershipSection
+  const tabSource = readFileSync(new URL('./projects/ProjectsTab.tsx', import.meta.url), 'utf8');
+  assert.match(tabSource, /hideMembers=\{Boolean\(project\.isPersonal\)\}/);
+  const serverMembersSource = readFileSync(new URL('./projects/ServerProjectMembers.tsx', import.meta.url), 'utf8');
+  assert.match(serverMembersSource, /DialogContent className="grid-cols-\[minmax\(0,1fr\)\][^"]*overflow-y-auto/);
+  assert.match(serverMembersSource, /w-\[150px\] max-w-full/);
+  assert.match(serverMembersSource, /w-\[170px\] max-w-full/);
+  const membershipSource = readFileSync(new URL('./projects/ProjectMembershipSection.tsx', import.meta.url), 'utf8');
+  assert.match(membershipSource, /w-56 max-w-full/);
 });

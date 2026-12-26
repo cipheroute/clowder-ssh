@@ -7,6 +7,7 @@ import React, { useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { Palette, X } from 'lucide-react';
 import { useI18n } from '../../application/i18n/I18nProvider';
+import { isAppLockOverlayActive } from '../../infrastructure/appLockOverlayDom';
 import { Button } from '../ui/button';
 import { ThemeList } from '../ThemeList';
 
@@ -39,7 +40,11 @@ export const ThemeSelectModal: React.FC<ThemeSelectModalProps> = ({
     React.useEffect(() => {
         if (!open) return;
         const handleKeyDown = (e: KeyboardEvent) => {
-            if (e.key === 'Escape') onClose();
+            if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
+            if (isAppLockOverlayActive()) return;
+            e.preventDefault();
+            e.stopPropagation();
+            onClose();
         };
         document.addEventListener('keydown', handleKeyDown);
         return () => document.removeEventListener('keydown', handleKeyDown);
@@ -62,6 +67,7 @@ export const ThemeSelectModal: React.FC<ThemeSelectModalProps> = ({
             role="dialog"
             aria-modal="true"
             aria-labelledby={modalTitleId}
+            data-state="open"
         >
             <div
                 className="w-[480px] max-h-[600px] bg-background border border-border rounded-2xl shadow-2xl flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-200"
@@ -76,6 +82,8 @@ export const ThemeSelectModal: React.FC<ThemeSelectModalProps> = ({
                         <h2 id={modalTitleId} className="text-sm font-semibold text-foreground">{t('settings.terminal.themeModal.title')}</h2>
                     </div>
                     <button
+                        type="button"
+                        data-dialog-close="true"
                         onClick={onClose}
                         className="w-8 h-8 rounded-lg flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
                         aria-label={t('common.close')}

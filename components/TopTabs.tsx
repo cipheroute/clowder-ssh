@@ -94,7 +94,7 @@ const TopTabsSettingsButton: React.FC<{ onOpenSettings: () => void }> = memo(({ 
           <Settings size={16} />
         </Button>
       </TooltipTrigger>
-      <TooltipContent>{t('topTabs.openSettings')}</TooltipContent>
+      <TooltipContent>{isSettingsOpen ? t('common.close') : t('topTabs.openSettings')}</TooltipContent>
     </Tooltip>
   );
 });
@@ -720,6 +720,7 @@ const TopTabsInner: React.FC<TopTabsProps> = ({
     e.preventDefault();
     e.stopPropagation();
     suppressHostTreeToggleClickRef.current = true;
+    closeInWindowSettings();
     toggleHostTree();
   }, [effectiveShowHostTreeToggle, toggleHostTree]);
 
@@ -730,6 +731,7 @@ const TopTabsInner: React.FC<TopTabsProps> = ({
       return;
     }
     if (!effectiveShowHostTreeToggle) return;
+    closeInWindowSettings();
     toggleHostTree();
   }, [effectiveShowHostTreeToggle, toggleHostTree]);
 
@@ -1236,7 +1238,10 @@ const TopTabsInner: React.FC<TopTabsProps> = ({
                 size="icon"
                 className="h-7 w-7 shrink-0 app-no-drag top-tab-utility-btn"
                 style={{ color: 'var(--top-tabs-muted, hsl(var(--muted-foreground)))' }}
-                onClick={() => window.dispatchEvent(new CustomEvent('netcatty:toggle-ai-panel'))}
+                onClick={() => {
+                  closeInWindowSettings();
+                  window.dispatchEvent(new CustomEvent('netcatty:toggle-ai-panel'));
+                }}
               >
                 <Sparkles size={16} />
               </Button>

@@ -330,3 +330,30 @@ test('1.2 A5: Freedom nested under a personal group is a card of its own at the 
   assert.match(layout, /collectVaultGroupPathsForSelectAll\(\{[^}]*displayedGroupPaths, \/\/ Fork/, '«select all»');
   assert.doesNotMatch(layout, /displayedGroups\.map\(\(group[^)]*\) => group\.path\)/);
 });
+
+test('P1 #5: 1-click Personal GitHub Sync preserves zero-project Vault parity without phantom sections', () => {
+  storage.clear();
+  storage.setItem('clowder_projects_v1', JSON.stringify({
+    v: 1,
+    projects: [{
+      id: 'pgithubpers22222',
+      uid: 'pgithubpers22222',
+      type: 'github_repo',
+      kind: 'github_repo',
+      name: 'Personal Vault',
+      createdAt: 1,
+      owner: 'alice',
+      repo: 'clowder-personal-vault',
+      branch: 'main',
+      githubLogin: 'alice',
+      role: 'admin',
+      keyVersion: 1,
+      projectId: 'personal',
+      isPersonal: true,
+    }],
+  }));
+  readTeamSyncConfig();
+  const markup = render(<HostListScenario viewMode="list" />);
+  assert.deepEqual(headers(markup), [], 'no phantom project section header rendered for Personal GitHub Sync');
+  assert.equal(markup.includes('Personal Vault · 0'), false);
+});

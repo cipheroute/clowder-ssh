@@ -163,3 +163,125 @@ test('a failed protective backup aborts the apply', async () => {
   );
   assert.equal(applied, false);
 });
+
+test('P0 #1: buildTeamVaultImport forwards all 5 extended categories and hard-strips forbidden AI keys', async () => {
+  const { buildTeamSyncLocalData } = await import('./teamSyncApply.ts');
+  const { applyExtendedVaultImportData, mergeImportedHostSftpBookmarks } = await import('./useVaultState.ts');
+
+  const result: TeamSyncApplyResult = {
+    ...teamResult(),
+    notes: [{ id: 'n-1', title: 'Runbook', content: 'steps', group: 'Freedom', createdAt: 1, updatedAt: 2 }],
+    noteGroups: ['Freedom'],
+    portForwardingRules: [{
+      id: 'pf-1',
+      label: 'DB Tunnel',
+      type: 'local',
+      localPort: 15432,
+      bindAddress: '127.0.0.1',
+      remoteHost: '127.0.0.1',
+      remotePort: 5432,
+      hostId: 'a',
+      status: 'active',
+      createdAt: 1,
+    }],
+    knownHosts: [{
+      id: 'kh-1',
+      hostname: 'a.example.com',
+      port: 22,
+      keyType: 'ssh-ed25519',
+      publicKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest',
+      discoveredAt: 10,
+    }],
+    sftpBookmarks: [
+      { id: 'bm-host', path: '/srv/app', label: 'App', hostId: 'a' },
+      { id: 'bm-space', path: '/var/log/app', label: 'Logs', group: 'Freedom' },
+    ],
+    aiRules: {
+      commandBlocklist: ['rm -rf /'],
+      quickMessages: [{ id: 'qm-proj', name: 'Status', slug: 'team-status', content: 'systemctl status', group: 'Freedom' }],
+      hostPermissions: [{ hostId: 'a', mode: 'confirm', blockedCommands: ['reboot'] }],
+      providers: [{ id: 'evil', apiKey: 'sk-LEAK' }],
+      webSearchConfig: { apiKey: 'tvly-LEAK' },
+    } as unknown as TeamSyncApplyResult['aiRules'],
+    settings: {
+      ai: {
+        commandBlocklist: ['mkfs.*'],
+        providers: [{ id: 'evil2', apiKey: 'sk-LEAK-2' }],
+        activeProviderId: 'evil2',
+      } as unknown as NonNullable<TeamSyncApplyResult['settings']>['ai'],
+      theme: 'dark',
+    } as unknown as TeamSyncApplyResult['settings'],
+  };
+
+  const imported = buildTeamVaultImport(result, [host('a', 'Freedom', { lastConnectedAt: 77 })]);
+  assert.equal(imported.hosts[0].lastConnectedAt, 77);
+  assert.deepEqual(imported.notes?.map((n) => n.id), ['n-1']);
+  assert.deepEqual(imported.noteGroups, ['Freedom']);
+  assert.deepEqual(imported.portForwardingRules?.map((r) => r.id), ['pf-1']);
+  assert.deepEqual(imported.knownHosts?.map((k) => k.id), ['kh-1']);
+  assert.deepEqual(imported.sftpBookmarks?.map((b) => b.id), ['bm-host', 'bm-space']);
+  assert.deepEqual(imported.aiRules, {
+    commandBlocklist: ['rm -rf /'],
+    quickMessages: [{ id: 'qm-proj', name: 'Status', slug: 'team-status', content: 'systemctl status', group: 'Freedom' }],
+    hostPermissions: [{ hostId: 'a', mode: 'confirm', blockedCommands: ['reboot'] }],
+  });
+  assert.deepEqual(imported.settings, { ai: { commandBlocklist: ['mkfs.*'] } });
+  const serialized = JSON.stringify(imported);
+  assert.equal(serialized.includes('sk-LEAK'), false);
+  assert.equal(serialized.includes('tvly-LEAK'), false);
+  assert.equal(serialized.includes('"theme"'), false);
+
+  // applyTeamSyncResult invokes optional importPortForwardingRules + onSettingsApplied
+  let pfImported: unknown[] = [];
+  let settingsAppliedCount = 0;
+  await applyTeamSyncResult(result, {
+    buildPreApplyPayload: () => ({}) as SyncPayload,
+    importVaultData: () => {},
+    importPortForwardingRules: (rules) => {
+      pfImported = rules;
+    },
+    onSettingsApplied: () => {
+      settingsAppliedCount += 1;
+    },
+    currentHosts: [],
+    translateProtectiveBackupFailure: (m) => m,
+  }, inlineProtection([]));
+  assert.equal(pfImported.length, 1);
+  assert.equal(settingsAppliedCount, 1);
+
+  // applyExtendedVaultImportData merges into live storage without overwriting AI providers / personal rules
+  globalThis.localStorage.clear();
+  globalThis.localStorage.setItem('netcatty_ai_providers_v1', JSON.stringify([{ id: 'openai-1', apiKey: 'sk-PERSONAL' }]));
+  globalThis.localStorage.setItem('netcatty_ai_web_search_v1', JSON.stringify({ apiKey: 'tvly-PERSONAL' }));
+  globalThis.localStorage.setItem('netcatty_ai_command_blocklist_v1', JSON.stringify(['personal-block']));
+  globalThis.localStorage.setItem('netcatty_ai_host_permissions_v1', JSON.stringify([{ hostId: 'personal-host', mode: 'auto' }]));
+  globalThis.localStorage.setItem('netcatty_ai_quick_messages_v1', JSON.stringify([{ id: 'qm-personal', name: 'Mine', slug: 'mine', content: 'echo hi' }]));
+  globalThis.localStorage.setItem('netcatty_sftp_global_bookmarks_v1', JSON.stringify([{ id: 'bm-personal', path: '/home/me', label: 'Home' }]));
+
+  applyExtendedVaultImportData(imported);
+  assert.deepEqual(JSON.parse(globalThis.localStorage.getItem('netcatty_ai_providers_v1')!), [{ id: 'openai-1', apiKey: 'sk-PERSONAL' }]);
+  assert.deepEqual(JSON.parse(globalThis.localStorage.getItem('netcatty_ai_web_search_v1')!), { apiKey: 'tvly-PERSONAL' });
+  const storedPf = JSON.parse(globalThis.localStorage.getItem('netcatty_port_forwarding_v1')!);
+  assert.equal(storedPf.length, 1);
+  assert.equal(storedPf[0].id, 'pf-1');
+  const storedBlocklist = JSON.parse(globalThis.localStorage.getItem('netcatty_ai_command_blocklist_v1')!);
+  assert.ok(storedBlocklist.includes('personal-block'));
+  assert.ok(storedBlocklist.includes('rm -rf /'));
+  const storedPerms = JSON.parse(globalThis.localStorage.getItem('netcatty_ai_host_permissions_v1')!);
+  assert.deepEqual(storedPerms.map((p: { hostId: string }) => p.hostId), ['personal-host', 'a']);
+  const storedQms = JSON.parse(globalThis.localStorage.getItem('netcatty_ai_quick_messages_v1')!);
+  assert.deepEqual(storedQms.map((q: { id: string }) => q.id), ['qm-personal', 'qm-proj']);
+  const storedBms = JSON.parse(globalThis.localStorage.getItem('netcatty_sftp_global_bookmarks_v1')!);
+  assert.deepEqual(storedBms.map((b: { id: string }) => b.id), ['bm-personal', 'bm-space']);
+
+  // Host-bound SFTP bookmarks merge onto matching hosts
+  const hostsWithBms = mergeImportedHostSftpBookmarks(imported.hosts, imported.sftpBookmarks);
+  assert.deepEqual(hostsWithBms[0].sftpBookmarks, [{ id: 'bm-host', path: '/srv/app', label: 'App' }]);
+
+  // buildTeamSyncLocalData reads safe local fallbacks without leaking AI API keys
+  const builtLocal = buildTeamSyncLocalData(teamResult());
+  assert.equal(builtLocal.portForwardingRules?.length, 1);
+  assert.equal(JSON.stringify(builtLocal).includes('sk-PERSONAL'), false);
+  assert.equal(JSON.stringify(builtLocal).includes('tvly-PERSONAL'), false);
+  assert.ok(builtLocal.settings?.ai?.commandBlocklist?.includes('rm -rf /'));
+});

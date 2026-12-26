@@ -19,9 +19,10 @@
  * Dual-mode entrypoint:
  * - Node orchestrator (`!process.versions.electron`): starts headless Weston + real local
  *   `node:http` mock GitHub OAuth & REST API server, bundles `githubRepoManager.ts` in memory
- *   with `esbuild`, spawns 4 isolated real Electron profiles (`alice`, `bob`, `carol`, `ui-smoke`),
- *   and runs Scenario A (A1..A7) + Scenario B (preload contract, 3-tier SyncSetupWizard,
- *   TeamSyncButton, Legacy Bucket G1 regression, zero console/page errors).
+ *   with `esbuild`, spawns isolated real Electron profiles (`alice`, `bob`, `carol`, `dave`, `ui-smoke`),
+ *   and runs Scenario A (A1..A9, including Fine-grained PAT + existing private repo connect)
+ *   + Scenario B (preload contract, 3-tier SyncSetupWizard, TeamSyncButton, Legacy Bucket G1
+ *   regression, zero console/page errors).
  * - Electron worker (`process.versions.electron`): registers real `app://` protocol + real
  *   bridges, opens hidden `BrowserWindow` loading real built `dist/index.html` with real preload,
  *   and executes renderer RPC commands over Node IPC.
@@ -478,6 +479,7 @@ function createMockGitHubServer() {
     ["alice", { id: 1001, login: "alice", name: "Alice Lead", email: "alice@example.test", avatar_url: "https://example.test/alice.png" }],
     ["bob", { id: 1002, login: "bob", name: "Bob Editor", email: "bob@example.test", avatar_url: "https://example.test/bob.png" }],
     ["carol", { id: 1003, login: "carol", name: "Carol Viewer", email: "carol@example.test", avatar_url: "https://example.test/carol.png" }],
+    ["dave", { id: 1004, login: "dave", name: "Dave PAT", email: "dave@example.test", avatar_url: "https://example.test/dave.png" }],
   ]);
 
   const deviceCodes = new Map(); // deviceCode -> { userCode, approvedLogin, polls }
@@ -943,6 +945,35 @@ function createMockGitHubServer() {
       const entry = deviceCodes.get(deviceCode);
       assert.ok(entry, `deviceCode not found: ${deviceCode}`);
       entry.approvedLogin = login;
+    },
+    registerPatToken(token, login) {
+      assert.ok(users.has(login), `unknown mock user: ${login}`);
+      tokens.set(token, login);
+    },
+    seedExistingPrivateRepo({ owner, repo, description = "", collaborators = [[owner, "admin"]] }) {
+      assert.ok(users.has(owner), `unknown mock repo owner: ${owner}`);
+      const key = `${owner}/${repo}`;
+      const repoObj = {
+        id: ++nextRepoId,
+        owner,
+        repo,
+        description,
+        private: true,
+        defaultBranch: "main",
+        updatedAt: new Date().toISOString(),
+        collaborators: new Map(collaborators),
+        invitations: [],
+        files: new Map(),
+        blobs: new Map(),
+        commits: [],
+      };
+      const readmeB64 = Buffer.from(`# ${repo}\n`, "utf8").toString("base64");
+      const sha = sha1Hex(Buffer.from(readmeB64, "base64"));
+      repoObj.files.set("README.md", { sha, contentBase64: readmeB64, size: Buffer.from(readmeB64, "base64").length });
+      repoObj.blobs.set(sha, readmeB64);
+      recordCommit(repoObj, owner, "Initial commit", "README.md");
+      repos.set(key, repoObj);
+      return repoObj;
     },
     getOAuthRequests: () => [...oauthRequests],
     getRepo(owner, repoName) {
@@ -1800,16 +1831,88 @@ async function runOrchestrator() {
       }
     });
 
-    // Verify zero uncaught console/page errors across alice, bob, carol
-    await runCheck("A8. Zero uncaught renderer console/page errors across alice, bob, carol Electron profiles", async () => {
-      for (const p of [alice, bob, carol]) {
+    // A8: Fine-grained PAT sign-in (via CLOWDER_GITHUB_API_BASE_URL env) + existing private repo lookup
+    const dave = await launchProfile("dave");
+    await runCheck("A8. Fine-grained PAT signInWithToken (env API base, safeStorage encrypted) + existing-repo getRepoInfo", async () => {
+      const daveInfo = await dave.info();
+      assert.ok(daveInfo.userData.startsWith(tmpRoot), `dave userData leaked outside tmpRoot: ${daveInfo.userData}`);
+      assert.ok(daveInfo.home.startsWith(tmpRoot), `dave HOME leaked outside tmpRoot: ${daveInfo.home}`);
+      assert.equal(daveInfo.safeStorageAvailable, true, "dave safeStorage unavailable");
+
+      const patToken = `github_pat_e2e_dave_${crypto.randomBytes(12).toString("hex")}`;
+      mockGitHub.registerPatToken(patToken, "dave");
+      mockGitHub.seedExistingPrivateRepo({
+        owner: "dave",
+        repo: "clowder-pat-existing",
+        description: "Pre-created private repo for Fine-grained PAT E2E",
+      });
+
+      // Invalid PAT must fail cleanly without persisting authentication
+      const badSignIn = await dave.eval(
+        `return await window.netcatty.githubRepo.signInWithToken({ token: __ARGS__.badToken });`,
+        { badToken: "github_pat_e2e_invalid_0000" },
+      );
+      assert.equal(badSignIn.ok, false, `expected invalid PAT to fail: ${JSON.stringify(badSignIn)}`);
+      assert.equal(badSignIn.error?.code, "auth_expired");
+      const statusBefore = await dave.eval(`return await window.netcatty.githubRepo.getAuthStatus();`);
+      assert.equal(statusBefore.ok, true);
+      assert.equal(statusBefore.authenticated, false);
+
+      // Valid Fine-grained PAT authenticates via env-configured CLOWDER_GITHUB_API_BASE_URL (no input.apiBaseUrl)
+      const signInRes = await dave.eval(
+        `return await window.netcatty.githubRepo.signInWithToken({ token: __ARGS__.patToken });`,
+        { patToken },
+      );
+      assert.equal(signInRes.ok, true, `signInWithToken failed: ${JSON.stringify(signInRes)}`);
+      assert.equal(signInRes.authMethod, "pat");
+      assert.equal(signInRes.account?.login, "dave");
+
+      const status = await dave.eval(`return await window.netcatty.githubRepo.getAuthStatus();`);
+      assert.equal(status.ok, true, `getAuthStatus failed: ${JSON.stringify(status)}`);
+      assert.equal(status.authenticated, true);
+      assert.equal(status.authMethod, "pat");
+      assert.equal(status.account?.login, "dave");
+
+      // Inspect raw disk files inside dave's isolated userData (zero plaintext PAT leakage)
+      const tokenFile = path.join(dave.userDataDir, "clowder_github_token_v1");
+      const metaFile = path.join(dave.userDataDir, "clowder_github_account_v1.json");
+      assert.ok(fs.existsSync(tokenFile), "dave missing encrypted PAT file");
+      assert.ok(fs.existsSync(metaFile), "dave missing account meta file");
+      const rawTokenDisk = fs.readFileSync(tokenFile, "utf8");
+      const rawTokenDecoded = Buffer.from(rawTokenDisk.trim(), "base64").toString("utf8");
+      assert.equal(rawTokenDisk.includes("github_pat_e2e_"), false, "dave token file contains plaintext PAT");
+      assert.equal(rawTokenDecoded.includes("github_pat_e2e_"), false, "dave decoded token blob contains plaintext PAT");
+      const rawMetaDisk = fs.readFileSync(metaFile, "utf8");
+      assert.equal(rawMetaDisk.includes("github_pat_e2e_"), false, "dave account meta leaked PAT");
+
+      // Existing-repo lookup succeeds with PAT credentials
+      const repoInfo = await dave.eval(
+        `return await window.netcatty.githubRepo.getRepoInfo({ owner: "dave", repo: "clowder-pat-existing" });`,
+      );
+      assert.equal(repoInfo.ok, true, `getRepoInfo failed: ${JSON.stringify(repoInfo)}`);
+      assert.equal(repoInfo.repo?.owner, "dave");
+      assert.equal(repoInfo.repo?.repo, "clowder-pat-existing");
+      assert.equal(repoInfo.repo?.private, true);
+      assert.equal(repoInfo.repo?.role, "admin");
+      assert.equal(repoInfo.repo?.defaultBranch, "main");
+
+      const metaProbe = await dave.eval(
+        `return await window.netcatty.githubRepo.getFile({ owner: "dave", repo: "clowder-pat-existing", path: ".clowder/meta.enc", ref: "main" });`,
+      );
+      assert.equal(metaProbe.ok, true, `existing-repo meta probe failed: ${JSON.stringify(metaProbe)}`);
+      assert.equal(metaProbe.exists, false);
+    });
+
+    // Verify zero uncaught console/page errors across alice, bob, carol, dave
+    await runCheck("A9. Zero uncaught renderer console/page errors across alice, bob, carol, dave Electron profiles", async () => {
+      for (const p of [alice, bob, carol, dave]) {
         const errs = await p.getErrors();
         assert.deepEqual(errs, [], `${p.name} reported uncaught errors: ${JSON.stringify(errs)}`);
       }
     });
 
     // Close Scenario A profiles cleanly before launching Scenario B UI smoke profile
-    for (const p of [alice, bob, carol]) {
+    for (const p of [alice, bob, carol, dave]) {
       await p.close();
     }
     }

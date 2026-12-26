@@ -730,7 +730,10 @@ function createGitHubApiClient({
       });
       data = res.data;
     } catch (err) {
-      if (allowMissing && err?.code === "not_found") {
+      if (
+        allowMissing &&
+        (err?.code === "not_found" || (err?.code === "conflict" && /empty/i.test(err.message || "")))
+      ) {
         return { exists: false, path: filePath };
       }
       throw err;
@@ -788,19 +791,45 @@ function createGitHubApiClient({
       message: message.trim(),
       content: cleanBase64,
     };
-    if (sha !== undefined && sha !== null && sha !== "") {
+    const hasExistingSha = sha !== undefined && sha !== null && sha !== "";
+    if (hasExistingSha) {
       body.sha = validateSha(sha, "file sha");
     }
-    if (options?.branch) {
-      body.branch = validateRef(options.branch);
+    const validatedBranch = options?.branch ? validateRef(options.branch) : undefined;
+    if (validatedBranch && (hasExistingSha || options?.isEmptyRepo !== true)) {
+      body.branch = validatedBranch;
     }
 
-    const { data } = await request({
-      method: "PUT",
-      path: `/repos/${encodeURIComponent(o)}/${encodeURIComponent(r)}/contents/${encodedPath}`,
-      body,
-      writeOp: "file",
-    });
+    const putPath = `/repos/${encodeURIComponent(o)}/${encodeURIComponent(r)}/contents/${encodedPath}`;
+    let data;
+    try {
+      ({ data } = await request({
+        method: "PUT",
+        path: putPath,
+        body,
+        writeOp: "file",
+      }));
+    } catch (err) {
+      // On a brand-new empty repository (0 commits), refs/heads/<branch> does not exist yet so
+      // GitHub returns 404 "Branch <name> not found"; retrying without `branch` creates the
+      // initial commit on the repository's default branch.
+      if (
+        !hasExistingSha &&
+        body.branch &&
+        err?.code === "not_found" &&
+        /branch\b.*not found/i.test(err.message || "")
+      ) {
+        const retryBody = { message: body.message, content: body.content };
+        ({ data } = await request({
+          method: "PUT",
+          path: putPath,
+          body: retryBody,
+          writeOp: "file",
+        }));
+      } else {
+        throw err;
+      }
+    }
 
     return {
       path: data?.content?.path || filePath,
@@ -867,16 +896,25 @@ function createGitHubApiClient({
     const perPage = Math.min(100, Math.max(1, Math.floor(Number(limit) || 30)));
     const safePage = Math.max(1, Math.floor(Number(page) || 1));
 
-    const { data, headers } = await request({
-      method: "GET",
-      path: `/repos/${encodeURIComponent(o)}/${encodeURIComponent(r)}/commits`,
-      query: {
-        per_page: String(perPage),
-        page: String(safePage),
-        ...(filePath ? { path: filePath } : {}),
-        ...(branch ? { sha: branch } : {}),
-      },
-    });
+    let data;
+    let headers;
+    try {
+      ({ data, headers } = await request({
+        method: "GET",
+        path: `/repos/${encodeURIComponent(o)}/${encodeURIComponent(r)}/commits`,
+        query: {
+          per_page: String(perPage),
+          page: String(safePage),
+          ...(filePath ? { path: filePath } : {}),
+          ...(branch ? { sha: branch } : {}),
+        },
+      }));
+    } catch (err) {
+      if (err?.code === "conflict" && /empty/i.test(err.message || "")) {
+        return { commits: [], hasMore: false };
+      }
+      throw err;
+    }
     if (!Array.isArray(data)) {
       throw new GitHubApiError({ code: "bad_response", message: "GitHub commits endpoint did not return an array" });
     }

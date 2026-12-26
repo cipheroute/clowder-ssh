@@ -15,6 +15,7 @@ import { Button } from "../../ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../../ui/tooltip";
 import { Toggle, Select, SettingRow, SectionHeader, SettingCard, SettingHint, SettingsAnchor, SettingsTabContent } from "../settings-ui";
 import { cn } from "../../../lib/utils";
+import { getAppSettingsRuntime } from '../../../application/state/appRuntimeBridge';
 import { isAppLockOverlayActive } from '../../../infrastructure/appLockOverlayDom';
 import { AppLockSettingsSection } from './AppLockSettingsSection';
 
@@ -129,6 +130,7 @@ interface SettingsSystemTabProps {
   hotkeyRegistrationError: string | null;
   globalHotkeyEnabled: boolean;
   setGlobalHotkeyEnabled: (enabled: boolean) => void;
+  setIsHotkeyRecording?: (isRecording: boolean) => void;
   autoUpdateEnabled: boolean;
   setAutoUpdateEnabled: (enabled: boolean) => void;
   // Unified update state — from useUpdateCheck hook in SettingsPageContent
@@ -181,6 +183,7 @@ const SettingsSystemTab: React.FC<SettingsSystemTabProps> = ({
   hotkeyRegistrationError,
   globalHotkeyEnabled,
   setGlobalHotkeyEnabled,
+  setIsHotkeyRecording,
   autoUpdateEnabled,
   setAutoUpdateEnabled,
   updateState,
@@ -416,9 +419,20 @@ const SettingsSystemTab: React.FC<SettingsSystemTabProps> = ({
   }, []);
 
   // Handle global toggle hotkey recording
+  const notifyHotkeyRecording = useCallback((recording: boolean) => {
+    (setIsHotkeyRecording ?? getAppSettingsRuntime()?.setIsHotkeyRecording)?.(recording);
+  }, [setIsHotkeyRecording]);
+
   const cancelHotkeyRecording = useCallback(() => {
     setIsRecordingHotkey(false);
   }, []);
+
+  useEffect(() => {
+    notifyHotkeyRecording(isRecordingHotkey);
+    return () => {
+      notifyHotkeyRecording(false);
+    };
+  }, [isRecordingHotkey, notifyHotkeyRecording]);
 
   const handleResetHotkey = useCallback(() => {
     // Reset to default hotkey (Ctrl+` or ⌃+` on Mac)
@@ -454,15 +468,21 @@ const SettingsSystemTab: React.FC<SettingsSystemTabProps> = ({
       cancelHotkeyRecording();
     };
 
+    const handleBlur = () => {
+      cancelHotkeyRecording();
+    };
+
     const timer = setTimeout(() => {
       window.addEventListener("click", handleClick, true);
     }, 100);
 
     window.addEventListener("keydown", handleKeyDown, true);
+    window.addEventListener("blur", handleBlur);
     return () => {
       clearTimeout(timer);
       window.removeEventListener("keydown", handleKeyDown, true);
       window.removeEventListener("click", handleClick, true);
+      window.removeEventListener("blur", handleBlur);
     };
   }, [isRecordingHotkey, isMac, setToggleWindowHotkey, cancelHotkeyRecording]);
 
@@ -1276,6 +1296,9 @@ const SettingsSystemTab: React.FC<SettingsSystemTabProps> = ({
                       onClick={(e) => {
                         e.stopPropagation();
                         setIsRecordingHotkey(true);
+                      }}
+                      onBlur={() => {
+                        if (isRecordingHotkey) cancelHotkeyRecording();
                       }}
                       className={cn(
                         "px-3 py-1.5 text-sm font-mono rounded border transition-colors min-w-[100px] text-center",

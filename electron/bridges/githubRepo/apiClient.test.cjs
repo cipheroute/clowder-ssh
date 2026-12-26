@@ -290,6 +290,10 @@ async function startMockGitHubApi(t) {
         const filePath = contentMatch[1].split("/").map(decodeURIComponent).join("/");
 
         if (req.method === "GET") {
+          if (r.empty || r.commits.length === 0) {
+            sendJson(res, 409, { message: "Git Repository is empty." });
+            return;
+          }
           const ref = urlObj.searchParams.get("ref");
           let fileMap = r.files;
           if (ref && ref !== r.defaultBranch) {
@@ -331,6 +335,10 @@ async function startMockGitHubApi(t) {
         if (req.method === "PUT") {
           if (role === "read") {
             sendJson(res, 403, { message: "Resource not accessible by integration / read-only collaborator" });
+            return;
+          }
+          if ((r.empty || r.commits.length === 0) && parsedBody?.branch) {
+            sendJson(res, 404, { message: `Branch ${parsedBody.branch} not found` });
             return;
           }
           const existing = r.files.get(filePath);
@@ -407,6 +415,10 @@ async function startMockGitHubApi(t) {
       }
 
       if (req.method === "GET" && rest === "/commits") {
+        if (r.empty || r.commits.length === 0) {
+          sendJson(res, 409, { message: "Git Repository is empty." });
+          return;
+        }
         const pathFilter = urlObj.searchParams.get("path");
         const perPage = Number.parseInt(urlObj.searchParams.get("per_page") || "30", 10);
         let list = [...r.commits].reverse();
@@ -851,4 +863,72 @@ test("rate-limit headers, 429 Retry-After, 403 X-RateLimit-Remaining:0, 401 auth
   assert.equal(mapPermissionsToRole({ admin: true, push: true, pull: true }), "admin");
   assert.equal(mapPermissionsToRole({ admin: false, push: true, pull: true }), "write");
   assert.equal(mapPermissionsToRole({ admin: false, push: false, pull: true }), "read");
+});
+
+test("empty GitHub repo handles 409 on listCommits/getFile and 404 Branch not found on initial putFile", async (t) => {
+  const mock = await startMockGitHubApi(t);
+  const client = createGitHubApiClient({ token: "tok-admin", apiBaseUrl: mock.apiBaseUrl });
+
+  mock.initRepo({ owner: "alice", name: "brand-new-empty", empty: true });
+
+  // 1. listCommits on 0-commit repo returns empty list instead of throwing 409 conflict
+  const commits = await client.listCommits("alice", "brand-new-empty", { branch: "main" });
+  assert.deepEqual(commits, { commits: [], hasMore: false });
+
+  // 2. getFile with allowMissing:true on 0-commit repo returns { exists: false } instead of throwing 409
+  const missingMeta = await client.getFile("alice", "brand-new-empty", ".clowder/meta.enc", "main", {
+    allowMissing: true,
+  });
+  assert.deepEqual(missingMeta, { exists: false, path: ".clowder/meta.enc" });
+
+  // 3. putFile with branch:"main" on 0-commit repo gets 404 "Branch main not found" and retries without branch!
+  const beforeRetryIdx = mock.requests.length;
+  const firstPut = await client.putFile(
+    "alice",
+    "brand-new-empty",
+    ".clowder/meta.enc",
+    JSON.stringify({ v: 1 }),
+    "Initial metadata",
+    undefined,
+    { branch: "main", encoding: "utf8" },
+  );
+  assert.equal(firstPut.path, ".clowder/meta.enc");
+  assert.ok(firstPut.sha && firstPut.commitSha);
+  const retryPuts = mock.requests.slice(beforeRetryIdx).filter((req) => req.method === "PUT");
+  assert.equal(retryPuts.length, 2, "first PUT sends branch (404), retry omits branch (201)");
+  assert.equal(retryPuts[0].body.branch, "main");
+  assert.equal(retryPuts[1].body.branch, undefined);
+
+  // Subsequent PUT on the now-initialized repo succeeds on the first try with branch
+  const afterInitIdx = mock.requests.length;
+  const secondPut = await client.putFile(
+    "alice",
+    "brand-new-empty",
+    ".clowder/members.json",
+    JSON.stringify({ v: 1, members: [] }),
+    "Add members",
+    undefined,
+    { branch: "main", encoding: "utf8" },
+  );
+  assert.equal(secondPut.path, ".clowder/members.json");
+  const secondPuts = mock.requests.slice(afterInitIdx).filter((req) => req.method === "PUT");
+  assert.equal(secondPuts.length, 1);
+  assert.equal(secondPuts[0].body.branch, "main");
+
+  // 4. putFile with isEmptyRepo:true omits branch upfront (zero 404s)
+  mock.initRepo({ owner: "alice", name: "empty-upfront", empty: true });
+  const upfrontIdx = mock.requests.length;
+  const upfrontPut = await client.putFile(
+    "alice",
+    "empty-upfront",
+    ".clowder/meta.enc",
+    JSON.stringify({ v: 1 }),
+    "Initial metadata",
+    undefined,
+    { branch: "main", encoding: "utf8", isEmptyRepo: true },
+  );
+  assert.equal(upfrontPut.path, ".clowder/meta.enc");
+  const upfrontPuts = mock.requests.slice(upfrontIdx).filter((req) => req.method === "PUT");
+  assert.equal(upfrontPuts.length, 1);
+  assert.equal(upfrontPuts[0].body.branch, undefined);
 });

@@ -45,7 +45,18 @@ usage() { sed -n '2,/^[^#]/s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"; }
 
 # A key being made is written here first; removed if keygen stops half way.
 KEYGEN_TMP=""
-trap '[[ -n "$KEYGEN_TMP" ]] && rm -f "$KEYGEN_TMP"' EXIT
+VERIFY_TMP=""
+# shellcheck disable=SC2317,SC2329 # called by the EXIT trap
+cleanup() {
+  if [[ -n "$KEYGEN_TMP" ]]; then
+    rm -f "$KEYGEN_TMP"
+  fi
+  if [[ -n "$VERIFY_TMP" ]]; then
+    rm -rf "$VERIFY_TMP"
+  fi
+  return 0
+}
+trap cleanup EXIT
 
 find_openssl() {
   local c
@@ -293,7 +304,8 @@ cmd_verify() {
   find_openssl
   if [[ -n "$tag" ]]; then
     # Download as a server would: anonymous HTTPS from the public repository.
-    dir="$(mktemp -d)"
+    VERIFY_TMP="$(mktemp -d)"
+    dir="$VERIFY_TMP"
     local f
     for f in "${RELEASE_FILES[@]}" SHA256SUMS SHA256SUMS.sig; do
       curl -fsSL --proto '=https' -o "${dir}/${f}" "https://github.com/${repo}/releases/download/${tag}/${f}" ||
@@ -359,7 +371,7 @@ EOF
   local files=()
   local f
   for f in "${RELEASE_FILES[@]}" SHA256SUMS SHA256SUMS.sig; do files+=("${dir}/${f}"); done
-  local cmd=(gh release create "$tag" "${files[@]}" --repo "$repo" --title "clowder-server ${version}" --notes-file "$notes" --latest)
+  local cmd=(gh release create "$tag" "${files[@]}" --repo "$repo" --title "clowder-server ${version}" --notes-file "$notes" --latest=false)
   if [[ "$dry" == 1 ]]; then
     info "Без --dry-run выполню:"
     printf ' %q' "${cmd[@]}"

@@ -506,3 +506,75 @@ test('RD-1: rotation_needed from bridge maps to TeamSyncSkippedError(serverRotat
     (error: unknown) => error instanceof TeamSyncSkippedError && error.reason === 'serverRotationNeeded',
   );
 });
+
+test('P0 #2: ServerProjectManager enforces syncCategories and never deletes disabled categories remotely', async () => {
+  const server = new FakeServer();
+  server.write('hosts', 'h-1', host('h-1', { label: 'v1', sftpBookmarks: [{ id: 'bm-srv', path: '/srv/app', label: 'App' }] }));
+  server.write('snippets', 'sn-1', { id: 'sn-1', label: 'Deploy', command: 'echo hi', package: 'P2' });
+  server.write('paths', 'paths', {
+    teamGroupPath: 'P2',
+    customGroups: [],
+    snippetPackages: ['P2'],
+    notes: [{ id: 'n-srv', title: 'Server Note', content: 'keep me', group: 'P2', createdAt: 1, updatedAt: 2 }],
+    noteGroups: ['P2'],
+  });
+
+  const disk = { mirror: null as ServerMirror | null };
+  const space = {
+    project: { id: LOCAL_ID, uid: SPACE, groupPath: 'P2', members: { keys: [], identities: [], proxyProfiles: [] } },
+    projects: [] as unknown[],
+    membersWritable: true,
+  };
+  space.projects = [space.project];
+  const manager = new ServerProjectManager({
+    channel,
+    transport: server.transport(),
+    store: {
+      read: async () => (disk.mirror ? structuredClone(disk.mirror) : null),
+      write: async (mirror) => {
+        disk.mirror = structuredClone(mirror);
+      },
+    },
+    readRole: () => 'editor',
+    noteRole: () => {},
+    readGroupPath: () => 'P2',
+    readSpace: () => space as never,
+    readSyncCategories: () => ({
+      hosts: true,
+      credentials: false,
+      snippets: false,
+      notes: false,
+      portForwarding: true,
+      knownHosts: false,
+      sftpBookmarks: false,
+      aiRules: false,
+    }),
+    keepConflicts: async () => {},
+    noteProblem: () => {},
+    now: () => 1_000,
+  });
+
+  const inspected = await look(manager);
+  assert.deepEqual(inspected.payload?.snippets, [], 'disabled snippets excluded from pulled view');
+  assert.equal(inspected.payload?.notes, undefined, 'disabled notes excluded from pulled view');
+  await manager.commitRemoteInspection();
+
+  // Push host update + portForwarding rule while snippets/notes/sftpBookmarks are disabled
+  const pushRes = await manager.syncAllProviders(slice([host('h-1', { label: 'v2' })], {
+    portForwardingRules: [{ id: 'pf-1', label: 'DB', type: 'local', localPort: 15432, bindAddress: '127.0.0.1', hostId: 'h-1', status: 'inactive', createdAt: 1 }],
+  }));
+  assert.equal(pushRes.get(SERVER_ROUND_PROVIDER)?.success, true);
+  assert.equal(server.items.get('snippets:sn-1')?.deleted, false, 'server snippet NOT deleted when snippets disabled');
+  assert.deepEqual((server.items.get('hosts:h-1')?.data as { sftpBookmarks?: unknown }).sftpBookmarks, [{ id: 'bm-srv', path: '/srv/app', label: 'App' }]);
+  const pathsData = server.items.get('paths:paths')?.data as { snippetPackages?: string[]; notes?: Array<{ id: string }>; portForwardingRules?: Array<{ id: string }> };
+  assert.deepEqual(pathsData.snippetPackages, ['P2']);
+  assert.deepEqual(pathsData.notes?.map((n) => n.id), ['n-srv']);
+  assert.deepEqual(pathsData.portForwardingRules?.map((r) => r.id), ['pf-1']);
+
+  // sendKeptFields refuses disabled category
+  const outcome = await manager.sendKeptFields(
+    { collection: 'snippets', key: 'sn-1', fields: ['command'], local: { command: 'x' }, remote: { command: 'echo hi' } },
+    { current: { id: 'sn-1', label: 'Deploy', command: 'echo hi', package: 'P2' } },
+  );
+  assert.equal(outcome, 'refused');
+});

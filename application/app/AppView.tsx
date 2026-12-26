@@ -25,6 +25,7 @@ import { AppHostTreeLayer } from './AppHostTreeLayer';
 import { AppHostEditorLayer } from './AppHostEditorLayer';
 import { AppPluginKeybindingHost } from './AppPluginKeybindingHost';
 import { InWindowSettingsLayer } from './InWindowSettingsLayer';
+import { useInWindowSettingsOpen } from '../state/inWindowSettingsStore';
 import { shouldOpenHostEditOnWorkSurface } from './workTabSurface';
 import { useConnectionLogsStore } from '../state/connectionLogsStore';
 import {
@@ -136,6 +137,26 @@ function RenameDraftDialog({
   );
 }
 
+
+/**
+ * Marks underlying tab surfaces (Vault, SFTP, Terminals, Workspaces, Editors,
+ * Logs, Plugin host) inert and aria-hidden while In-Window Settings covers
+ * them so hidden xterm/Monaco/SFTP controls cannot receive focus or Tab order.
+ * Subscribing locally keeps AppViewInner from re-rendering on Settings toggle.
+ */
+function AppUnderlyingTabSurfaces({ children }: { children: React.ReactNode }) {
+  const isInWindowSettingsOpen = useInWindowSettingsOpen();
+  return (
+    <div
+      className={isInWindowSettingsOpen ? 'absolute inset-0 pointer-events-none' : 'absolute inset-0'}
+      inert={isInWindowSettingsOpen ? true : undefined}
+      aria-hidden={isInWindowSettingsOpen || undefined}
+      data-in-window-settings-background={isInWindowSettingsOpen ? 'inert' : 'active'}
+    >
+      {children}
+    </div>
+  );
+}
 
 /**
  * Applies app theme CSS vars to the vault surface. Subscribing here (instead of
@@ -541,6 +562,7 @@ function AppViewInner({ domains }: AppViewProps) {
       />
 
       <div className="flex-1 relative min-h-0">
+        <AppUnderlyingTabSurfaces>
         <AppHostTreeLayer
           enabled={showHostTreeSidebar}
           hosts={hosts}
@@ -803,6 +825,7 @@ function AppViewInner({ domains }: AppViewProps) {
           sessions={sessions}
           workspaces={workspaces}
         />
+        </AppUnderlyingTabSurfaces>
 
         <InWindowSettingsLayer />
       </div>
@@ -882,6 +905,7 @@ function AppViewInner({ domains }: AppViewProps) {
       )}
 
       {isQuickSwitcherOpen && (
+        <div data-quick-switcher-open="true">
         <LazyLoadBoundary name="Quick switcher" resetKey={quickSearch}>
           <Suspense fallback={null}>
             <LazyQuickSwitcher
@@ -925,6 +949,7 @@ function AppViewInner({ domains }: AppViewProps) {
             />
           </Suspense>
         </LazyLoadBoundary>
+        </div>
       )}
 
       <RenameDraftDialog

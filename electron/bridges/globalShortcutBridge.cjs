@@ -322,7 +322,12 @@ function bringMainWindowToForeground(win) {
 }
 
 function openMainWindow() {
-  bringMainWindowToForeground(getMainWindow());
+  const existing = getMainWindow();
+  if (existing) {
+    bringMainWindowToForeground(existing);
+    return existing;
+  }
+  return openMainWindowReady();
 }
 
 function getTrackedMainWindow() {
@@ -889,16 +894,12 @@ function createTray() {
     // Single-window mode: tray clicks always show/focus the main Clowder window
     // instead of spawning a separate floating tray popup window.
     if (process.platform === "win32") {
-      tray.on("click", () => {
-        openMainWindow();
-      });
+      tray.on("click", () => openMainWindow());
       tray.on("right-click", () => {
         tray?.popUpContextMenu?.();
       });
     } else {
-      tray.on("click", () => {
-        openMainWindow();
-      });
+      tray.on("click", () => openMainWindow());
     }
 
     console.log("[GlobalShortcut] System tray created");
@@ -917,9 +918,7 @@ function buildTrayMenuTemplate() {
   // Open Main Window
   menuTemplate.push({
     label: "Open Main Window",
-    click: () => {
-      openMainWindow();
-    },
+    click: () => openMainWindow(),
   });
 
   menuTemplate.push({ type: "separator" });
@@ -941,10 +940,8 @@ function buildTrayMenuTemplate() {
       menuTemplate.push({
         label: `  ${session.hostLabel || session.label}  (${statusText})`,
         click: () => {
-          // AI silent sessions open a terminal popup from the renderer and must
-          // not be force-focused into a tab-less main-window surface.
           void sendToMainWindow("netcatty:tray:focusSession", session.id, {
-            focus: session.aiHidden !== true,
+            focus: true,
           });
         },
       });
@@ -990,7 +987,13 @@ function buildTrayMenuTemplate() {
             // (e.g. background lock after hide-to-tray). Still surface the
             // window so the user can authenticate.
             sendOrQueuePortForwardToggle(win, rule.id, !isStoppable);
+            return;
           }
+          return getOrCreateMainWindow().then(({ win: created }) => {
+            if (!created || created.isDestroyed?.()) return;
+            bringMainWindowToForeground(created);
+            sendOrQueuePortForwardToggle(created, rule.id, !isStoppable);
+          });
         },
       });
     }
@@ -1077,15 +1080,9 @@ function updateDockMenu() {
 function updateTrayMenu() {
   if (!tray) return;
   try {
-    if (process.platform === "linux") {
-      const { Menu } = electronModule;
-      const menu = Menu.buildFromTemplate(buildTrayMenuTemplate());
-      tray.setContextMenu(menu);
-    } else {
-      // Avoid showing a context menu on left-click; we toggle our custom panel instead.
-      // On macOS, right-click may still show a menu if one is set, so we don't set any.
-      tray.setContextMenu(null);
-    }
+    const { Menu } = electronModule;
+    const menu = Menu.buildFromTemplate(buildTrayMenuTemplate());
+    tray.setContextMenu(menu);
   } catch {
     // ignore
   }

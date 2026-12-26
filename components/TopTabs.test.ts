@@ -634,3 +634,18 @@ test("App shell retains presentation-stable sessions for domain memos", () => {
   assert.match(appSource, /sessions: sessionsForShell/);
   assert.match(appSource, /orphanSessions: orphanSessionsForShell/);
 });
+
+test("TopTabs updates gear tooltip when settings are open and closes settings on AI or Host Tree toggle", () => {
+  assert.match(
+    topTabsSource,
+    /<TooltipContent>\{isSettingsOpen \? t\('common\.close'\) : t\('topTabs\.openSettings'\)\}<\/TooltipContent>/,
+  );
+  assert.match(
+    topTabsSource,
+    /closeInWindowSettings\(\);\s*toggleHostTree\(\);/,
+  );
+  assert.match(
+    topTabsSource,
+    /closeInWindowSettings\(\);\s*window\.dispatchEvent\(new CustomEvent\('netcatty:toggle-ai-panel'\)\);/,
+  );
+});

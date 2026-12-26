@@ -53,9 +53,15 @@ import {
   type TombstonePlaintext,
 } from '../../../domain/githubRepoContract';
 import {
+  preserveHostSftpBookmarks,
+  stripHostSftpBookmarks,
+  type ProjectAIRules,
+} from '../../../domain/projectCategories';
+import {
   DEFAULT_NEW_PROJECT_SYNC_CATEGORIES,
   isSyncCategoryEnabled,
   normalizeProjectSyncCategories,
+  sanitizeProjectAiRules,
   type ProjectSyncCategories,
   type ProjectSyncCategoriesInput,
 } from '../../../domain/projectSyncScope';
@@ -382,7 +388,15 @@ export type ManageMembersAction =
 export type ManageMembersResult =
   | { action: 'list'; members: GitHubMemberView[] }
   | { action: 'add'; username: string; role: GitHubRole; clowderRole: ClowderRole; pending: boolean; inviteCode: string; keyVersion: number }
-  | { action: 'changeRole'; username: string; role: GitHubRole; clowderRole: ClowderRole }
+  | {
+    action: 'changeRole';
+    username: string;
+    role: GitHubRole;
+    clowderRole: ClowderRole;
+    newKeyVersion?: number;
+    keyPin?: string;
+    owners?: Array<{ githubLogin: string; signPub: string }>;
+  }
   | {
     action: 'remove';
     username: string;
@@ -391,6 +405,15 @@ export type ManageMembersResult =
     reencryptedItemsCount: number;
     secretsToChange: GitHubCompromisedSecretHint[];
   };
+
+export interface GitHubProjectRotationResult {
+  newKeyVersion: number;
+  previousKeyVersion: number;
+  keyPin: string;
+  reencryptedItemsCount: number;
+  secretsToChange: GitHubCompromisedSecretHint[];
+  owners: Array<{ githubLogin: string; signPub: string }>;
+}
 
 export interface GitHubHistoryEntry {
   sha: string;
@@ -579,6 +602,18 @@ export class GitHubRepoManager {
     }
   }
 
+  clearProjectMemoryState(projectId: string): void {
+    this.states.delete(projectId);
+    this.conflictStores.delete(projectId);
+    this.projectLocks.delete(projectId);
+    const prefix = `${projectId}::`;
+    for (const key of [...this.cacheStores.keys()]) {
+      if (key.startsWith(prefix)) {
+        this.cacheStores.delete(key);
+      }
+    }
+  }
+
   private async requireAuthenticatedAccount(): Promise<{ login: string; displayName?: string }> {
     const auth = await this.adapter.getAuthStatus();
     if (!auth.authenticated || !auth.account?.login) {
@@ -665,7 +700,9 @@ export class GitHubRepoManager {
 
     // 3. Write `.clowder/meta.enc`, `.clowder/members.json`, and initial owner key wrap
     const createdAt = this.now();
-    const ownerSignPub = keyInit.memberRecord?.signPub ?? '';
+    const ownerSignPub = keyInit.memberRecord?.signPub
+      || (await this.adapter.getDevicePublicKeys().catch(() => null))?.signPub
+      || '';
     const meta: MetaPayload = {
       v: GITHUB_CRYPTO_VERSION,
       projectId,
@@ -922,6 +959,9 @@ export class GitHubRepoManager {
         ...(keyInit.memberRecord?.signPub ? { signerSignPub: keyInit.memberRecord.signPub } : {}),
       });
       const ts = this.now();
+      const personalOwnerSignPub = keyInit.memberRecord?.signPub
+        || (await this.adapter.getDevicePublicKeys().catch(() => null))?.signPub
+        || '';
       const newMeta: MetaPayload = {
         v: GITHUB_CRYPTO_VERSION,
         projectId: personalProjectId,
@@ -929,7 +969,7 @@ export class GitHubRepoManager {
         projectName: 'Personal Vault',
         keyVersion,
         syncCategories,
-        owners: [{ githubLogin: account.login, signPub: keyInit.memberRecord?.signPub ?? '' }],
+        owners: [{ githubLogin: account.login, signPub: personalOwnerSignPub }],
         createdAt: ts,
         updatedAt: ts,
         updatedBy: account.login,
@@ -940,6 +980,19 @@ export class GitHubRepoManager {
         updatedAt: ts,
         message: 'clowder: initialize personal vault',
       });
+      if (keyInit.memberRecord) {
+        const membersFile: GitHubMembersFile = {
+          v: GITHUB_CRYPTO_VERSION,
+          projectId: personalProjectId,
+          keyVersion,
+          updatedAt: ts,
+          updatedBy: account.login,
+          members: [keyInit.memberRecord],
+        };
+        await this.adapter.writeMembersFile(target, membersFile, {
+          message: `clowder: add personal vault owner ${account.login}`,
+        });
+      }
       if (keyInit.keyWrap) {
         await this.adapter.writeKeyWrap(target, account.login, keyInit.keyWrap, {
           message: 'clowder: store personal vault key wrap',
@@ -1022,6 +1075,7 @@ export class GitHubRepoManager {
 
       try {
         let currentRole = project.role;
+        const deviceKeys = await this.adapter.getDevicePublicKeys().catch(() => null);
         const result = await runGitHubRepoSyncRound({
           adapter: this.adapter,
           target,
@@ -1033,6 +1087,7 @@ export class GitHubRepoManager {
           actorLogin: project.githubLogin,
           projectName: project.name,
           spaceId: project.uid,
+          ...(deviceKeys?.signPub ? { ownerSignPub: deviceKeys.signPub } : {}),
           explicitRemovals: options.explicitRemovals,
           localModifiedAt: options.localModifiedAt,
           overrideShrink: options.overrideShrink,
@@ -1111,10 +1166,29 @@ export class GitHubRepoManager {
     const target = targetOfProject(project);
 
     if (action.type === 'list') {
-      const [{ collaborators, pendingInvitations }, membersRes] = await Promise.all([
-        this.adapter.listCollaborators(target),
+      const [collabResult, membersRes] = await Promise.all([
+        this.adapter.listCollaborators(target).catch((err) => {
+          if (isGitHubRepoClientError(err) && (err.code === 'forbidden' || err.status === 403)) {
+            return null;
+          }
+          throw err;
+        }),
         this.adapter.readMembersFile(target),
       ]);
+      if (!collabResult) {
+        const fallbackMembers: GitHubMemberView[] = (membersRes?.file.members ?? []).map((rec) => ({
+          login: rec.githubLogin,
+          role: rec.role,
+          clowderRole: githubRoleToClowderRole(rec.role),
+          pending: false,
+          ...(rec.addedAt ? { addedAt: rec.addedAt } : {}),
+          ...(rec.boxPub ? { boxPub: rec.boxPub } : {}),
+          ...(rec.signPub ? { signPub: rec.signPub } : {}),
+          ...(rec.fingerprint ? { fingerprint: rec.fingerprint } : {}),
+        }));
+        return { action: 'list', members: fallbackMembers };
+      }
+      const { collaborators, pendingInvitations } = collabResult;
       const byFile = new Map(
         (membersRes?.file.members ?? []).map((m) => [normalizeGitHubLogin(m.githubLogin), m]),
       );
@@ -1178,7 +1252,32 @@ export class GitHubRepoManager {
         if (targetCol?.role === 'admin' && action.role !== 'admin' && activeAdmins.length <= 1) {
           throw new GitHubRepoClientError('last_owner', 'Cannot demote the last project owner');
         }
+        const adminMembershipChanged =
+          (targetCol?.role === 'admin' && action.role !== 'admin')
+          || (targetCol?.role !== 'admin' && action.role === 'admin');
         await this.adapter.setCollaboratorRole(target, action.username, action.role);
+        const updatedCollaborators = collaborators.map((c) =>
+          normalizeGitHubLogin(c.login) === normalizedTarget ? { ...c, role: action.role } : c,
+        );
+
+        if (adminMembershipChanged) {
+          const rotated = await this.rotateProjectKeyLocked(project, target, {
+            collaborators: updatedCollaborators,
+            roleUpdates: new Map([[normalizedTarget, action.role]]),
+            reasonMessage: `clowder: rotate project key and update owners after changing ${action.username} to ${action.role}`,
+            membersCommitMessage: `clowder: update role for ${action.username} to ${action.role}`,
+          });
+          return {
+            action: 'changeRole',
+            username: action.username,
+            role: action.role,
+            clowderRole: githubRoleToClowderRole(action.role),
+            newKeyVersion: rotated.newKeyVersion,
+            keyPin: rotated.keyPin,
+            owners: rotated.owners,
+          };
+        }
+
         const existingMembers = await this.adapter.readMembersFile(target);
         if (existingMembers) {
           const updated = existingMembers.file.members.map((m) =>
@@ -1211,144 +1310,242 @@ export class GitHubRepoManager {
       // 1. Immediately revoke GitHub repo access
       await this.adapter.removeCollaborator(target, action.username);
 
-      // 2. Inspect full `.clowder/` tree (we MUST re-encrypt ALL active items across ALL categories!)
-      const tree = await this.adapter.getClowderTree(target);
-      const cacheStore = this.cacheStoreFor(target);
-      const cache = (await cacheStore.read()) ?? emptyGitHubRepoSyncCache(target);
+      try {
+        const rotated = await this.rotateProjectKeyLocked(project, target, {
+          collaborators,
+          removedUsername: action.username,
+          reasonMessage: `clowder: rotate project key after removing ${action.username}`,
+          membersCommitMessage: `clowder: remove member ${action.username}`,
+        });
+        return {
+          action: 'remove',
+          username: action.username,
+          newKeyVersion: rotated.newKeyVersion,
+          keyPin: rotated.keyPin,
+          reencryptedItemsCount: rotated.reencryptedItemsCount,
+          secretsToChange: rotated.secretsToChange,
+        };
+      } catch (err) {
+        if (err && typeof err === 'object') {
+          (err as { collaboratorRemoved?: boolean }).collaboratorRemoved = true;
+        }
+        throw err;
+      }
+    });
+  }
 
+  /**
+   * Perform a full E2E project key rotation (generate vN+1, upload wraps,
+   * re-encrypt items/tombstones/meta, update members.json, and commit the vN+1 pin).
+   * Used for retry after partial removal rotation failure as well as owner changes.
+   */
+  async rotateProjectKey(
+    project: GitHubProjectRecord,
+    opts?: { removedUsername?: string },
+  ): Promise<GitHubProjectRotationResult> {
+    if (project.isPersonal) {
+      throw new GitHubRepoClientError('forbidden_role', 'Key rotation is only available for team projects');
+    }
+    const target = targetOfProject(project);
+    const repoInfo = await this.adapter.getRepoInfo(target.owner, target.repo);
+    if (!canGitHubRoleManageMembers(repoInfo.role)) {
+      throw new GitHubRepoClientError('forbidden_role', 'Only project owners (GitHub repo admins) can rotate project keys');
+    }
+    return this.withProjectLock(target.projectId, async () => {
+      const { collaborators } = await this.adapter.listCollaborators(target);
+      return this.rotateProjectKeyLocked(project, target, {
+        collaborators,
+        removedUsername: opts?.removedUsername,
+        reasonMessage: opts?.removedUsername
+          ? `clowder: rotate project key after removing ${opts.removedUsername}`
+          : 'clowder: rotate project key',
+        membersCommitMessage: opts?.removedUsername
+          ? `clowder: remove member ${opts.removedUsername}`
+          : 'clowder: rotate project key members',
+      });
+    });
+  }
+
+  private async rotateProjectKeyLocked(
+    project: GitHubProjectRecord,
+    target: GitHubRepoTarget,
+    opts: {
+      collaborators: ReadonlyArray<{ login: string; role: GitHubRole }>;
+      removedUsername?: string;
+      roleUpdates?: ReadonlyMap<string, GitHubRole>;
+      reasonMessage: string;
+      membersCommitMessage: string;
+    },
+  ): Promise<GitHubProjectRotationResult> {
+    const normalizedRemoved = opts.removedUsername ? normalizeGitHubLogin(opts.removedUsername) : '';
+    const normalizedActor = normalizeGitHubLogin(project.githubLogin);
+
+    // 1. Inspect full `.clowder/` tree (we MUST re-encrypt ALL active items across ALL categories!)
+    const tree = await this.adapter.getClowderTree(target);
+    const cacheStore = this.cacheStoreFor(target);
+    const cache = (await cacheStore.read()) ?? emptyGitHubRepoSyncCache(target);
+
+    if (normalizedRemoved && opts.removedUsername) {
       const removedWrapEntry = tree.keyWraps.get(normalizedRemoved);
       if (removedWrapEntry) {
         try {
-          await this.adapter.deleteKeyWrap(target, action.username, removedWrapEntry.sha);
+          await this.adapter.deleteKeyWrap(target, opts.removedUsername, removedWrapEntry.sha);
         } catch (err) {
           if (!isGitHubRepoClientError(err) || err.code !== 'not_found') throw err;
         }
       }
+    }
 
-      // 3. Collect ALL live active items (decrypting uncached blobs BEFORE key rotation!)
-      const activeItems: Array<{
-        itemId: string;
-        sha: string;
-        revision: number;
-        plaintext: ItemPlaintext;
-      }> = [];
+    // 2. Collect ALL live active items (decrypting uncached blobs BEFORE key rotation!)
+    const activeItems: Array<{
+      itemId: string;
+      sha: string;
+      revision: number;
+      plaintext: ItemPlaintext;
+    }> = [];
 
-      for (const [itemId, blob] of tree.items) {
-        const cached = cache.remoteItems[itemId];
-        if (cached && cached.blobSha === blob.sha) {
-          activeItems.push({
-            itemId,
-            sha: blob.sha,
-            revision: cached.revision,
-            plaintext: {
-              v: GITHUB_CRYPTO_VERSION,
-              kind: cached.kind,
-              entityId: cached.entityId,
-              category: cached.category,
-              data: cached.data,
-              updatedBy: cached.updatedBy,
-              updatedAt: cached.updatedAt,
-            },
-          });
-        } else {
-          const fetched = await this.adapter.readEncryptedItem(target, itemId);
-          if (!fetched) continue;
-          activeItems.push({
-            itemId,
-            sha: fetched.sha,
-            revision: fetched.envelope.revision,
-            plaintext: fetched.plaintext,
-          });
-        }
-      }
-
-      const activeTombstones: Array<{
-        itemId: string;
-        sha: string;
-        revision: number;
-        plaintext: TombstonePlaintext;
-      }> = [];
-      for (const [itemId, tombBlob] of tree.tombstones) {
-        const cachedTomb = cache.remoteTombstones[itemId];
-        if (cachedTomb && cachedTomb.blobSha === tombBlob.sha) {
-          activeTombstones.push({
-            itemId,
-            sha: tombBlob.sha,
-            revision: cachedTomb.deletedRevision,
-            plaintext: {
-              v: GITHUB_CRYPTO_VERSION,
-              kind: cachedTomb.kind,
-              entityId: cachedTomb.entityId,
-              category: cachedTomb.category,
-              deletedBy: cachedTomb.deletedBy,
-              deletedAt: cachedTomb.deletedAt,
-              ...(cachedTomb.deletedHash ? { deletedHash: cachedTomb.deletedHash } : {}),
-            },
-          });
-        } else {
-          const fetchedTomb = await this.adapter.readEncryptedTombstone(target, itemId);
-          if (!fetchedTomb) continue;
-          activeTombstones.push({
-            itemId,
-            sha: fetchedTomb.sha,
-            revision: fetchedTomb.envelope.revision,
-            plaintext: fetchedTomb.plaintext,
-          });
-        }
-      }
-
-      // 4. Build remaining recipients list (STRICTLY excluding removed member!)
-      const membersRes = await this.adapter.readMembersFile(target);
-      const membersByLogin = new Map(
-        (membersRes?.file.members ?? []).map((m) => [normalizeGitHubLogin(m.githubLogin), m]),
-      );
-
-      const recipients = collaborators
-        .filter((c) => normalizeGitHubLogin(c.login) !== normalizedRemoved)
-        .map((c) => {
-          const rec = membersByLogin.get(normalizeGitHubLogin(c.login));
-          return {
-            githubLogin: c.login,
-            boxPub: rec?.boxPub ?? '',
-            signPub: rec?.signPub ?? '',
-            role: c.role,
-          };
+    for (const [itemId, blob] of tree.items) {
+      const cached = cache.remoteItems[itemId];
+      if (cached && cached.blobSha === blob.sha) {
+        activeItems.push({
+          itemId,
+          sha: blob.sha,
+          revision: cached.revision,
+          plaintext: {
+            v: GITHUB_CRYPTO_VERSION,
+            kind: cached.kind,
+            entityId: cached.entityId,
+            category: cached.category,
+            data: cached.data,
+            updatedBy: cached.updatedBy,
+            updatedAt: cached.updatedAt,
+          },
         });
+      } else {
+        const fetched = await this.adapter.readEncryptedItem(target, itemId);
+        if (!fetched) continue;
+        activeItems.push({
+          itemId,
+          sha: fetched.sha,
+          revision: fetched.envelope.revision,
+          plaintext: fetched.plaintext,
+        });
+      }
+    }
 
-      // 5. Rotate project key in main-process crypto engine (vN -> vN+1)
-      const rotated = await this.adapter.rotateProjectKey({
-        target,
-        recipients,
-        removedLogin: action.username,
+    const activeTombstones: Array<{
+      itemId: string;
+      sha: string;
+      revision: number;
+      plaintext: TombstonePlaintext;
+    }> = [];
+    for (const [itemId, tombBlob] of tree.tombstones) {
+      const cachedTomb = cache.remoteTombstones[itemId];
+      if (cachedTomb && cachedTomb.blobSha === tombBlob.sha) {
+        activeTombstones.push({
+          itemId,
+          sha: tombBlob.sha,
+          revision: cachedTomb.deletedRevision,
+          plaintext: {
+            v: GITHUB_CRYPTO_VERSION,
+            kind: cachedTomb.kind,
+            entityId: cachedTomb.entityId,
+            category: cachedTomb.category,
+            deletedBy: cachedTomb.deletedBy,
+            deletedAt: cachedTomb.deletedAt,
+            ...(cachedTomb.deletedHash ? { deletedHash: cachedTomb.deletedHash } : {}),
+          },
+        });
+      } else {
+        const fetchedTomb = await this.adapter.readEncryptedTombstone(target, itemId);
+        if (!fetchedTomb) continue;
+        activeTombstones.push({
+          itemId,
+          sha: fetchedTomb.sha,
+          revision: fetchedTomb.envelope.revision,
+          plaintext: fetchedTomb.plaintext,
+        });
+      }
+    }
+
+    // 3. Build remaining recipients list (STRICTLY excluding removed member!)
+    const membersRes = await this.adapter.readMembersFile(target);
+    const membersByLogin = new Map(
+      (membersRes?.file.members ?? []).map((m) => [normalizeGitHubLogin(m.githubLogin), m]),
+    );
+    const actorDeviceKeys = await this.adapter.getDevicePublicKeys().catch(() => null);
+
+    const recipients = opts.collaborators
+      .filter((c) => !normalizedRemoved || normalizeGitHubLogin(c.login) !== normalizedRemoved)
+      .map((c) => {
+        const normLogin = normalizeGitHubLogin(c.login);
+        const rec = membersByLogin.get(normLogin);
+        const isActor = normLogin === normalizedActor;
+        return {
+          githubLogin: c.login,
+          boxPub: rec?.boxPub || (isActor ? actorDeviceKeys?.boxPub ?? '' : ''),
+          signPub: rec?.signPub || (isActor ? actorDeviceKeys?.signPub ?? '' : ''),
+          role: opts.roleUpdates?.get(normLogin) ?? c.role,
+        };
       });
 
-      // 6. Upload key wraps ONLY for remaining members
-      for (const [wrapLogin, wrapEnvelope] of Object.entries(rotated.keyWraps)) {
-        if (normalizeGitHubLogin(wrapLogin) === normalizedRemoved) continue;
-        const existingWrapSha = tree.keyWraps.get(normalizeGitHubLogin(wrapLogin))?.sha;
-        await this.adapter.writeKeyWrap(target, wrapLogin, wrapEnvelope, {
-          ...(existingWrapSha ? { sha: existingWrapSha } : {}),
-          message: `clowder: rotate key wrap kv${rotated.keyVersion} for ${wrapLogin}`,
-        });
-      }
+    // 4. Stage project key rotation in main-process crypto engine (vN -> vN+1; pin stays at vN until commit!)
+    const rotated = await this.adapter.rotateProjectKey({
+      target,
+      recipients,
+      ...(opts.removedUsername ? { removedLogin: opts.removedUsername } : {}),
+    });
 
-      // 7. Re-encrypt ALL active items under rotated.keyVersion (resilient to concurrent 409)
-      let lastCommitSha = cache.commitSha;
-      let reencryptedCount = 0;
-      const rotatedAt = this.now();
+    // 5. Upload key wraps ONLY for remaining members
+    for (const [wrapLogin, wrapEnvelope] of Object.entries(rotated.keyWraps)) {
+      if (normalizedRemoved && normalizeGitHubLogin(wrapLogin) === normalizedRemoved) continue;
+      const existingWrapSha = tree.keyWraps.get(normalizeGitHubLogin(wrapLogin))?.sha;
+      await this.adapter.writeKeyWrap(target, wrapLogin, wrapEnvelope, {
+        ...(existingWrapSha ? { sha: existingWrapSha } : {}),
+        message: `clowder: rotate key wrap kv${rotated.keyVersion} for ${wrapLogin}`,
+      });
+    }
 
-      for (const item of activeItems) {
-        let targetRev = item.revision + 1;
-        let targetSha = item.sha;
-        let targetPlaintext: ItemPlaintext = {
-          ...item.plaintext,
+    // 6. Re-encrypt ALL active items under rotated.keyVersion (resilient to concurrent 409)
+    let lastCommitSha = cache.commitSha;
+    let reencryptedCount = 0;
+    const rotatedAt = this.now();
+
+    for (const item of activeItems) {
+      let targetRev = item.revision + 1;
+      let targetSha = item.sha;
+      let targetPlaintext: ItemPlaintext = {
+        ...item.plaintext,
+        updatedBy: project.githubLogin,
+        updatedAt: rotatedAt,
+      };
+      let putSha: string;
+
+      try {
+        const putRes = await this.adapter.writeEncryptedItem(target, {
+          itemId: item.itemId,
+          revision: targetRev,
+          keyVersion: rotated.keyVersion,
+          plaintext: targetPlaintext,
           updatedBy: project.githubLogin,
           updatedAt: rotatedAt,
-        };
-        let putSha: string;
-
-        try {
-          const putRes = await this.adapter.writeEncryptedItem(target, {
+          sha: targetSha,
+          message: `clowder: re-encrypt ${item.itemId} for kv${rotated.keyVersion}`,
+        });
+        putSha = putRes.sha;
+        lastCommitSha = putRes.commitSha;
+      } catch (err) {
+        if (isGitHubRepoClientError(err) && err.code === 'conflict') {
+          const fresh = await this.adapter.readEncryptedItem(target, item.itemId);
+          if (!fresh) continue;
+          targetRev = fresh.envelope.revision + 1;
+          targetSha = fresh.sha;
+          targetPlaintext = {
+            ...fresh.plaintext,
+            updatedBy: project.githubLogin,
+            updatedAt: rotatedAt,
+          };
+          const retryRes = await this.adapter.writeEncryptedItem(target, {
             itemId: item.itemId,
             revision: targetRev,
             keyVersion: rotated.keyVersion,
@@ -1356,171 +1553,175 @@ export class GitHubRepoManager {
             updatedBy: project.githubLogin,
             updatedAt: rotatedAt,
             sha: targetSha,
-            message: `clowder: re-encrypt ${item.itemId} for kv${rotated.keyVersion}`,
+            message: `clowder: re-encrypt ${item.itemId} for kv${rotated.keyVersion} (retry)`,
           });
-          putSha = putRes.sha;
-          lastCommitSha = putRes.commitSha;
-        } catch (err) {
-          if (isGitHubRepoClientError(err) && err.code === 'conflict') {
-            const fresh = await this.adapter.readEncryptedItem(target, item.itemId);
-            if (!fresh) continue;
-            targetRev = fresh.envelope.revision + 1;
-            targetSha = fresh.sha;
-            targetPlaintext = {
-              ...fresh.plaintext,
-              updatedBy: project.githubLogin,
-              updatedAt: rotatedAt,
-            };
-            const retryRes = await this.adapter.writeEncryptedItem(target, {
-              itemId: item.itemId,
-              revision: targetRev,
-              keyVersion: rotated.keyVersion,
-              plaintext: targetPlaintext,
-              updatedBy: project.githubLogin,
-              updatedAt: rotatedAt,
-              sha: targetSha,
-              message: `clowder: re-encrypt ${item.itemId} for kv${rotated.keyVersion} (retry)`,
-            });
-            putSha = retryRes.sha;
-            lastCommitSha = retryRes.commitSha;
-          } else {
-            throw err;
-          }
+          putSha = retryRes.sha;
+          lastCommitSha = retryRes.commitSha;
+        } else {
+          throw err;
         }
+      }
 
-        reencryptedCount += 1;
-        cache.remoteItems[item.itemId] = {
-          itemId: item.itemId,
-          kind: targetPlaintext.kind,
-          entityId: targetPlaintext.entityId,
-          category: targetPlaintext.category,
-          blobSha: putSha,
+      reencryptedCount += 1;
+      cache.remoteItems[item.itemId] = {
+        itemId: item.itemId,
+        kind: targetPlaintext.kind,
+        entityId: targetPlaintext.entityId,
+        category: targetPlaintext.category,
+        blobSha: putSha,
+        revision: targetRev,
+        keyVersion: rotated.keyVersion,
+        updatedAt: rotatedAt,
+        updatedBy: project.githubLogin,
+        data: targetPlaintext.data,
+      };
+      if (cache.agreedItems[item.itemId]) {
+        cache.agreedItems[item.itemId] = {
+          ...cache.agreedItems[item.itemId],
           revision: targetRev,
-          keyVersion: rotated.keyVersion,
           updatedAt: rotatedAt,
-          updatedBy: project.githubLogin,
           data: targetPlaintext.data,
         };
-        if (cache.agreedItems[item.itemId]) {
-          cache.agreedItems[item.itemId] = {
-            ...cache.agreedItems[item.itemId],
-            revision: targetRev,
-            updatedAt: rotatedAt,
-            data: targetPlaintext.data,
-          };
-        }
       }
+    }
 
-      // 8. Re-encrypt active tombstones under rotated.keyVersion
-      for (const tomb of activeTombstones) {
-        const putTomb = await this.adapter.writeEncryptedTombstone(target, {
-          itemId: tomb.itemId,
-          revision: tomb.revision,
-          keyVersion: rotated.keyVersion,
-          plaintext: tomb.plaintext,
-          deletedBy: tomb.plaintext.deletedBy,
-          deletedAt: tomb.plaintext.deletedAt,
-          sha: tomb.sha,
-          message: `clowder: re-encrypt tombstone ${tomb.itemId} for kv${rotated.keyVersion}`,
-        });
-        lastCommitSha = putTomb.commitSha;
-        cache.remoteTombstones[tomb.itemId] = {
-          itemId: tomb.itemId,
-          kind: tomb.plaintext.kind,
-          entityId: tomb.plaintext.entityId,
-          category: tomb.plaintext.category,
-          blobSha: putTomb.sha,
-          deletedRevision: tomb.revision,
-          deletedAt: tomb.plaintext.deletedAt,
-          deletedBy: tomb.plaintext.deletedBy,
-          ...(tomb.plaintext.deletedHash ? { deletedHash: tomb.plaintext.deletedHash } : {}),
-        };
-      }
+    // 7. Re-encrypt active tombstones under rotated.keyVersion
+    for (const tomb of activeTombstones) {
+      const putTomb = await this.adapter.writeEncryptedTombstone(target, {
+        itemId: tomb.itemId,
+        revision: tomb.revision,
+        keyVersion: rotated.keyVersion,
+        plaintext: tomb.plaintext,
+        deletedBy: tomb.plaintext.deletedBy,
+        deletedAt: tomb.plaintext.deletedAt,
+        sha: tomb.sha,
+        message: `clowder: re-encrypt tombstone ${tomb.itemId} for kv${rotated.keyVersion}`,
+      });
+      lastCommitSha = putTomb.commitSha;
+      cache.remoteTombstones[tomb.itemId] = {
+        itemId: tomb.itemId,
+        kind: tomb.plaintext.kind,
+        entityId: tomb.plaintext.entityId,
+        category: tomb.plaintext.category,
+        blobSha: putTomb.sha,
+        deletedRevision: tomb.revision,
+        deletedAt: tomb.plaintext.deletedAt,
+        deletedBy: tomb.plaintext.deletedBy,
+        ...(tomb.plaintext.deletedHash ? { deletedHash: tomb.plaintext.deletedHash } : {}),
+      };
+    }
 
-      // 9. Build "change these secrets" checklist (names/kinds/ids only — NEVER plaintext secrets!)
-      const secretsToChange: GitHubCompromisedSecretHint[] = activeItems
+    // 8. Build "change these secrets" checklist (names/kinds/ids only — NEVER plaintext secrets!)
+    const secretsToChange: GitHubCompromisedSecretHint[] = opts.removedUsername
+      ? activeItems
         .filter((item) => isSecretBearingItem(item.plaintext.kind, item.plaintext.data))
         .map((item) => ({
           kind: item.plaintext.kind,
           id: item.plaintext.entityId,
           label: secretItemLabel(item.plaintext.data, item.plaintext.entityId),
-          removedMember: action.username,
+          removedMember: opts.removedUsername as string,
           rotatedAt,
           keyVersion: rotated.keyVersion,
-        }));
+        }))
+      : [];
 
-      const prevMeta = cache.meta ?? (await this.adapter.readMeta(target, { verifyPin: false }))?.meta;
-      const nextMeta: MetaPayload = {
-        v: GITHUB_CRYPTO_VERSION,
-        projectId: target.projectId,
-        spaceId: prevMeta?.spaceId ?? project.uid,
-        projectName: prevMeta?.projectName ?? project.name,
-        ...(prevMeta?.groupPath ? { groupPath: prevMeta.groupPath } : {}),
-        keyVersion: rotated.keyVersion,
-        syncCategories: prevMeta?.syncCategories ?? project.syncCategories,
-        owners: rotated.owners.length > 0 ? rotated.owners : (prevMeta?.owners ?? [{ githubLogin: project.githubLogin, signPub: '' }]),
-        ...(prevMeta?.memberBindings ? { memberBindings: prevMeta.memberBindings } : {}),
-        rotatedAt,
-        compromisedHints: [...(prevMeta?.compromisedHints ?? []), ...secretsToChange],
-        createdAt: prevMeta?.createdAt ?? project.createdAt,
-        updatedAt: rotatedAt,
-        updatedBy: project.githubLogin,
-        mode: 'team',
-      };
+    const prevMetaRes = cache.meta ? null : await this.adapter.readMeta(target, { verifyPin: false });
+    const prevMeta = cache.meta ?? prevMetaRes?.meta;
+    const nextMeta: MetaPayload = {
+      v: GITHUB_CRYPTO_VERSION,
+      projectId: target.projectId,
+      spaceId: prevMeta?.spaceId ?? project.uid,
+      projectName: prevMeta?.projectName ?? project.name,
+      ...(prevMeta?.groupPath ? { groupPath: prevMeta.groupPath } : {}),
+      keyVersion: rotated.keyVersion,
+      syncCategories: prevMeta?.syncCategories ?? project.syncCategories,
+      owners: rotated.owners.length > 0
+        ? rotated.owners
+        : (prevMeta?.owners ?? [{ githubLogin: project.githubLogin, signPub: actorDeviceKeys?.signPub ?? '' }]),
+      ...(prevMeta?.memberBindings ? { memberBindings: prevMeta.memberBindings } : {}),
+      rotatedAt,
+      compromisedHints: [...(prevMeta?.compromisedHints ?? []), ...secretsToChange],
+      createdAt: prevMeta?.createdAt ?? project.createdAt,
+      updatedAt: rotatedAt,
+      updatedBy: project.githubLogin,
+      mode: 'team',
+    };
 
-      const metaPut = await this.adapter.writeMeta(target, nextMeta, {
-        updatedBy: project.githubLogin,
-        updatedAt: rotatedAt,
-        ...(tree.meta?.sha ? { sha: tree.meta.sha } : {}),
-        message: `clowder: rotate project key to kv${rotated.keyVersion} after removing ${action.username}`,
-      });
-      lastCommitSha = metaPut.commitSha;
-
-      // 10. Update `.clowder/members.json` removing the member
-      const nextMembersFile: GitHubMembersFile = {
-        v: GITHUB_CRYPTO_VERSION,
-        projectId: target.projectId,
-        keyVersion: rotated.keyVersion,
-        updatedAt: rotatedAt,
-        updatedBy: project.githubLogin,
-        members: (membersRes?.file.members ?? [])
-          .filter((m) => normalizeGitHubLogin(m.githubLogin) !== normalizedRemoved)
-          .map((m) => ({ ...m, keyVersion: rotated.keyVersion })),
-      };
-      await this.adapter.writeMembersFile(target, nextMembersFile, {
-        ...(membersRes?.sha ? { sha: membersRes.sha } : {}),
-        message: `clowder: remove member ${action.username}`,
-      });
-
-      // 11. Verify pin for new keyVersion & update local sync cache
-      await this.adapter.assertPinValid({
-        projectId: target.projectId,
-        owner: target.owner,
-        repo: target.repo,
-        keyVersion: rotated.keyVersion,
-        keyPin: rotated.keyPin,
-        signerLogin: project.githubLogin,
-      });
-
-      cache.keyVersion = rotated.keyVersion;
-      cache.meta = nextMeta;
-      cache.metaSha = metaPut.sha;
-      cache.commitSha = lastCommitSha;
-      await cacheStore.write(cache);
-
-      this.updateState(target.projectId, {
-        keyVersion: rotated.keyVersion,
-      }, project.role, rotated.keyVersion);
-
-      return {
-        action: 'remove',
-        username: action.username,
-        newKeyVersion: rotated.keyVersion,
-        keyPin: rotated.keyPin,
-        reencryptedItemsCount: reencryptedCount,
-        secretsToChange,
-      };
+    const metaSha = tree.meta?.sha ?? prevMetaRes?.sha;
+    const metaPut = await this.adapter.writeMeta(target, nextMeta, {
+      updatedBy: project.githubLogin,
+      updatedAt: rotatedAt,
+      ...(metaSha ? { sha: metaSha } : {}),
+      message: `${opts.reasonMessage} (kv${rotated.keyVersion})`,
     });
+    lastCommitSha = metaPut.commitSha;
+
+    // 9. Update `.clowder/members.json` (removing excluded member / applying role updates / bumping keyVersion)
+    const updatedMembersList: GitHubRepoMemberRecord[] = (membersRes?.file.members ?? [])
+      .filter((m) => !normalizedRemoved || normalizeGitHubLogin(m.githubLogin) !== normalizedRemoved)
+      .map((m) => {
+        const norm = normalizeGitHubLogin(m.githubLogin);
+        return {
+          ...m,
+          role: opts.roleUpdates?.get(norm) ?? m.role,
+          keyVersion: rotated.keyVersion,
+        };
+      });
+    if (
+      actorDeviceKeys
+      && !updatedMembersList.some((m) => normalizeGitHubLogin(m.githubLogin) === normalizedActor)
+    ) {
+      updatedMembersList.push({
+        githubLogin: project.githubLogin,
+        role: opts.roleUpdates?.get(normalizedActor) ?? project.role,
+        boxPub: actorDeviceKeys.boxPub,
+        signPub: actorDeviceKeys.signPub,
+        fingerprint: actorDeviceKeys.fingerprint,
+        addedAt: rotatedAt,
+        keyVersion: rotated.keyVersion,
+      });
+    }
+    const nextMembersFile: GitHubMembersFile = {
+      v: GITHUB_CRYPTO_VERSION,
+      projectId: target.projectId,
+      keyVersion: rotated.keyVersion,
+      updatedAt: rotatedAt,
+      updatedBy: project.githubLogin,
+      members: updatedMembersList,
+    };
+    await this.adapter.writeMembersFile(target, nextMembersFile, {
+      ...(membersRes?.sha ? { sha: membersRes.sha } : {}),
+      message: opts.membersCommitMessage,
+    });
+
+    // 10. Commit v(N+1) pin now that meta.enc and all re-encrypted blobs are live on GitHub
+    await this.adapter.assertPinValid({
+      projectId: target.projectId,
+      owner: target.owner,
+      repo: target.repo,
+      keyVersion: rotated.keyVersion,
+      keyPin: rotated.keyPin,
+      signerLogin: project.githubLogin,
+    });
+
+    cache.keyVersion = rotated.keyVersion;
+    cache.meta = nextMeta;
+    cache.metaSha = metaPut.sha;
+    cache.commitSha = lastCommitSha;
+    await cacheStore.write(cache);
+
+    this.updateState(target.projectId, {
+      keyVersion: rotated.keyVersion,
+    }, project.role, rotated.keyVersion);
+
+    return {
+      newKeyVersion: rotated.keyVersion,
+      previousKeyVersion: rotated.previousKeyVersion,
+      keyPin: rotated.keyPin,
+      reencryptedItemsCount: reencryptedCount,
+      secretsToChange,
+      owners: rotated.owners,
+    };
   }
 
   private async upsertMemberRecord(
@@ -1585,7 +1786,11 @@ export class GitHubRepoManager {
       if (parsedPath.kind === 'meta') {
         try {
           const envelope = JSON.parse(file.content) as MetaEnvelope;
-          const decrypted = await this.adapter.decryptMetaEnvelope(target.projectId, envelope);
+          if (envelope.projectId !== target.projectId) {
+            meta = null;
+            continue;
+          }
+          const decrypted = await this.adapter.decryptMetaEnvelope(target.projectId, envelope, target.branch);
           meta = decrypted.meta;
         } catch {
           meta = null;
@@ -1594,7 +1799,13 @@ export class GitHubRepoManager {
       }
       if (parsedPath.kind === 'item') {
         const envelope = JSON.parse(file.content) as ItemEnvelope;
-        const decrypted = await this.adapter.decryptItemEnvelope(target.projectId, envelope);
+        if (envelope.projectId !== target.projectId || envelope.itemId !== parsedPath.itemId) {
+          throw new GitHubRepoClientError(
+            'decrypt_failed',
+            `Snapshot item envelope binding mismatch for ${parsedPath.itemId} (got project=${envelope.projectId}, item=${envelope.itemId})`,
+          );
+        }
+        const decrypted = await this.adapter.decryptItemEnvelope(target.projectId, envelope, target.branch);
         items.push({
           itemId: parsedPath.itemId,
           revision: envelope.revision,
@@ -2111,9 +2322,21 @@ function emptyScopedGitHubPayload(): GitHubSyncVaultPayload {
   };
 }
 
-function localDataToPersonalGitHubPayload(localData: TeamSyncLocalData): GitHubSyncVaultPayload {
+function localDataToPersonalGitHubPayload(
+  localData: TeamSyncLocalData,
+  categories: ProjectSyncCategories,
+): GitHubSyncVaultPayload {
+  const sftpEnabled = isSyncCategoryEnabled(categories, 'sftpBookmarks');
+  const hosts = sftpEnabled
+    ? (localData.hosts ?? [])
+    : (localData.hosts ?? []).map(stripHostSftpBookmarks);
+  let settings = localData.settings;
+  if (!sftpEnabled && settings && 'sftpGlobalBookmarks' in settings) {
+    const { sftpGlobalBookmarks: _dropped, ...restSettings } = settings;
+    settings = restSettings;
+  }
   return {
-    hosts: localData.hosts ?? [],
+    hosts,
     keys: localData.keys ?? [],
     identities: localData.identities ?? [],
     proxyProfiles: localData.proxyProfiles ?? [],
@@ -2125,8 +2348,9 @@ function localDataToPersonalGitHubPayload(localData: TeamSyncLocalData): GitHubS
     ...(localData.noteGroups ? { noteGroups: localData.noteGroups } : {}),
     ...(localData.portForwardingRules ? { portForwardingRules: localData.portForwardingRules } : {}),
     ...(localData.knownHosts ? { knownHosts: localData.knownHosts } : {}),
-    ...(localData.sftpBookmarks ? { sftpBookmarks: localData.sftpBookmarks } : {}),
-    ...(localData.settings ? { settings: localData.settings } : {}),
+    ...(sftpEnabled && localData.sftpBookmarks ? { sftpBookmarks: localData.sftpBookmarks } : {}),
+    ...(localData.aiRules ? { aiRules: localData.aiRules } : {}),
+    ...(settings ? { settings } : {}),
   };
 }
 
@@ -2135,8 +2359,25 @@ function personalGitHubPayloadToApplyResult(
   merged: GitHubSyncVaultPayload,
   categories: ProjectSyncCategories,
 ): TeamSyncApplyResult {
+  const hosts = categories.hosts
+    ? (categories.sftpBookmarks
+      ? (merged.hosts ?? [])
+      : preserveHostSftpBookmarks(merged.hosts ?? [], localData.hosts))
+    : [...(localData.hosts ?? [])];
+  let mergedAiRules: ProjectAIRules | undefined;
+  if (categories.aiRules) {
+    const rawAi = merged.aiRules ?? merged.settings?.ai;
+    if (rawAi !== undefined) {
+      const clean = sanitizeProjectAiRules(rawAi);
+      mergedAiRules = {
+        ...(clean.commandBlocklist !== undefined ? { commandBlocklist: clean.commandBlocklist } : {}),
+        ...(clean.quickMessages !== undefined ? { quickMessages: clean.quickMessages as unknown as ProjectAIRules['quickMessages'] } : {}),
+        ...(clean.hostPermissions !== undefined ? { hostPermissions: clean.hostPermissions as unknown as ProjectAIRules['hostPermissions'] } : {}),
+      };
+    }
+  }
   return {
-    hosts: categories.hosts ? (merged.hosts ?? []) : [...(localData.hosts ?? [])],
+    hosts,
     keys: categories.credentials ? (merged.keys ?? []) : [...(localData.keys ?? [])],
     identities: categories.credentials ? (merged.identities ?? []) : [...(localData.identities ?? [])],
     proxyProfiles: categories.credentials ? (merged.proxyProfiles ?? []) : [...(localData.proxyProfiles ?? [])],
@@ -2151,6 +2392,7 @@ function personalGitHubPayloadToApplyResult(
       : {}),
     ...(categories.knownHosts && merged.knownHosts !== undefined ? { knownHosts: merged.knownHosts } : {}),
     ...(categories.sftpBookmarks && merged.sftpBookmarks !== undefined ? { sftpBookmarks: merged.sftpBookmarks } : {}),
+    ...(categories.aiRules && mergedAiRules !== undefined ? { aiRules: mergedAiRules } : {}),
   };
 }
 
@@ -2242,7 +2484,7 @@ function buildOutgoingGitHubWindowPayload(
   otherGroupPaths: readonly string[],
 ): GitHubSyncVaultPayload {
   if (project.isPersonal) {
-    return localDataToPersonalGitHubPayload(localData);
+    return localDataToPersonalGitHubPayload(localData, categories);
   }
   if (!localGroupPath) {
     return emptyScopedGitHubPayload();
@@ -2318,6 +2560,7 @@ export async function runWindowGitHubProjectSync(
 ): Promise<WindowGitHubProjectSyncOutput> {
   const project = options.project ?? findLocalGitHubProjectRecord(projectId);
   if (!project) {
+    clearGitHubProjectMemoryState(projectId);
     throw new GitHubRepoClientError('not_found', `GitHub project ${projectId} was not found in the registry`);
   }
   if (options.isLocalDataBehind?.()) {
@@ -2444,6 +2687,7 @@ export async function runWindowGitHubProjectRestore(
 ): Promise<RestoreRevisionResult> {
   const project = options.project ?? findLocalGitHubProjectRecord(projectId);
   if (!project) {
+    clearGitHubProjectMemoryState(projectId);
     throw new GitHubRepoClientError('not_found', `GitHub project ${projectId} was not found in the registry`);
   }
 
@@ -2517,6 +2761,168 @@ export function getGitHubRepoManager(): GitHubRepoManager {
 
 export function setGitHubRepoManagerForTests(manager: GitHubRepoManager | null): void {
   defaultManager = manager;
+}
+
+export function clearGitHubProjectMemoryState(projectId: string, remoteProjectId?: string): void {
+  const ids = new Set<string>([projectId]);
+  if (remoteProjectId && remoteProjectId !== projectId) {
+    ids.add(remoteProjectId);
+  }
+  for (const id of ids) {
+    defaultManager?.clearProjectMemoryState(id);
+    try {
+      localStorageAdapter.remove(`${GITHUB_LAST_SYNC_STORAGE_PREFIX}${id}`);
+      if (!isClowderProjectId(id)) {
+        localStorageAdapter.remove(`${GITHUB_PERSONAL_MIRROR_KEY}:${id}`);
+        localStorageAdapter.remove(`${GITHUB_PERSONAL_CONFLICTS_KEY}:${id}`);
+      }
+    } catch {
+      // Non-browser environment; ignore storage cleanup errors
+    }
+  }
+}
+
+export { isGitHubRepoClientError };
+
+export interface GitHubRepoBootstrapInput {
+  bridge: NetcattyGitHubRepoBridge;
+  target: GitHubRepoTarget;
+  spaceId: ClowderProjectId;
+  projectName: string;
+  groupPath?: string | null;
+  account: { login: string; name?: string };
+  mode: 'team' | 'personal';
+}
+
+/**
+ * Initialize project key and write initial `.clowder/meta.enc` (with valid `ownerSignPub`),
+ * `.clowder/members.json`, and `.clowder/key_wraps/<login>.enc` to a freshly created or
+ * uninitialized private GitHub repository.
+ */
+export async function bootstrapGitHubRepoVault(
+  input: GitHubRepoBootstrapInput,
+): Promise<{ keyVersion: number }> {
+  if (typeof input.bridge.initProjectKey !== 'function') {
+    return { keyVersion: 1 };
+  }
+  const adapter = new GitHubRepoAdapter(input.bridge);
+  const now = Date.now();
+  const login = normalizeGitHubLogin(input.account.login);
+  const keyInit = await adapter.initProjectKey({
+    target: input.target,
+    githubLogin: input.account.login,
+    displayName: input.account.name,
+  });
+  const deviceKeys = keyInit.memberRecord?.signPub && keyInit.memberRecord?.boxPub
+    ? null
+    : await adapter.getDevicePublicKeys().catch(() => null);
+  const ownerSignPub = keyInit.memberRecord?.signPub || deviceKeys?.signPub || '';
+  const ownerBoxPub = keyInit.memberRecord?.boxPub || deviceKeys?.boxPub || '';
+  const syncCategories = { ...DEFAULT_NEW_PROJECT_SYNC_CATEGORIES };
+  const trimmedGroup = input.groupPath?.trim() || '';
+  const meta: MetaPayload = {
+    v: GITHUB_CRYPTO_VERSION,
+    projectId: input.target.projectId,
+    spaceId: input.spaceId,
+    projectName: input.projectName,
+    ...(trimmedGroup ? { groupPath: trimmedGroup } : {}),
+    keyVersion: keyInit.keyVersion,
+    syncCategories,
+    owners: [{ githubLogin: login, signPub: ownerSignPub }],
+    ...(ownerSignPub && ownerBoxPub
+      ? {
+          memberBindings: {
+            [login]: {
+              githubLogin: login,
+              boxPub: ownerBoxPub,
+              signPub: ownerSignPub,
+              boundAt: now,
+            },
+          },
+        }
+      : {}),
+    createdAt: now,
+    updatedAt: now,
+    updatedBy: login,
+    mode: input.mode,
+  };
+  await adapter.writeMeta(input.target, meta, {
+    updatedBy: login,
+    updatedAt: now,
+    message: input.mode === 'personal'
+      ? 'clowder: initialize personal vault metadata'
+      : `clowder: initialize project ${input.projectName}`,
+  });
+  const membersFile: GitHubMembersFile = {
+    v: 1,
+    projectId: input.target.projectId,
+    keyVersion: keyInit.keyVersion,
+    updatedAt: now,
+    updatedBy: login,
+    members: keyInit.memberRecord ? [keyInit.memberRecord] : [],
+  };
+  await adapter.writeMembersFile(input.target, membersFile, {
+    message: input.mode === 'personal'
+      ? 'clowder: initialize personal vault members'
+      : 'clowder: initialize project members',
+  });
+  if (keyInit.keyWrap) {
+    await adapter.writeKeyWrap(input.target, login, keyInit.keyWrap, {
+      message: `clowder: initialize key wrap for ${login}`,
+    });
+  }
+  return { keyVersion: keyInit.keyVersion };
+}
+
+export async function readGitHubRepoMetaForSetup(
+  bridge: NetcattyGitHubRepoBridge,
+  target: GitHubRepoTarget,
+): Promise<{ meta: MetaPayload; keyVersion: number } | null> {
+  const adapter = new GitHubRepoAdapter(bridge);
+  const res = await adapter.readMeta(target, { verifyPin: true });
+  if (!res) return null;
+  return { meta: res.meta, keyVersion: res.keyVersion };
+}
+
+export async function upsertJoinedGitHubMemberRecord(
+  bridge: NetcattyGitHubRepoBridge,
+  target: GitHubRepoTarget,
+  memberRecord: GitHubRepoMemberRecord,
+  role: GitHubRole,
+  keyVersion: number,
+): Promise<void> {
+  if (!canGitHubRoleWrite(role)) return;
+  const adapter = new GitHubRepoAdapter(bridge);
+  try {
+    const existingMembers = await adapter.readMembersFile(target);
+    const loginNorm = normalizeGitHubLogin(memberRecord.githubLogin);
+    const nextMembers = (existingMembers?.file.members ?? []).filter(
+      (entry) => normalizeGitHubLogin(entry.githubLogin) !== loginNorm,
+    );
+    nextMembers.push({ ...memberRecord, role });
+    await adapter.writeMembersFile(
+      target,
+      {
+        v: 1,
+        projectId: target.projectId,
+        keyVersion,
+        updatedAt: Date.now(),
+        updatedBy: loginNorm,
+        members: nextMembers,
+      },
+      {
+        ...(existingMembers?.sha ? { sha: existingMembers.sha } : {}),
+        message: `clowder: register member ${loginNorm}`,
+      },
+    );
+  } catch (memberErr) {
+    if (
+      !isGitHubRepoClientError(memberErr)
+      || (memberErr.code !== 'conflict' && memberErr.code !== 'read_only_forbidden' && memberErr.code !== 'forbidden')
+    ) {
+      throw memberErr;
+    }
+  }
 }
 
 export function resetGitHubRepoManager(): void {

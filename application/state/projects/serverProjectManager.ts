@@ -48,6 +48,7 @@ import {
   normalizeServerMirror,
   planServerPush,
   sameServerItemData,
+  serverItemCategory,
   serverItemSlot,
   serverItemsOfPayload,
   serverProjectFile,
@@ -61,6 +62,14 @@ import {
 } from '../../../domain/clowderServer/projectItems';
 import { mergeServerUpload } from '../../../domain/clowderServer/pushMerge';
 import type { ItemFieldConflict } from '../../../domain/clowderServer/ruleK';
+import type { ProjectCategoryPayload, ProjectCategoryScope } from '../../../domain/projectCategories';
+import {
+  isSyncCategoryEnabled,
+  normalizeProjectSyncCategories,
+  usesLegacyBucketPayloadFormat,
+  type ProjectSyncCategories,
+  type ProjectSyncCategoriesInput,
+} from '../../../domain/projectSyncScope';
 import {
   credentialIdsOf,
   isProjectForeignItemError,
@@ -89,7 +98,9 @@ import {
 } from '../teamSyncRound';
 import { localClowderProjectsStorage } from './clowderProjectsStartup';
 import { noteInspectedProjectFile } from './projectMeta';
-import { projectScopeFor, readProjectSpaceSnapshot, type ProjectSpaceSnapshot } from './projectSpaceState';
+import { mergeProjectCategoryPayloads } from './projectCategoryApply';
+import { attachProjectCategoriesToTeamPayload, type ProjectCategoryLocalVault } from './projectCategorySlice';
+import { projectScopeFor, readProjectSpaceSnapshot, readProjectSyncCategories, type ProjectSpaceSnapshot } from './projectSpaceState';
 import { readLocalClowderProjectsRegistry, readProjectTeamSyncConfig } from './projectSyncChannels';
 import { addServerProjectConflicts, noteServerProjectProblem } from './serverProjectConflicts';
 import { ProjectStateWriteError } from './teamSliceRules';
@@ -164,6 +175,8 @@ export interface ServerProjectManagerDependencies {
   readGroupPath(): string | null;
   /** The project's space (its list) while in force. */
   readSpace(): ProjectSpaceSnapshot | null;
+  /** Fork (clowder v2): user-selectable sync categories from `clowder_projects_v1`. */
+  readSyncCategories?(): ProjectSyncCategories | ProjectSyncCategoriesInput | null;
   /** Rule K left these items at the server's version: keep this device's for the answer (rejects when not stored). */
   keepConflicts(conflicts: ItemFieldConflict[]): Promise<void>;
   /** A change after the cursor did not open (or null: the last pull was whole). */
@@ -310,10 +323,17 @@ export class ServerProjectManager implements TeamSyncRoundManager {
     return this.deps.now?.() ?? Date.now();
   }
 
+  private readCategories(): ProjectSyncCategories | undefined {
+    if (!this.deps.readSyncCategories) return undefined;
+    return normalizeProjectSyncCategories(this.deps.readSyncCategories(), 'legacy');
+  }
+
   private fileOf(mirror: ServerMirror, base?: ServerMirror): TeamSyncPayload | null {
+    const categories = this.readCategories();
     return serverProjectFile(mirror, {
       uid: this.channel.uid as string,
       ...(base && hasContent(base) ? { baseSyncedAt: Math.max(1, base.cursor) } : {}),
+      ...(categories ? { syncCategories: categories } : {}),
     });
   }
 
@@ -406,6 +426,7 @@ export class ServerProjectManager implements TeamSyncRoundManager {
     groupPath: string,
     opts: { refuseMergedIds?: CredentialIdLists; removals?: TeamUploadRemovals } | undefined,
     file: TeamSyncPayload | null,
+    categories?: ProjectSyncCategories,
   ): TeamSyncPayload {
     const space = this.deps.readSpace();
     if (!space) throw new Error('The project list is not in force');
@@ -419,7 +440,45 @@ export class ServerProjectManager implements TeamSyncRoundManager {
       minusCredentialIds(credentialIdsOf(file), refuse),
     ], [base, file].filter(Boolean));
     const exclude = opts?.removals?.exclude;
-    return exclude?.length ? withoutRemovedItems(view, exclude, scope) : view;
+    const cleaned = exclude?.length ? withoutRemovedItems(view, exclude, scope) : view;
+    if (!categories || usesLegacyBucketPayloadFormat(this.channel.id, categories)) {
+      return cleaned;
+    }
+    const payloadExt = payload as SyncPayload & ProjectCategoryPayload;
+    const catScope: ProjectCategoryScope = {
+      groupPath: scope.groupPath,
+      otherGroupPaths: scope.otherGroupPaths,
+      projectId: space.project.uid,
+      projectHosts: cleaned.hosts,
+    };
+    const attached = attachProjectCategoriesToTeamPayload(
+      cleaned,
+      {
+        hosts: cleaned.hosts,
+        snippets: cleaned.snippets,
+        snippetPackages: cleaned.snippetPackages,
+        notes: payloadExt.notes,
+        noteGroups: payloadExt.noteGroups,
+        portForwardingRules: payloadExt.portForwardingRules,
+        knownHosts: payloadExt.knownHosts,
+        sftpBookmarks: payloadExt.sftpBookmarks,
+        aiRules: payloadExt.aiRules,
+        settings: payloadExt.settings,
+      } as ProjectCategoryLocalVault,
+      catScope,
+      categories,
+    );
+    // Keep absent extended arrays absent if not provided on the outgoing payload.
+    const out: TeamSyncPayload = { ...attached };
+    if (!Array.isArray(payloadExt.notes) && !Array.isArray(payloadExt.noteGroups)) {
+      delete out.notes;
+      delete out.noteGroups;
+    }
+    if (!Array.isArray(payloadExt.portForwardingRules)) delete out.portForwardingRules;
+    if (!Array.isArray(payloadExt.knownHosts)) delete out.knownHosts;
+    if (!Array.isArray(payloadExt.sftpBookmarks)) delete out.sftpBookmarks;
+    if (payloadExt.aiRules === undefined && payloadExt.settings?.ai === undefined) delete out.aiRules;
+    return out;
   }
 
   /**
@@ -467,9 +526,10 @@ export class ServerProjectManager implements TeamSyncRoundManager {
     this.setSyncing(true);
     try {
       const base = this.committed;
-      const view = this.lastLine(payload, groupPath, opts, this.pending ? this.fileOf(this.pending) : null);
+      const categories = this.readCategories();
+      const view = this.lastLine(payload, groupPath, opts, this.pending ? this.fileOf(this.pending) : null, categories);
       const removals = opts?.removals?.outgoing ?? [];
-      const plan = planServerPush(view, base, removals);
+      const plan = planServerPush(view, base, removals, categories);
       if (plan.ops.length === 0) return done({ success: true, action: 'none' });
       const finding = serverShrinkFinding(plan);
       if (finding && !opts?.overrideShrink) return done({ success: false, action: 'none', shrinkBlocked: true, finding });
@@ -487,8 +547,42 @@ export class ServerProjectManager implements TeamSyncRoundManager {
       const remoteGroup = normalizeTeamGroupPath((liveData(remote, 'paths', PATHS_ITEM_KEY) as Partial<ServerPathsData> | undefined)?.teamGroupPath);
       if (remoteGroup && remoteGroup !== normalizeTeamGroupPath(groupPath)) throw new TeamSyncGroupChangedError(groupPath, remoteGroup);
       const merged = mergeServerUpload({ outgoing: view, base: first.mirror, remote, removals, uid: this.channel.uid as string });
-      const retryView = this.lastLine(merged.payload, groupPath, opts, this.fileOf(remote));
-      const retry = planServerPush(retryView, remote, removals);
+      const mergedPayload: TeamSyncPayload = { ...merged.payload };
+      if (categories && !usesLegacyBucketPayloadFormat(this.channel.id, categories)) {
+        const space = this.deps.readSpace();
+        const remoteFile = this.fileOf(remote);
+        const firstFile = this.fileOf(first.mirror);
+        const catScope: ProjectCategoryScope = {
+          groupPath,
+          otherGroupPaths: space ? projectScopeFor(space, groupPath).otherGroupPaths : undefined,
+          projectId: this.channel.uid as string,
+          projectHosts: mergedPayload.hosts,
+        };
+        const mergedCats = mergeProjectCategoryPayloads(
+          view as ProjectCategoryPayload,
+          (remoteFile ?? {}) as ProjectCategoryPayload,
+          catScope,
+          { base: (firstFile ?? null) as ProjectCategoryPayload | null, syncCategories: categories },
+        );
+        if (categories.notes && (Array.isArray(view.notes) || Array.isArray(remoteFile?.notes))) {
+          mergedPayload.notes = mergedCats.notes ?? [];
+          mergedPayload.noteGroups = mergedCats.noteGroups ?? [];
+        }
+        if (categories.portForwarding && (Array.isArray(view.portForwardingRules) || Array.isArray(remoteFile?.portForwardingRules))) {
+          mergedPayload.portForwardingRules = mergedCats.portForwardingRules ?? [];
+        }
+        if (categories.knownHosts && (Array.isArray(view.knownHosts) || Array.isArray(remoteFile?.knownHosts))) {
+          mergedPayload.knownHosts = mergedCats.knownHosts ?? [];
+        }
+        if (categories.sftpBookmarks && (Array.isArray(view.sftpBookmarks) || Array.isArray(remoteFile?.sftpBookmarks))) {
+          mergedPayload.sftpBookmarks = mergedCats.sftpBookmarks ?? [];
+        }
+        if (categories.aiRules && mergedCats.aiRules) {
+          mergedPayload.aiRules = mergedCats.aiRules;
+        }
+      }
+      const retryView = this.lastLine(mergedPayload, groupPath, opts, this.fileOf(remote), categories);
+      const retry = planServerPush(retryView, remote, removals, categories);
       // С5 for the retry as for the first plan.
       const retryFinding = serverShrinkFinding(retry);
       if (retryFinding && !opts?.overrideShrink) return done({ success: false, action: 'none', shrinkBlocked: true, finding: retryFinding });
@@ -563,6 +657,8 @@ export class ServerProjectManager implements TeamSyncRoundManager {
     const current = here.current && typeof here.current === 'object' ? here.current : null;
     if (!current) return 'dropped';
     const kind = conflict.collection as ServerItemKind;
+    const categories = this.readCategories();
+    if (categories && !isSyncCategoryEnabled(categories, serverItemCategory(kind))) return 'refused';
     const slot = serverItemSlot(kind, conflict.key);
     const mirror = (await this.deps.store.read()) ?? emptyServerMirror();
     const known = mirror.items[slot];
@@ -586,12 +682,12 @@ export class ServerProjectManager implements TeamSyncRoundManager {
     });
     let view: TeamSyncPayload;
     try {
-      view = this.lastLine(outgoing as SyncPayload, groupPath, undefined, file);
+      view = this.lastLine(outgoing as SyncPayload, groupPath, undefined, file, categories);
     } catch (error) {
       if (isProjectForeignItemError(error)) return 'refused';
       throw error;
     }
-    const passed = serverItemsOfPayload(view).find((item) => item.kind === kind && item.key === conflict.key);
+    const passed = serverItemsOfPayload(view, categories).find((item) => item.kind === kind && item.key === conflict.key);
     if (!passed || conflict.fields.some((field) => !sameServerItemData(fieldOf(passed.data, field), fieldOf(data, field)))) return 'refused';
     if (here.foreign?.(passed.data)) return 'refused';
     const res = await this.deps.transport.push({
@@ -683,6 +779,7 @@ export function getServerProjectManager(channel: SyncVaultChannel): ServerProjec
     noteRole: (role) => noteRegistryRole(channel, role),
     readGroupPath: () => readProjectTeamSyncConfig(channel).groupPath,
     readSpace: () => readProjectSpaceSnapshot(channel),
+    readSyncCategories: () => readProjectSyncCategories(channel.id),
     keepConflicts: (conflicts) => addServerProjectConflicts(channel.id, conflicts),
     noteProblem: (problem) => noteServerProjectProblem(channel.id, problem),
     noteInspected: (file) => noteInspectedProjectFile(channel, file, {}),

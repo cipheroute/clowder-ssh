@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 )
@@ -207,4 +208,55 @@ func TestOwnKeyLimitedAndJournaledOnChange(t *testing.T) {
 	e.expect(e.do("PUT", "/v1/projects/"+p+"/members/me/key", editor.token, same), 429, "rate_limited")
 	e.advance(time.Hour)
 	e.expect(e.do("PUT", "/v1/projects/"+p+"/members/me/key", editor.token, same), 204)
+}
+
+// GET /v1/projects runs inside a single ReadTx snapshot so concurrent project
+// deletion never causes a spurious 404/403 mid-listing.
+func TestProjectListAtomicSnapshotDuringDelete(t *testing.T) {
+	e := newEnv(t)
+	owner := e.register("owner", "admin")
+	const total = 12
+	ids := make([]string, total)
+	for i := 0; i < total; i++ {
+		ids[i] = e.createProject(owner)
+	}
+
+	done := make(chan struct{})
+	errCh := make(chan string, 1)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				r := e.do("GET", "/v1/projects", owner.token, nil)
+				if r.status != 200 {
+					select {
+					case errCh <- string(r.raw):
+					default:
+					}
+					return
+				}
+			}
+		}
+	}()
+
+	for _, id := range ids {
+		e.expect(e.do("DELETE", "/v1/projects/"+id, owner.token, nil), 204)
+	}
+	close(done)
+	wg.Wait()
+
+	select {
+	case msg := <-errCh:
+		t.Fatalf("GET /v1/projects failed during concurrent delete: %s", msg)
+	default:
+	}
+	final := e.expect(e.do("GET", "/v1/projects", owner.token, nil), 200)
+	if len(final.body["projects"].([]any)) != 0 {
+		t.Fatalf("expected 0 remaining projects, got: %s", final.raw)
+	}
 }

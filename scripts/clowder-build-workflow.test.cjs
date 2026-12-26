@@ -102,13 +102,46 @@ test("CI workflow runs ESLint, Clowder unit/component/property suites, and Go ra
   const clientRuns = stepRuns(client);
   assert.match(clientRuns, /npm ci/);
   assert.match(clientRuns, /npm run build:plugin-runtime-deps/);
-  assert.match(clientRuns, /eslint/);
+  const eslintRun = stepNamed(client, "ESLint (Clowder files)").run;
+  assert.match(eslintRun, /npx eslint --max-warnings=0/);
+  for (const lintPath of [
+    "application/app/InWindowSettingsLayer.tsx",
+    "application/state/inWindowSettingsStore.ts",
+    "components/SettingsPage.tsx",
+    "components/TopTabs.tsx",
+    "components/settings/SettingsFocusContext.tsx",
+    "electron/bridges/windowManager/externalWindows.cjs",
+  ]) {
+    assert.ok(eslintRun.includes(lintPath), `ci.yml ESLint must cover ${lintPath}`);
+    assert.ok(fs.existsSync(path.join(root, lintPath)), `${lintPath} must exist on disk`);
+  }
+  const unitRun = stepNamed(client, "Clowder unit, component and workflow tests").run;
+  for (const requiredTest of [
+    "application/localVaultBackups.fork.test.ts",
+    "application/state/inWindowSettingsStore.test.ts",
+    "application/state/singleWindowPolicy.test.ts",
+    "components/settings/SettingsFocusContext.test.tsx",
+    "electron/clowderDataMigration.test.cjs",
+    "electron/clowderLegacySafeStorage.test.cjs",
+    "electron/linuxPasswordStore.test.cjs",
+    "electron/mainWindowReuse.test.cjs",
+    "electron/tilingWm.test.cjs",
+    "electron/preload/api.v2Bridges.test.cjs",
+    "electron/bridges/clowderCloudProbe.test.cjs",
+    "electron/bridges/clowderProjectVaults.test.cjs",
+    "electron/bridges/githubAuthBridge.test.cjs",
+    "electron/bridges/vaultBackupBridge.fork.test.cjs",
+    "scripts/afterPackMacUuid.test.cjs",
+    "scripts/clowder-build-workflow.test.cjs",
+    "scripts/clowder-release.test.cjs",
+    "scripts/electron-builder-config.test.cjs",
+  ]) {
+    assert.ok(unitRun.includes(requiredTest), `ci.yml must run ${requiredTest}`);
+    assert.ok(fs.existsSync(path.join(root, requiredTest)), `${requiredTest} must exist on disk`);
+  }
   assert.match(clientRuns, /domain\/clowderInvariants\.prop\.test\.ts/);
   assert.match(clientRuns, /electron\/bridges\/githubRepo\/cryptoInvariants\.prop\.test\.cjs/);
   assert.match(clientRuns, /electron\/bridges\/clowderServer\/sshDeployInvariants\.prop\.test\.cjs/);
-  assert.match(clientRuns, /electron\/tilingWm\.test\.cjs/);
-  assert.match(clientRuns, /scripts\/clowder-build-workflow\.test\.cjs/);
-  assert.match(clientRuns, /scripts\/clowder-release\.test\.cjs/);
 
   const server = ci.jobs["server-checks"];
   assert.equal(server["runs-on"], "ubuntu-24.04");
@@ -123,12 +156,18 @@ test("CI workflow runs ESLint, Clowder unit/component/property suites, and Go ra
   assert.match(serverRuns, /go test -race -count=1 \.\/\.\.\./);
 });
 
-test("workflows reference no secrets except GITHUB_TOKEN", () => {
+test("workflows reference no signing or release secrets", () => {
+  const allowedSecretsByWorkflow = {
+    "ci.yml": new Set(["GITHUB_TOKEN"]),
+    "clowder-build.yml": new Set(["GITHUB_TOKEN", "VITE_SYNC_GOOGLE_CLIENT_SECRET"]),
+    "clowder-server-build.yml": new Set(["GITHUB_TOKEN"]),
+  };
   for (const name of workflowFiles) {
     const source = stripComments(readWorkflow(name));
+    const allowed = allowedSecretsByWorkflow[name] ?? new Set(["GITHUB_TOKEN"]);
     const used = [...source.matchAll(/secrets\s*\.\s*([A-Za-z0-9_]+)/g)].map((m) => m[1]);
     assert.deepEqual(
-      [...new Set(used)].filter((secret) => secret !== "GITHUB_TOKEN"),
+      [...new Set(used)].filter((secret) => !allowed.has(secret)),
       [],
       `${name} must not use external signing or release secrets`,
     );
@@ -152,6 +191,11 @@ test("workflows reference no secrets except GITHUB_TOKEN", () => {
       assert.doesNotMatch(source, new RegExp(`\\b${signingEnv}\\b`), `${name} must not set ${signingEnv}`);
     }
   }
+  assert.doesNotMatch(
+    stripComments(buildSource),
+    /vars\s*\.\s*VITE_SYNC_GOOGLE_CLIENT_SECRET/,
+    "clowder-build.yml must pass VITE_SYNC_GOOGLE_CLIENT_SECRET from secrets, not vars",
+  );
 });
 
 test("build workflow inputs choose platforms and an opt-in release", () => {
@@ -192,12 +236,15 @@ test("test job runs Clowder sync suites, workflow guards, and lint on Linux", ()
     "domain/githubRepo*.test.ts",
     "domain/project*.test.ts",
     "domain/teamSync.test.ts",
+    "application/localVaultBackups.fork.test.ts",
     "application/syncPayload.test.ts",
     "application/i18n/locales/*.test.ts",
     "application/state/autoSync*.test.ts",
     "application/state/clowder*.test.ts",
+    "application/state/inWindowSettingsStore.test.ts",
     "application/state/project*.test.ts",
     "application/state/settingsStateDefaults.test.ts",
+    "application/state/singleWindowPolicy.test.ts",
     "application/state/teamSync*.test.ts",
     "application/state/useCloudSync*.test.ts",
     "application/state/useUpdateCheck.fork.test.ts",
@@ -208,15 +255,24 @@ test("test job runs Clowder sync suites, workflow guards, and lint on Linux", ()
     "components/clowder*.test.tsx",
     "components/ClowderServerAccounts.test.tsx",
     "components/settings/SettingsApplicationTab.fork.test.tsx",
+    "components/settings/SettingsFocusContext.test.tsx",
     "components/vault/*.test.tsx",
+    "electron/clowderDataMigration.test.cjs",
+    "electron/clowderLegacySafeStorage.test.cjs",
+    "electron/linuxPasswordStore.test.cjs",
+    "electron/mainWindowReuse.test.cjs",
     "electron/tilingWm.test.cjs",
     "electron/preload/*.test.cjs",
     "electron/bridges/cloudSyncBridge*.test.cjs",
+    "electron/bridges/clowderCloudProbe.test.cjs",
+    "electron/bridges/clowderProjectVaults.test.cjs",
     "electron/bridges/clowderServerBridge.test.cjs",
     "electron/bridges/clowderServer/*.test.cjs",
+    "electron/bridges/githubAuthBridge.test.cjs",
     "electron/bridges/githubRepoBridge.test.cjs",
     "electron/bridges/githubRepo/*.test.cjs",
     "electron/bridges/autoUpdateBridge.test.cjs",
+    "electron/bridges/vaultBackupBridge.fork.test.cjs",
     "electron/plugins/hostService*.test.cjs",
     "infrastructure/services/cloudSync/*.test.ts",
     "infrastructure/services/adapters/*.test.ts",
@@ -230,9 +286,11 @@ test("test job runs Clowder sync suites, workflow guards, and lint on Linux", ()
   assert.equal(runs.includes("application/state/*.test.ts"), false, "test job must not pull unrelated upstream state tests");
   const guard = stepNamed(job, "Workflow and release guards").run;
   for (const guardTest of [
+    "scripts/afterPackMacUuid.test.cjs",
     "scripts/clowder-build-workflow.test.cjs",
     "scripts/clowder-release.test.cjs",
     "scripts/clowder-mac-scripts.test.cjs",
+    "scripts/electron-builder-config.test.cjs",
     "scripts/github-workflow-ci.test.cjs",
     "scripts/github-workflow-build.test.cjs",
   ]) {
@@ -241,6 +299,30 @@ test("test job runs Clowder sync suites, workflow guards, and lint on Linux", ()
   }
   assert.match(runs, /npm run lint/);
   assert.ok(job.outputs.version && job.outputs.short_sha);
+});
+
+test("all desktop build jobs wire build-time GitHub OAuth Client ID and Google secret cleanly", () => {
+  for (const jobId of ["windows", "mac", "linux"]) {
+    const job = jobs[jobId];
+    const buildStep = stepNamed(job, "Build renderer");
+    assert.equal(
+      buildStep.env.VITE_SYNC_GOOGLE_CLIENT_SECRET,
+      "${{ secrets.VITE_SYNC_GOOGLE_CLIENT_SECRET }}",
+      `${jobId} must bind VITE_SYNC_GOOGLE_CLIENT_SECRET from secrets`,
+    );
+    const oauthStep = stepNamed(job, "Write build-time GitHub OAuth config");
+    assert.equal(
+      oauthStep.env.CLOWDER_GITHUB_OAUTH_CLIENT_ID,
+      "${{ vars.CLOWDER_GITHUB_OAUTH_CLIENT_ID }}",
+      `${jobId} must pass vars.CLOWDER_GITHUB_OAUTH_CLIENT_ID to the OAuth config step`,
+    );
+    assert.equal(effectiveShell(job, oauthStep), "bash", `${jobId} OAuth config step must run under bash`);
+    assert.match(oauthStep.run, /electron\/bridges\/githubRepo\/oauthClientConfig\.json/);
+    assert.match(oauthStep.run, /clientId/);
+    const oauthIdx = job.steps.indexOf(oauthStep);
+    const packIdx = job.steps.findIndex((step) => /electron-builder/.test(step.run ?? ""));
+    assert.ok(oauthIdx >= 0 && packIdx > oauthIdx, `${jobId} must write oauthClientConfig.json before electron-builder`);
+  }
 });
 
 test("bundled mosh-client and et come from pinned releases and stay mandatory", () => {
@@ -348,6 +430,11 @@ test("release job runs only when publish_release is set and is the only writer",
   assert.match(runs, /gh release upload "\$tag" artifacts\/\* --clobber/);
   assert.match(runs, /https:\/\/github\.com\/cipheroute\/clowder-ssh\/blob\/main\/docs\/build-and-install\.md/);
   assert.match(runs, /SHA256SUMS-\*\.txt/);
+  assert.doesNotMatch(
+    runs,
+    /launch with .*--password-store=gnome-libsecret/,
+    "release notes must not instruct Linux tiling-WM users to manually pass --password-store=gnome-libsecret",
+  );
   for (const [id, other] of Object.entries(jobs)) {
     if (id === "release") continue;
     assert.doesNotMatch(JSON.stringify(other), /gh release|contents: write/, `${id} must not publish`);

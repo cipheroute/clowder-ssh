@@ -1,55 +1,51 @@
-# Netcatty Code Signing Policy
+# Clowder Release Signing & Verification Policy
 
 ## Status
 
-Netcatty is applying to the SignPath Foundation open-source program. Once the
-application and artifact scope are approved, covered Windows release artifacts
-will use **Free code signing provided by SignPath.io, certificate by SignPath Foundation**.
-Until that approval and integration are complete, Windows release artifacts may
-remain unsigned.
+Clowder is a free, open-source community fork of Netcatty (`GPL-3.0-or-later`) maintained at [cipheroute/clowder-ssh](https://github.com/cipheroute/clowder-ssh).
 
-SignPath eligibility and the permitted artifact scope are still subject to
-SignPath Foundation review, including review of separately licensed third-party
-components bundled with optional integrations. Netcatty will not represent an
-artifact as SignPath-signed until that review is complete.
+### Desktop Application Releases (`Clowder`)
 
-## Source and release provenance
+Desktop installers are currently **unsigned / ad-hoc signed community builds** produced transparently by GitHub Actions ([.github/workflows/clowder-build.yml](.github/workflows/clowder-build.yml)) with zero external signing secrets:
 
-- Official source repository:
-  [binaricat/Netcatty](https://github.com/binaricat/Netcatty)
-- Official releases:
-  [GitHub Releases](https://github.com/binaricat/Netcatty/releases)
-- Release artifacts are built from the official repository with GitHub
-  Actions.
-- Signing requests must originate from the approved build workflow and source
-  revision.
-- A maintainer must approve every production signing request.
-- Third-party binaries are outside the Netcatty publisher-signing scope unless
-  SignPath Foundation explicitly approves them. They retain their upstream
-  signatures or remain unsigned.
+- **Windows (`x64` NSIS `.exe`):** Unsigned (no commercial Authenticode certificate). Windows Defender SmartScreen will warn on first launch (**More info → Run anyway**).
+- **macOS (Apple Silicon `arm64` `.dmg` / `.zip`):** Ad-hoc signed (`codesign --force --deep --sign -`) and not notarized with an Apple Developer ID. Clear the Gatekeeper quarantine attribute (`xattr -cr /Applications/Clowder.app`) or right-click → **Open** on first launch.
+- **Linux (`x64` `AppImage` / `.tar.gz`):** Unsigned community packages.
 
-## Roles
+In-app automatic updates are disabled in Clowder. Every desktop release attaches SHA-256 checksum manifests (`SHA256SUMS-windows.txt`, `SHA256SUMS-mac.txt`, `SHA256SUMS-linux.txt`) generated in the CI build job so you can verify downloads before installing.
 
-The project is currently maintained by an individual maintainer.
+### Self-Hosted Server Releases (`clowder-server`)
 
-- Committer and reviewer: [binaricat](https://github.com/binaricat)
-- Signing approver: [binaricat](https://github.com/binaricat)
+Self-hosted `clowder-server` binaries are built reproducibly on GitHub Actions ([.github/workflows/clowder-server-build.yml](.github/workflows/clowder-server-build.yml)) and **cryptographically signed offline with Ed25519**:
 
-Changes from other contributors are accepted through pull requests and must be
-reviewed before merge. Changes to release workflows, signing policy, artifact
-configuration, or signing permissions require maintainer review.
+- Each server release includes `SHA256SUMS` (covering `clowder-server-linux-amd64`, `clowder-server-linux-arm64`, `install.sh`, and `RELEASE`) accompanied by an Ed25519 detached signature (`SHA256SUMS.sig`).
+- The pinned Ed25519 public verification key (base64 DER SubjectPublicKeyInfo) is embedded in both [server/install.sh](server/install.sh) (`RELEASE_PUBKEY`) and [server/internal/release/key.go](server/internal/release/key.go) (`publicKey`):
+  ```text
+  MCowBQYDK2VwAyEAJrk0TBsy8FGFNr47sZewn/ORkNrroqieUAwL6xyBTVQ=
+  ```
+- During installation and updates, `server/install.sh` verifies `SHA256SUMS.sig` against the pinned public key using OpenSSL 3 (`pkeyutl -verify -rawin`) and verifies SHA-256 checksums of every downloaded artifact before execution. Automated tests enforce that `server/install.sh` and `server/internal/release/key.go` carry the exact same key.
 
-## Key protection and revocation
+## Source and Release Provenance
 
-Netcatty maintainers do not receive or store the SignPath Foundation private
-key. Signing is performed by SignPath.io under the approved project and
-artifact policies.
+- Official source repository: [cipheroute/clowder-ssh](https://github.com/cipheroute/clowder-ssh)
+- Official releases: [GitHub Releases](https://github.com/cipheroute/clowder-ssh/releases)
+- Maintainer & release approver: [cipheroute](https://github.com/cipheroute)
+- Bundled upstream `mosh-client` and `et` binaries are downloaded from pinned release tags and verified against their published `SHA256SUMS` during CI builds.
 
-If a signed artifact, release workflow, maintainer account, or signing request
-is suspected to be compromised, the project will stop signing and publishing,
-investigate the incident, notify SignPath Foundation, and request revocation
-when appropriate.
+Changes to release workflows, signing policy, pinned verification keys, or artifact packaging require maintainer review before merge.
 
-## Privacy
+## Key Protection, Compromise, and Revocation
 
-See the [Netcatty Privacy Policy](PRIVACY.md).
+The `clowder-server` Ed25519 release signing private key is never stored in the repository or in GitHub Actions secrets; signing is performed offline by the maintainer using `server/scripts/release.sh`.
+
+If a release artifact, workflow, maintainer account, or the `clowder-server` signing key is suspected of compromise:
+
+1. Release publishing stops immediately.
+2. Affected releases are flagged or pulled and a public notice is posted via [GitHub Security Advisories](https://github.com/cipheroute/clowder-ssh/security/advisories).
+3. For `clowder-server`, a replacement Ed25519 key pair is generated (`server/scripts/release.sh keygen`) and rotated simultaneously in `server/install.sh` and `server/internal/release/key.go`.
+
+## Related Policies
+
+- [Clowder Security Policy](SECURITY.md)
+- [Clowder Privacy Policy](PRIVACY.md)
+- [Build & Installation Guide](docs/build-and-install.md)

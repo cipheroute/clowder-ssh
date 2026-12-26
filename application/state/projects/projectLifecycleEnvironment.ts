@@ -33,6 +33,7 @@ import { readProjectNames } from './projectSpaceState';
 import { readLocalClowderProjectsRegistry, resolveLocalSyncVaultChannel } from './projectSyncChannels';
 import { projectTeamSyncStateFor } from './projectTeamSyncState';
 import { resetServerProjectManager } from './serverProjectManager';
+import { clearGitHubProjectMemoryState } from './githubRepoManager';
 
 /** The ready clouds of a manager (by its providers), with the channel's file name. */
 function cloudsOf(projectId: 'personal' | ClowderProjectId, fileName: string, name?: string): KnownCloud[] {
@@ -88,6 +89,7 @@ export function createWindowProjectLifecycleEnvironment(): ProjectLifecycleEnvir
       resetCloudSyncManager(projectId);
       resetServerProjectManager(projectId); // Fork (clowder server, B4)
       forgetProjectCloudSyncHook(projectId);
+      clearGitHubProjectMemoryState(projectId);
     },
     writeConfig: (projectId, groupPath) => {
       if (projectId === FREEDOM_PROJECT_ID) {

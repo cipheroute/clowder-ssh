@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
 
 import {
   buildGitHubItemAad,
@@ -45,9 +49,13 @@ import {
   GitHubRepoClientError,
 } from '../../../infrastructure/services/adapters/GitHubRepoAdapter.ts';
 import {
+  clearGitHubProjectMemoryState,
   createMemoryGitHubConflictStore,
   createMemoryGitHubSyncCacheStore,
+  GITHUB_LAST_SYNC_STORAGE_PREFIX,
   GitHubRepoManager,
+  runWindowGitHubProjectSync,
+  setGitHubRepoManagerForTests,
   type GitHubProjectRuntimeState,
 } from './githubRepoManager.ts';
 import { encodeGitHubItemId, type GitHubSyncVaultPayload } from './githubRepoSyncRound.ts';
@@ -1497,4 +1505,342 @@ test('concurrent syncGitHubProject calls on the same project serialize safely wi
   ]);
 
   assert.equal(r1.stats.pushedItems + r2.stats.pushedItems, 1);
+});
+
+test('real crypto.cjs + pins.cjs + cryptoSession.cjs: manageMembers(remove) survives 409 v1 retry & cold-cache readMeta, then enforces v2 pin rollback; changeRole admin updates cryptographic owners', async (t) => {
+  const require = createRequire(import.meta.url);
+  const cryptoMod = require('../../../electron/bridges/githubRepo/crypto.cjs');
+  const { createGitHubPinStore } = require('../../../electron/bridges/githubRepo/pins.cjs');
+  const { createCryptoSession } = require('../../../electron/bridges/githubRepo/cryptoSession.cjs');
+
+  const cloud = new InMemoryGitHubCloud();
+  const makeFakeSafeStorage = () => ({
+    isEncryptionAvailable: () => true,
+    encryptString: (plain: string) => Buffer.from(`enc:${Buffer.from(plain, 'utf8').toString('base64')}`, 'utf8'),
+    decryptString: (buf: Buffer) => {
+      const s = buf.toString('utf8');
+      if (!s.startsWith('enc:')) throw new Error('corrupt');
+      return Buffer.from(s.slice(4), 'base64').toString('utf8');
+    },
+  });
+
+  const makeRealActorBridge = (login: string, actorId: number) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `clowder-real-mgr-${login}-`));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const baseActor = cloud.createActorBridge(login);
+    const pinsStore = createGitHubPinStore({ dir });
+    const apiAdapter = {
+      getFile: async (owner: string, repo: string, filePath: string, ref?: string) => {
+        const res = await baseActor.bridge.getFile({ owner, repo, path: filePath, ref });
+        if (res.ok === false) throw Object.assign(new Error(res.error.message || res.error.code), { code: res.error.code });
+        return res;
+      },
+      putFile: async (owner: string, repo: string, filePath: string, content: string, message: string, sha?: string, opts?: { branch?: string }) => {
+        const res = await baseActor.bridge.putFile({ owner, repo, path: filePath, content, message, sha, branch: opts?.branch });
+        if (res.ok === false) throw Object.assign(new Error(res.error.message || res.error.code), { code: res.error.code });
+        return res;
+      },
+    };
+    const session = createCryptoSession({
+      dir,
+      safeStorage: makeFakeSafeStorage(),
+      pinsStore,
+      apiClient: apiAdapter,
+      getAccount: () => ({ id: actorId, login, name: login }),
+      cryptoMod,
+    });
+    const wrap = <T extends object>(fn: () => Promise<T> | T) =>
+      Promise.resolve()
+        .then(fn)
+        .then((res) => ({ ok: true as const, ...res }))
+        .catch((err: unknown) => ({
+          ok: false as const,
+          error: {
+            code: (err as { code?: string })?.code ?? 'unknown',
+            message: err instanceof Error ? err.message : String(err),
+          },
+        }));
+
+    const bridge: NetcattyGitHubRepoBridge = {
+      ...baseActor.bridge,
+      getDevicePublicKeys: () => wrap(() => session.getDevicePublicKeys()),
+      initProjectKey: (input) => wrap(() => session.initProjectKey(input)),
+      encryptItem: (input) => wrap(() => session.encryptItem(input)),
+      decryptItem: (input) => wrap(() => session.decryptItem(input)),
+      encryptMeta: (input) => wrap(() => session.encryptMeta(input)),
+      decryptMeta: (input) => wrap(() => session.decryptMeta(input)),
+      createInvite: (input) => wrap(() => session.createInvite(input)),
+      acceptInvite: (input) => wrap(() => session.acceptInvite(input)),
+      rotateProjectKey: (input) => wrap(() => session.rotateProjectKey(input)),
+      getPins: ({ projectId }) => wrap(() => ({ pin: session.getPin(projectId) })),
+      verifyPin: (input) => wrap(() => session.verifyPin(input)),
+    };
+    return { bridge, baseActor, pinsStore, session };
+  };
+
+  const alice = makeRealActorBridge('alice', 1);
+  const bob = makeRealActorBridge('bob', 2);
+  const carol = makeRealActorBridge('carol', 3);
+
+  const aliceMgr = makeActorManager(alice.bridge);
+  const bobMgr = makeActorManager(bob.bridge);
+  const carolMgr = makeActorManager(carol.bridge);
+
+  // 1. Alice creates project; Bob (write) and Carol (read) join
+  const created = await aliceMgr.createGitHubProject({
+    name: 'Real Crypto Team',
+    groupPath: 'Prod',
+    initialPayload: {
+      teamGroupPath: 'Prod',
+      hosts: [host('h1', { group: 'Prod', label: 'Prod-1', password: 'pw1' })],
+    },
+  });
+  let aliceProject = created.project;
+
+  const invBob = await aliceMgr.manageMembers(aliceProject, { type: 'add', username: 'bob', role: 'write' });
+  const invCarol = await aliceMgr.manageMembers(aliceProject, { type: 'add', username: 'carol', role: 'read' });
+  assert.equal(invBob.action, 'add');
+  assert.equal(invCarol.action, 'add');
+
+  const bobJoined = await bobMgr.joinGitHubProjectByInvite({ inviteCode: invBob.inviteCode });
+  await carolMgr.joinGitHubProjectByInvite({ inviteCode: invCarol.inviteCode });
+
+  // Capture a v1 envelope before rotation so we can verify rollback enforcement after rotation finishes
+  const repo = cloud.repos.get(`${aliceProject.owner}/${aliceProject.repo}`)!;
+  const h1Path = githubItemPath(encodeGitHubItemId('hosts', 'h1'));
+  const v1EnvelopeBefore = JSON.parse(repo.files.get(h1Path)!.content) as ItemEnvelope;
+
+  // 2. Simulate COLD sync cache (meta === null) AND a concurrent v1 item push during re-encryption (409 conflict retry!)
+  const coldAliceMgr = makeActorManager(alice.bridge);
+  let injectedRace = false;
+  // Pre-build Bob's concurrent v1 item synchronously so onBeforePut mutates synchronously
+  const bobRaceEnc = await bob.session.encryptItem({
+    projectId: aliceProject.projectId!,
+    itemId: encodeGitHubItemId('hosts', 'h1'),
+    revision: 2,
+    keyVersion: 1,
+    plaintext: {
+      v: 1,
+      kind: 'hosts',
+      entityId: 'h1',
+      category: 'hosts',
+      data: host('h1', { group: 'Prod', label: 'Bob-Concurrent-v1', password: 'pw1' }),
+      updatedBy: 'bob',
+      updatedAt: Date.now(),
+    },
+    updatedBy: 'bob',
+    updatedAt: Date.now(),
+  });
+  const raceHook = (filePath: string) => {
+    if (injectedRace) return;
+    if (filePath !== h1Path) {
+      alice.baseActor.onBeforePut = raceHook;
+      return;
+    }
+    injectedRace = true;
+    const raw = JSON.stringify(bobRaceEnc.envelope);
+    repo.files.set(h1Path, { sha: sha1Hex(raw), content: raw });
+  };
+  alice.baseActor.onBeforePut = raceHook;
+
+  const removedRes = await coldAliceMgr.manageMembers(aliceProject, { type: 'remove', username: 'carol' });
+  assert.equal(removedRes.action, 'remove');
+  assert.equal(removedRes.newKeyVersion, 2);
+  assert.equal(injectedRace, true, '409 conflict retry path ran during rotation');
+  aliceProject = { ...aliceProject, keyVersion: 2 };
+
+  // Pin MUST now be committed at v2, and decrypting the old v1 envelope MUST fail with project_key_rollback!
+  assert.equal(alice.pinsStore.getPin(aliceProject.projectId!).keyVersion, 2);
+  const v1Rollback = await alice.bridge.decryptItem({ projectId: aliceProject.projectId!, envelope: v1EnvelopeBefore });
+  assert.equal(v1Rollback.ok, false);
+  assert.equal(v1Rollback.error.code, 'project_key_rollback');
+
+  // Bob's concurrent v1 edit was preserved and re-encrypted under v2!
+  let bobVaultAfter: GitHubSyncVaultPayload = { teamGroupPath: 'Prod', hosts: [] };
+  await bobMgr.syncGitHubProject(bobJoined.project, {
+    localPayload: bobVaultAfter,
+    applyPayload: (p) => { bobVaultAfter = p; },
+  });
+  assert.equal(bobVaultAfter.hosts?.find((h) => h.id === 'h1')?.label, 'Bob-Concurrent-v1');
+  assert.equal(bob.pinsStore.getPin(aliceProject.projectId!).keyVersion, 2);
+
+  // 3. Promoting Bob to admin rotates & re-endorses cryptographic owners so Bob is in owners!
+  const promoted = await coldAliceMgr.manageMembers(aliceProject, { type: 'changeRole', username: 'bob', role: 'admin' });
+  assert.equal(promoted.action, 'changeRole');
+  assert.equal(promoted.newKeyVersion, 3);
+  assert.deepEqual(
+    promoted.owners?.map((o) => o.githubLogin).sort(),
+    ['alice', 'bob'],
+    'promoted admin must be added to cryptographic owners',
+  );
+  aliceProject = { ...aliceProject, keyVersion: 3 };
+
+  // Bob syncs -> adopts v3 pin with owners=[alice, bob], then demoting Bob removes Bob from owners (v4)!
+  await bobMgr.syncGitHubProject({ ...bobJoined.project, role: 'admin', keyVersion: 2 }, {
+    localPayload: bobVaultAfter,
+    applyPayload: (p) => { bobVaultAfter = p; },
+  });
+  assert.deepEqual(
+    bob.pinsStore.getPin(aliceProject.projectId!).owners.map((o: { githubLogin: string }) => o.githubLogin).sort(),
+    ['alice', 'bob'],
+  );
+
+  const demoted = await coldAliceMgr.manageMembers(aliceProject, { type: 'changeRole', username: 'bob', role: 'write' });
+  assert.equal(demoted.action, 'changeRole');
+  assert.equal(demoted.newKeyVersion, 4);
+  assert.deepEqual(
+    demoted.owners?.map((o) => o.githubLogin),
+    ['alice'],
+    'demoted admin must be removed from cryptographic owners',
+  );
+});
+
+test('manageMembers(list) 403 fallback, inspectRevision itemId mismatch rejection, personal aiRules/sftpBookmarks, and clearGitHubProjectMemoryState', async () => {
+  const cloud = new InMemoryGitHubCloud();
+  const aliceActor = cloud.createActorBridge('alice');
+  const aliceMgr = makeActorManager(aliceActor.bridge);
+
+  const created = await aliceMgr.createGitHubProject({
+    name: 'Hardening Checks',
+    groupPath: 'Sec',
+    initialPayload: {
+      teamGroupPath: 'Sec',
+      hosts: [host('h1', { group: 'Sec', label: 'H1' }), host('h2', { group: 'Sec', label: 'H2' })],
+    },
+  });
+
+  // 1. listCollaborators 403 falls back cleanly to .clowder/members.json
+  const forbiddenBridge: NetcattyGitHubRepoBridge = {
+    ...aliceActor.bridge,
+    listCollaborators: async () => ({
+      ok: false,
+      error: { code: 'forbidden', status: 403, message: 'Forbidden for Fine-grained PAT' },
+    }),
+  };
+  const fallbackMgr = makeActorManager(forbiddenBridge);
+  const listed = await fallbackMgr.manageMembers(created.project, { type: 'list' });
+  assert.equal(listed.action, 'list');
+  assert.equal(listed.members.length, 1);
+  assert.equal(listed.members[0].login, 'alice');
+
+  // 2. inspectRevision rejects path-swapped item envelope (envelope.itemId !== parsedPath.itemId)
+  const storedRepo = cloud.repos.get(`${created.project.owner}/${created.project.repo}`)!;
+  const h1Path = githubItemPath(encodeGitHubItemId('hosts', 'h1'));
+  const h2Path = githubItemPath(encodeGitHubItemId('hosts', 'h2'));
+  const h2File = storedRepo.files.get(h2Path)!;
+  const swappedCommitSha = 'deadbeef00001111222233334444555566667777';
+  const swappedSnap = new Map(storedRepo.files);
+  swappedSnap.set(h1Path, { sha: h2File.sha, content: h2File.content });
+  storedRepo.commits.push({
+    sha: swappedCommitSha,
+    treeSha: 'tree-swap',
+    message: 'tampered swap',
+    authorLogin: 'mallory',
+    committedAt: new Date().toISOString(),
+    changedPath: h1Path,
+    snapshot: swappedSnap,
+  });
+  await assert.rejects(
+    aliceMgr.inspectRevision(created.project, swappedCommitSha),
+    (err: unknown) => err instanceof GitHubRepoClientError && err.code === 'decrypt_failed',
+  );
+
+  // 3. Personal GitHub window sync roundtrips aiRules (without API keys) and strips inline host.sftpBookmarks when sftpBookmarks=false
+  const storageMap = new Map<string, string>();
+  const origLocalStorage = (globalThis as { localStorage?: unknown }).localStorage;
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => { storageMap.set(k, String(v)); },
+      removeItem: (k: string) => { storageMap.delete(k); },
+      clear: () => { storageMap.clear(); },
+    },
+  });
+  try {
+    const personal = await aliceMgr.setupPersonalGitHubVault();
+    const personalProject: GitHubProjectRecord = {
+      ...personal.project,
+      syncCategories: {
+        hosts: true,
+        credentials: true,
+        snippets: true,
+        portForwarding: true,
+        sftpBookmarks: false,
+        knownHosts: true,
+        notes: true,
+        aiRules: true,
+      },
+    };
+    setGitHubRepoManagerForTests(aliceMgr);
+
+    let appliedAiRules: unknown = null;
+    await runWindowGitHubProjectSync(personalProject.id, {
+      trigger: 'manual',
+      project: personalProject,
+      manager: aliceMgr,
+      getLocalData: () => ({
+        hosts: [{ ...host('hp1', { group: '' }), sftpBookmarks: [{ id: 'bm-local', label: 'Local', path: '/tmp' }] } as never],
+        keys: [],
+        identities: [],
+        proxyProfiles: [],
+        snippets: [],
+        customGroups: [],
+        snippetPackages: [],
+        groupConfigs: [],
+        knownHosts: [],
+        aiRules: { commandBlocklist: ['rm -rf /'], apiKey: 'sk-LEAK' } as never,
+      }),
+      applyResult: (res) => {
+        appliedAiRules = res.aiRules;
+      },
+    });
+    const personalRepo = cloud.repos.get(`${personalProject.owner}/${personalProject.repo}`)!;
+    const hp1Enc = personalRepo.files.get(githubItemPath(encodeGitHubItemId('hosts', 'hp1')))!;
+    assert.equal(hp1Enc.content.includes('bm-local'), false);
+    for (const [, f] of personalRepo.files) {
+      assert.equal(f.content.includes('sk-LEAK'), false);
+    }
+
+    // 2nd device pulls personal vault and receives sanitized aiRules via TeamSyncApplyResult.aiRules
+    const device2Mgr = makeActorManager(aliceActor.bridge);
+    await runWindowGitHubProjectSync(personalProject.id, {
+      trigger: 'manual',
+      project: personalProject,
+      manager: device2Mgr,
+      getLocalData: () => ({
+        hosts: [],
+        keys: [],
+        identities: [],
+        proxyProfiles: [],
+        snippets: [],
+        customGroups: [],
+        snippetPackages: [],
+        groupConfigs: [],
+        knownHosts: [],
+      }),
+      applyResult: (res) => {
+        appliedAiRules = res.aiRules;
+      },
+    });
+    assert.deepEqual((appliedAiRules as { commandBlocklist?: string[] })?.commandBlocklist, ['rm -rf /']);
+
+    // 4. clearGitHubProjectMemoryState removes in-memory runtime state and clowder_github_last_sync_v1:* keys
+    storageMap.set(`${GITHUB_LAST_SYNC_STORAGE_PREFIX}${personalProject.id}`, '12345');
+    storageMap.set(`${GITHUB_LAST_SYNC_STORAGE_PREFIX}personal`, '12345');
+    assert.ok(aliceMgr.getProjectState(personalProject).lastSyncedAt !== null);
+    assert.ok(aliceMgr.getProjectState(personalProject).lastStats !== null);
+    clearGitHubProjectMemoryState(personalProject.id, personalProject.projectId);
+    assert.equal(aliceMgr.getProjectState(personalProject).lastSyncedAt, null);
+    assert.equal(aliceMgr.getProjectState(personalProject).lastStats, null);
+    assert.equal(storageMap.has(`${GITHUB_LAST_SYNC_STORAGE_PREFIX}${personalProject.id}`), false);
+    assert.equal(storageMap.has(`${GITHUB_LAST_SYNC_STORAGE_PREFIX}personal`), false);
+  } finally {
+    setGitHubRepoManagerForTests(null);
+    if (origLocalStorage === undefined) {
+      delete (globalThis as { localStorage?: unknown }).localStorage;
+    } else {
+      Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: origLocalStorage });
+    }
+  }
 });

@@ -10,7 +10,15 @@ const { spawn } = require("node:child_process");
 const { EventEmitter } = require("node:events");
 
 const steps = require("./sshDeploySteps.cjs");
-const { createVpsDeployer, DEFAULT_INSTALL_SCRIPT_PATH, DEFAULT_RELEASE_URL } = require("./sshDeploy.cjs");
+const {
+  createVpsDeployer,
+  openClowderSshSession,
+  resolveLatestServerReleaseUrl,
+  readInstallScriptFile,
+  DEFAULT_INSTALL_SCRIPT_PATH,
+  DEFAULT_RELEASE_API_URL,
+  DEFAULT_RELEASE_URL,
+} = require("./sshDeploy.cjs");
 const deployBridge = require("./sshDeployBridge.cjs");
 
 const SAMPLE_SETUP_CODE = "AbCdEfGhIjKlMnOpQrStUvWxYz012345";
@@ -75,11 +83,37 @@ function samplePreflightStdout({
   ].join("\n");
 }
 
-function makeMockFetch({ version = "0.5.0", instanceId = "0123456789abcdef0123456789abcdef" } = {}) {
+function makeMockFetch({
+  version = "0.5.0",
+  instanceId = "0123456789abcdef0123456789abcdef",
+  releases = [
+    {
+      tag_name: "v2.1.0",
+      draft: false,
+      prerelease: false,
+      published_at: "2026-04-02T00:00:00Z",
+      assets: [{ name: "Clowder-2.1.0-linux-x64.AppImage" }],
+    },
+    {
+      tag_name: "server-v0.5.0",
+      draft: false,
+      prerelease: false,
+      published_at: "2026-04-01T00:00:00Z",
+      assets: [{ name: "clowder-server-linux-amd64" }, { name: "SHA256SUMS" }, { name: "SHA256SUMS.sig" }],
+    },
+  ],
+} = {}) {
   const calls = [];
   const fetchImpl = async (url) => {
-    calls.push(url);
-    if (String(url).endsWith("/v1/info")) {
+    const str = String(url);
+    calls.push(str);
+    if (str === DEFAULT_RELEASE_API_URL || str.includes("/repos/cipheroute/clowder-ssh/releases")) {
+      return new Response(JSON.stringify(releases), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (str.endsWith("/v1/info")) {
       return new Response(JSON.stringify({
         name: "clowder-server",
         version,
@@ -445,6 +479,7 @@ test("fresh VPS deploy with sslip auto-domain runs full pipeline and redacts sec
       if (command.includes("install") && command.includes("--setup-code-file")) {
         assert.ok(command.includes("--domain '203-0-113-10.sslip.io'"));
         assert.ok(command.includes("--non-interactive"));
+        assert.ok(command.includes("--release-url 'https://github.com/cipheroute/clowder-ssh/releases/download/server-v0.5.0'"));
         onStdout?.("[CLOWDER_STEP:preflight]\n[CLOWDER_STEP:install]\n==> Пакеты\n[CLOWDER_STEP:https]\nHTTPS работает: https://203-0-113-10.sslip.io\n[CLOWDER_STEP:ready]\n");
         return { stdout: "ok\n", stderr: "", code: 0 };
       }
@@ -478,7 +513,7 @@ test("fresh VPS deploy with sslip auto-domain runs full pipeline and redacts sec
   assert.equal(res.setupCode, SAMPLE_SETUP_CODE);
   assert.equal(res.version, "0.4.2");
   assert.equal(res.fingerprint, "sha256:aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899");
-  assert.deepEqual(fetchCalls, [`${serverUrl}/v1/info`]);
+  assert.deepEqual(fetchCalls, [DEFAULT_RELEASE_API_URL, `${serverUrl}/v1/info`]);
 
   const stepOrder = [];
   for (const e of progress) {
@@ -742,6 +777,7 @@ test("cancel(deployId) aborts an in-flight deploy mid-install and cleans up remo
 
   const deployer = createVpsDeployer({
     installScriptContent: "#!/usr/bin/env bash\necho ok\n",
+    fetchImpl: makeMockFetch().fetchImpl,
     sshExecutor: async ({ command, signal }) => {
       if (command.includes(steps.PREFLIGHT_BEGIN)) {
         return { stdout: samplePreflightStdout(), stderr: "", code: 0 };
@@ -876,6 +912,7 @@ test("sshDeployBridge cancels active deploy when sender webContents is destroyed
 
   deployBridge.registerHandlers(ipcMain, {
     installScriptContent: "#!/usr/bin/env bash\necho ok\n",
+    fetchImpl: makeMockFetch().fetchImpl,
     sshExecutor: async ({ command, signal }) => {
       if (command.includes(steps.PREFLIGHT_BEGIN)) return { stdout: samplePreflightStdout(), stderr: "", code: 0 };
       if (command.includes("base64 -d >")) return { stdout: "", stderr: "", code: 0 };
@@ -957,6 +994,7 @@ test("deploy surfaces blocking preflight errors (unsupported OS, missing sudo, p
   // 4. Upload SHA-256 mismatch (exit 42)
   const mismatchDeployer = createVpsDeployer({
     installScriptContent: "#!/usr/bin/env bash\necho ok\n",
+    fetchImpl: makeMockFetch().fetchImpl,
     sshExecutor: async ({ command }) => {
       if (command.includes(steps.PREFLIGHT_BEGIN)) return { stdout: samplePreflightStdout(), stderr: "", code: 0 };
       if (command.includes("base64 -d >")) return { stdout: "", stderr: "upload sha256 mismatch", code: 42 };
@@ -972,6 +1010,7 @@ test("deploy surfaces blocking preflight errors (unsupported OS, missing sudo, p
   const badSudoPw = "WrongSudoPassword#999";
   const badSudoDeployer = createVpsDeployer({
     installScriptContent: "#!/usr/bin/env bash\necho ok\n",
+    fetchImpl: makeMockFetch().fetchImpl,
     sshExecutor: async ({ command }) => {
       if (command.includes(steps.PREFLIGHT_BEGIN)) {
         return { stdout: samplePreflightStdout({ uid: "1000", user: "bob", sudo: "/usr/bin/sudo", sudoNoPass: "no" }), stderr: "", code: 0 };
@@ -1042,6 +1081,7 @@ test("execCommand transport adapter supports preflight and rejects stdin command
   const calls = [];
   const deployer = createVpsDeployer({
     installScriptContent: "#!/usr/bin/env bash\necho ok\n",
+    fetchImpl: makeMockFetch().fetchImpl,
     execCommand: async (_event, payload) => {
       calls.push(payload);
       return { stdout: samplePreflightStdout(), stderr: "", code: 0 };
@@ -1481,4 +1521,189 @@ test("DEFAULT_RELEASE_URL points to public cipheroute/clowder-ssh releases", () 
     DEFAULT_RELEASE_URL,
     "https://github.com/cipheroute/clowder-ssh/releases/latest/download",
   );
+});
+
+test("readInstallScriptFile falls back to process.resourcesPath/server/install.sh when default path is missing", (t) => {
+  const tmpRes = fs.mkdtempSync(path.join(os.tmpdir(), "clowder-res-test-"));
+  t.after(() => fs.rmSync(tmpRes, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(tmpRes, "server"), { recursive: true });
+  fs.writeFileSync(path.join(tmpRes, "server", "install.sh"), "#!/usr/bin/env bash\necho from-resources\n", "utf8");
+
+  const content = readInstallScriptFile({
+    installScriptPath: path.join(tmpRes, "nonexistent", "install.sh"),
+    resourcesPath: tmpRes,
+  });
+  assert.match(content, /from-resources/);
+
+  assert.throws(
+    () => readInstallScriptFile({
+      overridePath: path.join(tmpRes, "explicit-missing.sh"),
+      resourcesPath: tmpRes,
+    }),
+    (err) => err.code === "install_failed",
+    "explicit overridePath must not silently fall back to resourcesPath",
+  );
+});
+
+test("resolveLatestServerReleaseUrl targets newest published server-v* release with SHA256SUMS.sig and rejects missing releases", async () => {
+  const mixedReleases = [
+    { tag_name: "v2.5.0", draft: false, prerelease: false, published_at: "2026-06-01T00:00:00Z", assets: [{ name: "Clowder.dmg" }] },
+    { tag_name: "server-v0.9.0", draft: true, prerelease: false, published_at: "2026-06-01T00:00:00Z", assets: [{ name: "SHA256SUMS.sig" }] },
+    { tag_name: "server-v0.8.0-rc1", draft: false, prerelease: true, published_at: "2026-06-01T00:00:00Z", assets: [{ name: "SHA256SUMS.sig" }] },
+    { tag_name: "server-v0.7.0", draft: false, prerelease: false, published_at: "2026-05-20T00:00:00Z", assets: [{ name: "SHA256SUMS" }] },
+    { tag_name: "server-v0.4.2", draft: false, prerelease: false, published_at: "2026-05-01T00:00:00Z", assets: [{ name: "SHA256SUMS.sig" }] },
+    { tag_name: "server-v0.6.1", draft: false, prerelease: false, published_at: "2026-05-10T00:00:00Z", assets: [{ name: "SHA256SUMS.sig" }] },
+  ];
+  const resolved = await resolveLatestServerReleaseUrl({
+    fetchImpl: async () => new Response(JSON.stringify(mixedReleases), { status: 200 }),
+  });
+  assert.equal(resolved, "https://github.com/cipheroute/clowder-ssh/releases/download/server-v0.6.1");
+
+  // Only desktop releases present -> actionable error
+  await assert.rejects(
+    () => resolveLatestServerReleaseUrl({
+      fetchImpl: async () => new Response(JSON.stringify([mixedReleases[0]]), { status: 200 }),
+    }),
+    (err) => err.code === "install_failed" && err.details === "no_server_release" && /server-v\*/.test(err.message),
+  );
+
+  // Explicit config.releaseUrl skips GitHub API lookup entirely
+  const serverUrl = "https://203-0-113-10.sslip.io";
+  const paste = makePasteCode(serverUrl);
+  const { fetchImpl, calls } = makeMockFetch({ version: "0.6.1" });
+  const customRelease = "https://releases.internal.example/clowder-v0.6.1";
+  let sawCustomUrl = false;
+  const deployer = createVpsDeployer({
+    installScriptContent: "#!/usr/bin/env bash\necho ok\n",
+    fetchImpl,
+    getTlsFingerprint: async () => "sha256:abcd",
+    sshExecutor: async ({ command }) => {
+      if (command.includes(steps.PREFLIGHT_BEGIN)) return { stdout: samplePreflightStdout(), stderr: "", code: 0 };
+      if (command.includes("base64 -d >")) return { stdout: "", stderr: "", code: 0 };
+      if (command.includes("--setup-code-file")) {
+        sawCustomUrl = command.includes(`--release-url '${customRelease}'`);
+        return { stdout: "[CLOWDER_STEP:ready]\n", stderr: "", code: 0 };
+      }
+      if (command.includes(steps.CODE_BEGIN)) return { stdout: `${steps.CODE_BEGIN}\n${paste}\n${steps.CODE_END}\n`, stderr: "", code: 0 };
+      return { stdout: "", stderr: "", code: 0 };
+    },
+  });
+  const res = await deployer.deploy({
+    target: { host: "203.0.113.10", port: 22, username: "root", authMethod: "agent" },
+    domainMode: "sslip",
+    releaseUrl: customRelease,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(sawCustomUrl, true);
+  assert.deepEqual(calls, [`${serverUrl}/v1/info`]);
+});
+
+test("openClowderSshSession enables prepareSystemSshAgentForAuth for authMethod='agent' and redacts ssh2 errors", async () => {
+  const preparedOpts = [];
+  const authHandlerInputs = [];
+  const connectCalls = [];
+  const fakeAgent = { type: "system-agent-stub" };
+
+  class FakeSSHClient extends EventEmitter {
+    connect(opts) {
+      connectCalls.push(opts);
+      queueMicrotask(() => this.emit("ready"));
+    }
+    end() {}
+    destroy() {}
+  }
+
+  const baseStack = {
+    SSHClient: FakeSSHClient,
+    resolveSshConnectionTimeouts: () => ({ tcpConnectTimeoutMs: 5000, authReadyTimeoutMs: 5000 }),
+    runWhenProxyConnectionReady: (_sock, cb) => cb(),
+    buildAlgorithms: () => ({}),
+    NetcattyAgent: class {},
+    getSshAgentSocket: () => "/tmp/unused.sock",
+    prepareSystemSshAgentForAuth: async (opts) => {
+      preparedOpts.push(opts);
+      return opts.useSshAgent === true ? fakeAgent : null;
+    },
+    findAllDefaultPrivateKeys: async () => [],
+    preparePrivateKeyForAuth: async () => null,
+    loadIdentityFileForAuth: async () => null,
+    isPassphraseCancelledError: () => false,
+    buildAuthHandler: (opts) => {
+      authHandlerInputs.push(opts);
+      return { authPhase: { hadPartialSuccess: false } };
+    },
+    applyAuthToConnOpts: () => {},
+    executeBoundedSshCommand: async () => {
+      throw new Error("Command failed with password VaultResolvedSecret!88");
+    },
+  };
+
+  // authMethod: "agent" WITHOUT useSshAgent: true must still run prepareSystemSshAgentForAuth
+  const session = await openClowderSshSession(
+    { host: "203.0.113.10", port: 22, username: "root", authMethod: "agent", password: "VaultResolvedSecret!88" },
+    { sshStack: baseStack },
+  );
+  assert.equal(preparedOpts.length, 1);
+  assert.equal(preparedOpts[0].useSshAgent, true);
+  assert.equal(connectCalls[0].agent, fakeAgent);
+  assert.equal(authHandlerInputs[0].sshAgentSocketOverride, undefined);
+  assert.equal(authHandlerInputs[0].allowAgentFallback, true);
+
+  // exec error must redact target secrets
+  await assert.rejects(
+    () => session.exec("echo hi"),
+    (err) => err.code === "ssh_connect_failed"
+      && !err.message.includes("VaultResolvedSecret!88")
+      && err.message.includes("[REDACTED]"),
+  );
+  await session.close();
+
+  // connect error must also redact target secrets
+  class FailingSSHClient extends EventEmitter {
+    connect() {
+      queueMicrotask(() => {
+        const err = new Error("All configured authentication methods failed for SshConnSecret!99");
+        err.level = "client-authentication";
+        this.emit("error", err);
+      });
+    }
+    end() {}
+    destroy() {}
+  }
+  await assert.rejects(
+    () => openClowderSshSession(
+      { host: "203.0.113.10", port: 22, username: "root", authMethod: "password", password: "SshConnSecret!99" },
+      { sshStack: { ...baseStack, SSHClient: FailingSSHClient } },
+    ),
+    (err) => err.code === "ssh_auth_failed"
+      && !err.message.includes("SshConnSecret!99")
+      && err.message.includes("[REDACTED]"),
+  );
+});
+
+test("validateHostAddress accepts bracketed IPv6 targets and rejects bracketed injections; createProgressParser separates stdout/stderr buffers", () => {
+  assert.equal(steps.validateHostAddress("[2001:db8::1]"), "2001:db8::1");
+  assert.equal(steps.validateHostAddress("[::1]"), "::1");
+  assert.equal(steps.validateHostAddress("2001:db8::1"), "2001:db8::1");
+  for (const bad of ["[example.com]", "[203.0.113.10]", "[2001:db8::1];id", "[2001:db8::1;id]", "[]"]) {
+    assert.throws(() => steps.validateHostAddress(bad), (err) => err.code === "bad_input", bad);
+  }
+
+  const parser = steps.createProgressParser({ deployId: "dep-streams" });
+  assert.deepEqual(parser.push("[CLOWDER_STEP:install] Installing ", "stdout"), []);
+  assert.deepEqual(parser.push("warning: stderr ", "stderr"), []);
+  const outEvents = parser.push("packages\n", "stdout");
+  assert.equal(outEvents.length, 1);
+  assert.equal(outEvents[0].step, "install");
+  assert.equal(outEvents[0].message, "Installing packages");
+
+  const errEvents = parser.push("line\n", "stderr");
+  assert.equal(errEvents.length, 1);
+  assert.equal(errEvents[0].logLine, "warning: stderr line");
+
+  // Unterminated partial lines on both streams flush independently
+  assert.deepEqual(parser.push("tail-out", "stdout"), []);
+  assert.deepEqual(parser.push("tail-err", "stderr"), []);
+  const flushed = parser.flush();
+  assert.deepEqual(flushed.map((e) => e.logLine), ["tail-out", "tail-err"]);
 });

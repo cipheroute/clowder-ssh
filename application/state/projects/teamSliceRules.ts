@@ -91,7 +91,19 @@ import {
   type ProjectSplitItem,
   type ProjectSplitPlan,
 } from '../../../domain/projectSpaces';
-import { readClowderMetaFor, type ClowderMetaRemoved } from '../../../domain/clowderProjects';
+import { FREEDOM_PROJECT_ID, readClowderMetaFor, type ClowderMetaRemoved } from '../../../domain/clowderProjects';
+import type { Host } from '../../../domain/models';
+import {
+  type ProjectCategoryPayload,
+  type ProjectCategoryScope,
+} from '../../../domain/projectCategories';
+import {
+  normalizeProjectSyncCategories,
+  sanitizeProjectAiRules,
+  usesLegacyBucketPayloadFormat,
+  type ProjectSyncCategories,
+  type ProjectSyncCategoriesInput,
+} from '../../../domain/projectSyncScope';
 import type { SyncPayload } from '../../../domain/sync';
 import {
   applyTeamPayload,
@@ -120,6 +132,17 @@ import {
 } from '../../../domain/teamSync';
 import type { SyncVaultChannel } from '../../../domain/syncVault';
 import {
+  applyProjectCategoriesToLocal,
+  mergeProjectCategoryPayloads,
+} from './projectCategoryApply';
+import {
+  attachProjectCategoriesToTeamPayload,
+  filterDeletionsForEnabledCategories,
+  preserveDisabledCategoriesForBucketUpload,
+  sliceProjectCategories,
+  type ProjectCategoryLocalVault,
+} from './projectCategorySlice';
+import {
   addProjectCopies,
   projectScopeFor,
   readProjectCopies,
@@ -127,6 +150,7 @@ import {
   readProjectSpaceMembers,
   readProjectSpaceSnapshot,
   readProjectSpaces,
+  readProjectSyncCategories,
   writeProjectSpaceMembers,
   type ProjectSpaceSnapshot,
   type StoredSpaceMembers,
@@ -388,21 +412,89 @@ export const LEGACY_TEAM_SLICE_RULES: TeamSliceRules = Object.freeze({
  * are never pulled, overwritten or uploaded by reference. With no other
  * project this is `LEGACY_TEAM_SLICE_RULES` itself (byte for byte 1.0.0).
  */
-export function legacyTeamSliceRulesAmong(projectId: string, projects: readonly ProjectSpace[]): TeamSliceRules {
+export function legacyTeamSliceRulesAmong(
+  projectId: string,
+  projects: readonly ProjectSpace[],
+  syncCategories?: ProjectSyncCategories | ProjectSyncCategoriesInput | null,
+): TeamSliceRules {
   const others = projects.filter((project) => project.id !== projectId);
-  if (others.length === 0) return LEGACY_TEAM_SLICE_RULES;
+  const categories = normalizeProjectSyncCategories(syncCategories, 'legacy');
+  const legacyFormat = usesLegacyBucketPayloadFormat(projectId, categories);
+  if (others.length === 0 && legacyFormat) return LEGACY_TEAM_SLICE_RULES;
   const otherListed = otherProjectsMembers(projectId, projects);
-  const rules: TeamSliceRules = {
-    ...LEGACY_TEAM_SLICE_RULES,
-    forRound: () => rules,
-    slice: (data, groupPath) => withoutCredentialIds(buildTeamPayload(data, groupPath), otherListed),
-    pull: (input) => withoutCredentialIds(resolveTeamPull(input), otherListed),
-    apply: (local, remote, groupPath, options) =>
-      applyTeamPayload(local, withoutCredentialIds(remote, otherListed), groupPath, options),
-    otherProjectItems: (data) => findOtherProjectItems(data, projectId, projects),
-    withSplit: () => rules,
+  const otherGroupPaths = others.map((project) => project.groupPath).filter(Boolean);
+  const buildWithCategories = (file: SyncPayload | null, base: SyncPayload | null): TeamSliceRules => {
+    const catOpts = legacyFormat ? {} : { syncCategories: categories, projectId, otherGroupPaths };
+    const rules: TeamSliceRules = {
+      ...LEGACY_TEAM_SLICE_RULES,
+      forRound: (nextFile, nextBase) => (legacyFormat ? rules : buildWithCategories(nextFile, nextBase)),
+      slice: (data, groupPath) =>
+        withoutCredentialIds(buildTeamPayload(data, groupPath, catOpts), otherListed),
+      view: (payload, groupPath) => projectTeamPayload(payload, groupPath, catOpts),
+      normalizeFile: (remoteFile, local, remoteBase, groupPath) =>
+        projectTeamPayload(stripSyncPayloadEncryptedCredentials(healPoisonedSecretsForMerge(remoteFile, local, remoteBase)), groupPath, catOpts),
+      pull: (input) => {
+        const basePull = withoutCredentialIds(resolveTeamPull(input), otherListed);
+        if (legacyFormat) return basePull;
+        const mergedCats = mergeProjectCategoryPayloads(
+          input.local as ProjectCategoryPayload,
+          input.remote as ProjectCategoryPayload,
+          { groupPath: String(input.teamPath), projectId, otherGroupPaths, projectHosts: basePull.hosts },
+          { base: (input.agreedBase ?? input.storedBase ?? null) as ProjectCategoryPayload | null, syncCategories: categories },
+        );
+        return {
+          ...basePull,
+          ...(categories.credentials ? {} : { keys: [], identities: [], proxyProfiles: [] }),
+          ...(categories.snippets ? {} : { snippets: [], snippetPackages: [] }),
+          ...(categories.notes && (mergedCats.notes || mergedCats.noteGroups)
+            ? { notes: mergedCats.notes ?? [], noteGroups: mergedCats.noteGroups ?? [] }
+            : {}),
+          ...(categories.portForwarding && mergedCats.portForwardingRules
+            ? { portForwardingRules: mergedCats.portForwardingRules }
+            : {}),
+          ...(categories.knownHosts && mergedCats.knownHosts ? { knownHosts: mergedCats.knownHosts } : {}),
+          ...(categories.sftpBookmarks && mergedCats.sftpBookmarks ? { sftpBookmarks: mergedCats.sftpBookmarks } : {}),
+          ...(categories.aiRules && mergedCats.aiRules ? { aiRules: mergedCats.aiRules } : {}),
+        };
+      },
+      apply: (local, remote, groupPath, options) => {
+        const team = applyTeamPayload(
+          local,
+          withoutCredentialIds(remote, otherListed),
+          groupPath,
+          legacyFormat ? options : { ...options, ...catOpts },
+        );
+        if (legacyFormat) return team;
+        return applyExtendedCategoriesToResult(
+          local,
+          remote,
+          team,
+          { groupPath, projectId, otherGroupPaths, projectHosts: team.hosts },
+          categories,
+        );
+      },
+      guardPush: (input) => {
+        const guarded = guardTeamPushDeletions(input);
+        if (legacyFormat) return guarded;
+        return {
+          payload: preserveDisabledCategoriesForBucketUpload(guarded.payload, file ?? input.remote, categories),
+          kept: {
+            hosts: guarded.kept.hosts,
+            snippets: categories.snippets ? guarded.kept.snippets : [],
+          },
+        };
+      },
+      forUpload: (payload) =>
+        (legacyFormat ? payload : preserveDisabledCategoriesForBucketUpload(payload, file ?? base, categories)),
+      unreadableBeforeNetwork: (data, groupPath) =>
+        (categories.credentials ? listTeamUnreadableCredentials(buildTeamPayload(data, groupPath, catOpts)) : []),
+      unreadable: (local) => (categories.credentials ? listTeamUnreadableCredentials(local) : []),
+      otherProjectItems: (data) => findOtherProjectItems(data, projectId, projects),
+      withSplit: () => rules,
+    };
+    return rules;
   };
-  return rules;
+  return buildWithCategories(null, null);
 }
 
 // ---------------------------------------------------------------------------
@@ -420,6 +512,118 @@ export interface ProjectSliceRulesContext {
   readCopies?(): CopiesMap;
   /** A2d: add entries to `copies_v1`; false: not written (absent: not recorded). */
   addCopies?(added: CopiesMap): boolean;
+  /** Fork (clowder v2): user-selectable sync categories from `clowder_projects_v1`. */
+  syncCategories?: ProjectSyncCategories | ProjectSyncCategoriesInput | null;
+}
+
+/**
+ * Project enabled v2 category fields from `source` onto a projected `TeamSyncPayload`,
+ * stripping disabled categories and disabled-category deletion records.
+ */
+function projectCategoryView(
+  baseView: TeamSyncPayload,
+  source: Partial<SyncPayload> & ProjectCategoryPayload,
+  scope: ProjectCategoryScope,
+  categories: ProjectSyncCategories,
+): TeamSyncPayload {
+  const sliced = attachProjectCategoriesToTeamPayload(
+    baseView,
+    {
+      hosts: baseView.hosts ?? [],
+      snippets: baseView.snippets ?? [],
+      snippetPackages: baseView.snippetPackages ?? [],
+      notes: source.notes,
+      noteGroups: source.noteGroups,
+      portForwardingRules: source.portForwardingRules,
+      knownHosts: source.knownHosts,
+      sftpBookmarks: source.sftpBookmarks,
+      aiRules: source.aiRules,
+      settings: source.settings,
+    },
+    scope,
+    categories,
+  );
+  const next: TeamSyncPayload = { ...sliced };
+  // Do not fabricate empty arrays for v2 categories absent on the source payload.
+  if (!Array.isArray(source.notes) && !Array.isArray(source.noteGroups)) {
+    delete next.notes;
+    delete next.noteGroups;
+  }
+  if (!Array.isArray(source.portForwardingRules)) {
+    delete next.portForwardingRules;
+  }
+  if (!Array.isArray(source.knownHosts)) {
+    delete next.knownHosts;
+  }
+  if (!Array.isArray(source.sftpBookmarks)) {
+    delete next.sftpBookmarks;
+  }
+  if (source.aiRules === undefined && source.settings?.ai === undefined) {
+    delete next.aiRules;
+  }
+  if (next.syncMeta?.deletions && next.syncMeta.deletions.length > 0) {
+    const filtered = filterDeletionsForEnabledCategories(next.syncMeta.deletions, categories);
+    if (filtered.length !== next.syncMeta.deletions.length) {
+      next.syncMeta = { ...next.syncMeta, deletions: filtered };
+    }
+  }
+  return next;
+}
+
+/**
+ * Apply enabled extended v2 categories from `incoming` into `local` via
+ * `applyProjectCategoriesToLocal`, attaching ONLY updated enabled fields onto
+ * `result` and leaving disabled categories completely untouched.
+ */
+function applyExtendedCategoriesToResult(
+  local: TeamSyncLocalData,
+  incoming: Partial<SyncPayload> & ProjectCategoryPayload,
+  result: TeamSyncApplyResult,
+  scope: ProjectCategoryScope,
+  categories: ProjectSyncCategories,
+): TeamSyncApplyResult {
+  const catApplied = applyProjectCategoriesToLocal(
+    local as ProjectCategoryLocalVault,
+    incoming,
+    scope,
+    {
+      syncCategories: categories,
+      mode: 'replace-scoped',
+      projectHostsAfterApply: result.hosts,
+    },
+  );
+  const next: TeamSyncApplyResult = { ...result };
+  if (categories.notes && (Array.isArray(incoming.notes) || Array.isArray(incoming.noteGroups))) {
+    if (catApplied.local.notes !== undefined) next.notes = catApplied.local.notes;
+    if (catApplied.local.noteGroups !== undefined) next.noteGroups = catApplied.local.noteGroups;
+  }
+  if (categories.portForwarding && Array.isArray(incoming.portForwardingRules)) {
+    if (catApplied.local.portForwardingRules !== undefined) {
+      next.portForwardingRules = catApplied.local.portForwardingRules;
+    }
+  }
+  if (categories.knownHosts && Array.isArray(incoming.knownHosts)) {
+    if (catApplied.local.knownHosts !== undefined) {
+      next.knownHosts = catApplied.local.knownHosts;
+    }
+  }
+  if (categories.sftpBookmarks && Array.isArray(incoming.sftpBookmarks)) {
+    if (catApplied.local.sftpBookmarks !== undefined) {
+      next.sftpBookmarks = catApplied.local.sftpBookmarks;
+    }
+  }
+  if (categories.aiRules && (incoming.aiRules !== undefined || incoming.settings?.ai !== undefined)) {
+    if (catApplied.local.aiRules !== undefined) {
+      next.aiRules = catApplied.local.aiRules;
+    }
+    if (catApplied.local.settings?.ai !== undefined) {
+      const sanitizedAi = sanitizeProjectAiRules(catApplied.local.settings.ai);
+      if (Object.keys(sanitizedAi).length > 0) {
+        next.settings = { ai: sanitizedAi };
+      }
+    }
+  }
+  return next;
 }
 
 const withoutCredentials = <T extends TeamSyncLocalData>(data: T): T => ({
@@ -516,6 +720,17 @@ export function createProjectSliceRules(
     return minusCredentialIds(notListed, elsewhere);
   };
   const scopeOf = (groupPath: string): ProjectGroupScope => projectScopeFor(snapshot, groupPath);
+  const categories = normalizeProjectSyncCategories(context.syncCategories, 'legacy');
+  const legacyFormat = usesLegacyBucketPayloadFormat(snapshot.project.id, categories);
+  const categoryScopeOf = (groupPath: string, hosts?: readonly Host[]): ProjectCategoryScope => {
+    const scope = scopeOf(groupPath);
+    return {
+      groupPath: scope.groupPath,
+      otherGroupPaths: scope.otherGroupPaths,
+      projectId: snapshot.project.uid,
+      ...(hosts ? { projectHosts: hosts } : {}),
+    };
+  };
   const hashScopeOf = (groupPath: string, hosts: ReadonlyArray<{ id: string; group?: string }> | undefined): ProjectItemHashScope => {
     const scope = scopeOf(groupPath);
     return { ...scope, hostIds: (hosts ?? []).filter((host) => isPathInTeamScope(host?.group, scope.groupPath)).map((host) => host.id) };
@@ -524,40 +739,136 @@ export function createProjectSliceRules(
   const rules: TeamSliceRules = {
     byList: true,
     forRound: (file, base) => createProjectSliceRules(context, { file, base }),
-    slice: (data, groupPath) => retargetSplit(projectOutgoingSlice(
-      data, scopeOf(groupPath), roundMembers, { file: binding.file, base: binding.base }, teamSyncStamp(),
-    ), groupPath),
-    forUpload: (payload, data, groupPath) => withFileSnippetTargets(payload, data, scopeOf(groupPath), binding.file),
-    view: (payload, groupPath) => projectFileView(payload, scopeOf(groupPath)),
-    normalizeFile: (file, local, base, groupPath) => projectFileView(
-      file, scopeOf(groupPath), { heal: { preferred: local, fallback: base } },
-    ),
+    slice: (data, groupPath) => {
+      const base = retargetSplit(projectOutgoingSlice(
+        data, scopeOf(groupPath), roundMembers, { file: binding.file, base: binding.base }, teamSyncStamp(),
+      ), groupPath);
+      if (legacyFormat) return base;
+      return attachProjectCategoriesToTeamPayload(
+        base,
+        data as ProjectCategoryLocalVault,
+        categoryScopeOf(groupPath, data.hosts),
+        categories,
+      );
+    },
+    forUpload: (payload, data, groupPath) => {
+      const base = withFileSnippetTargets(payload, data, scopeOf(groupPath), binding.file);
+      if (legacyFormat) return base;
+      return preserveDisabledCategoriesForBucketUpload(
+        base,
+        (binding.file ?? binding.base) as (Partial<SyncPayload> & ProjectCategoryPayload) | null,
+        categories,
+      );
+    },
+    view: (payload, groupPath) => {
+      const baseView = projectFileView(payload, scopeOf(groupPath));
+      if (legacyFormat) return baseView;
+      return projectCategoryView(
+        baseView,
+        payload as Partial<SyncPayload> & ProjectCategoryPayload,
+        categoryScopeOf(groupPath, baseView.hosts),
+        categories,
+      );
+    },
+    normalizeFile: (file, local, base, groupPath) => {
+      const baseView = projectFileView(
+        file, scopeOf(groupPath), { heal: { preferred: local, fallback: base } },
+      );
+      if (legacyFormat) return baseView;
+      return projectCategoryView(
+        baseView,
+        file as Partial<SyncPayload> & ProjectCategoryPayload,
+        categoryScopeOf(groupPath, baseView.hosts),
+        categories,
+      );
+    },
     pull: (input) => {
       const team = resolveTeamPull(input);
       // Fork (clowder server, B4): rule K for a server project's credentials too.
-      const credentials = resolveProjectPullCredentials(input.local, input.remote, input.agreedBase ?? input.storedBase ?? null, input.itemMerge);
+      const credentials = categories.credentials
+        ? resolveProjectPullCredentials(input.local, input.remote, input.agreedBase ?? input.storedBase ?? null, input.itemMerge)
+        : { keys: [], identities: [], proxyProfiles: [] };
       // A3b (3.13 п. 4): an item this device removed is never brought back by a pull.
       const notPulled = removals ? minusCredentialIds(removals.notPulled, credentialIdsOf(input.local)) : null;
       // A4 (3.16): another project's item is never pulled into this one.
       const drop = unionCredentialIds(notPulled, otherListed);
-      const pulled = { ...team, ...(hasCredentialIds(drop) ? withoutCredentialIds(credentials, drop) : credentials) };
+      const pulled = {
+        ...team,
+        ...(hasCredentialIds(drop) ? withoutCredentialIds(credentials, drop) : credentials),
+        ...(categories.snippets ? {} : { snippets: [], snippetPackages: [] }),
+      };
       // A3b (3.13 п. 2, п. 13, № 69): a reference the file brings to an item
       // this device removed and does not hold (a teammate's concurrent host
       // edit; Clowder 1.0.0 would send the item again by it) is unlinked, as
       // the cascade did. Not another project's id: «Отделить копию» (3.4)
       // retargets those.
       const unlink = notPulled ? minusCredentialIds(notPulled, otherListed) : null;
-      if (!unlink || !hasCredentialIds(unlink)) return pulled;
-      const targets = PROJECT_CREDENTIAL_KINDS.flatMap((kind) => unlink[kind].map((id) => ({ kind, id })));
-      return unlinkProjectReferences(pulled, scopeOf(String(input.teamPath)), roundMembers, targets);
+      const unlinked = !unlink || !hasCredentialIds(unlink)
+        ? pulled
+        : unlinkProjectReferences(
+            pulled,
+            scopeOf(String(input.teamPath)),
+            roundMembers,
+            PROJECT_CREDENTIAL_KINDS.flatMap((kind) => unlink[kind].map((id) => ({ kind, id }))),
+          );
+      if (legacyFormat) return unlinked;
+      const catScope = categoryScopeOf(String(input.teamPath), unlinked.hosts);
+      const localExt = input.local as ProjectCategoryPayload;
+      const remoteExt = input.remote as ProjectCategoryPayload;
+      const baseExt = (input.agreedBase ?? input.storedBase ?? null) as ProjectCategoryPayload | null;
+      const mergedCats = mergeProjectCategoryPayloads(localExt, remoteExt, catScope, {
+        base: baseExt,
+        syncCategories: categories,
+      });
+      const out: TeamSyncPayload = { ...unlinked };
+      if (categories.notes && (Array.isArray(localExt.notes) || Array.isArray(remoteExt.notes) || Array.isArray(localExt.noteGroups) || Array.isArray(remoteExt.noteGroups))) {
+        out.notes = mergedCats.notes ?? [];
+        out.noteGroups = mergedCats.noteGroups ?? [];
+      }
+      if (categories.portForwarding && (Array.isArray(localExt.portForwardingRules) || Array.isArray(remoteExt.portForwardingRules))) {
+        out.portForwardingRules = mergedCats.portForwardingRules ?? [];
+      }
+      if (categories.knownHosts && (Array.isArray(localExt.knownHosts) || Array.isArray(remoteExt.knownHosts))) {
+        out.knownHosts = mergedCats.knownHosts ?? [];
+      }
+      if (categories.sftpBookmarks && (Array.isArray(localExt.sftpBookmarks) || Array.isArray(remoteExt.sftpBookmarks))) {
+        out.sftpBookmarks = mergedCats.sftpBookmarks ?? [];
+      }
+      if (categories.aiRules && mergedCats.aiRules) {
+        out.aiRules = mergedCats.aiRules;
+      }
+      return out;
     },
     apply: (local, remote, groupPath, options = {}) => {
       // A4 (3.4): the project's references to a split id go to its copy.
       const incoming = retargetSplit(remote, groupPath);
       const prepared = withLocalProjectSnippetFields(incoming, local, hashScopeOf(groupPath, incoming.hosts));
-      const team = applyTeamPayload(local, prepared, groupPath, options);
-      // A4 (3.16): another project's item is never overwritten by this project's file.
-      return { ...team, ...upsertProjectCredentials(local, withoutCredentialIds(incoming, unionCredentialIds(notListedHere(local), otherListed))) };
+      if (legacyFormat) {
+        const team = applyTeamPayload(local, prepared, groupPath, options);
+        // A4 (3.16): another project's item is never overwritten by this project's file.
+        return { ...team, ...upsertProjectCredentials(local, withoutCredentialIds(incoming, unionCredentialIds(notListedHere(local), otherListed))) };
+      }
+      const scope = scopeOf(groupPath);
+      const team = applyTeamPayload(local, prepared, groupPath, {
+        ...options,
+        syncCategories: categories,
+        projectId: snapshot.project.uid,
+        otherGroupPaths: scope.otherGroupPaths,
+      });
+      const creds = categories.credentials
+        ? upsertProjectCredentials(local, withoutCredentialIds(incoming, unionCredentialIds(notListedHere(local), otherListed)))
+        : {
+            keys: [...(local.keys ?? [])],
+            identities: [...(local.identities ?? [])],
+            proxyProfiles: [...(local.proxyProfiles ?? [])],
+          };
+      return applyExtendedCategoriesToResult(
+        local,
+        incoming as Partial<SyncPayload> & ProjectCategoryPayload,
+        { ...team, ...creds },
+        categoryScopeOf(groupPath, team.hosts),
+        categories,
+      );
     },
     guardPush: (input) => {
       const guarded = guardTeamPushDeletions(input);
@@ -566,12 +877,29 @@ export function createProjectSliceRules(
       // A3b (3.13 п. 3, п. 9, P2-K): a removed item is never carried from the
       // file, and no upload carries the removed version of an item.
       // A4 (3.16): an id another project lists here is never carried from this project's file.
-      const carried = { ...guarded.payload, ...carryProjectFileCredentials(input.outgoing, file, removals
-        ? unionCredentialIds(removals.notPulled, removals.removedIds, otherListed)
-        : otherListed) };
+      const carried = {
+        ...guarded.payload,
+        ...(categories.credentials
+          ? carryProjectFileCredentials(input.outgoing, file, removals
+              ? unionCredentialIds(removals.notPulled, removals.removedIds, otherListed)
+              : otherListed)
+          : {}),
+      };
+      const cleaned = removals ? withoutRemovedItems(carried, removals.exclude, scope) : carried;
+      if (legacyFormat) {
+        return { payload: cleaned, kept: guarded.kept };
+      }
+      const preserved = preserveDisabledCategoriesForBucketUpload(
+        cleaned,
+        (binding.file ?? input.remote) as (Partial<SyncPayload> & ProjectCategoryPayload) | null,
+        categories,
+      );
       return {
-        payload: removals ? withoutRemovedItems(carried, removals.exclude, scope) : carried,
-        kept: guarded.kept,
+        payload: preserved,
+        kept: {
+          hosts: guarded.kept.hosts,
+          snippets: categories.snippets ? guarded.kept.snippets : [],
+        },
       };
     },
     withItemsFrom: (target, source, ids, groupPath) => {
@@ -586,7 +914,11 @@ export function createProjectSliceRules(
       };
     },
     ownItems: (local, file, groupPath, base, options) => {
-      const own = findTeamOwnItems(withoutCredentials(local), file, groupPath, base, options);
+      const maskedLocal = categories.snippets
+        ? withoutCredentials(local)
+        : { ...withoutCredentials(local), snippets: [], snippetPackages: [] };
+      const own = findTeamOwnItems(maskedLocal, file, groupPath, base, options);
+      if (!categories.credentials) return own;
       const found = findProjectChangedCredentials(rules.slice(local, groupPath), file, base);
       // A3b (3.13 п. 6, N5-K): «удалён в проекте, у вас другая версия» — one more changed item.
       const questions = removals
@@ -607,12 +939,12 @@ export function createProjectSliceRules(
       return next === data ? data : restoreProjectDeviceFields(next, data, hashScopeOf(groupPath, data.hosts));
     },
     unreadableBeforeNetwork: () => [],
-    unreadable: (local) => listProjectUnreadableItems(local, binding.file),
-    resolveUnreadable: (data, groupPath, answer) => resolveProjectUnreadable(
-      data, listProjectUnreadableItems(rules.slice(data, groupPath), binding.file), answer, binding.file,
-    ),
+    unreadable: (local) => (categories.credentials ? listProjectUnreadableItems(local, binding.file) : []),
+    resolveUnreadable: (data, groupPath, answer) => (categories.credentials
+      ? resolveProjectUnreadable(data, listProjectUnreadableItems(rules.slice(data, groupPath), binding.file), answer, binding.file)
+      : data),
     checkFile: (data) => {
-      if (!binding.file) return null;
+      if (!binding.file || !categories.credentials) return null;
       // What the stored base holds is the project's too: a lost list never
       // turns a shared item into a collision (P4-K) — but not an id M1 left out.
       const project = { id: snapshot.project.id, members: unionCredentialIds(list, projectBaseIds) };
@@ -630,11 +962,13 @@ export function createProjectSliceRules(
       if (result.collisions.length > 0) return { reason: 'idCollision', items: result.collisions };
       return null;
     },
-    hasMissingMembers: (data, file) => hasCredentialIds(findMissingProjectMembers(
-      data,
-      removals ? minusCredentialIds(roundMembers, removals.notPulled) : roundMembers, // A3b (3.13 п. 4)
-      file,
-    )),
+    hasMissingMembers: (data, file) => (categories.credentials
+      ? hasCredentialIds(findMissingProjectMembers(
+          data,
+          removals ? minusCredentialIds(roundMembers, removals.notPulled) : roundMembers, // A3b (3.13 п. 4)
+          file,
+        ))
+      : false),
     crossSpace: (outgoing, data) => {
       const project = { ...snapshot.project, members: roundMembers };
       return findCrossSpaceReferences(outgoing, data, project, {
@@ -694,7 +1028,7 @@ export function createProjectSliceRules(
       }, binding);
     },
     commitMembers: (data, shared) => {
-      if (!snapshot.membersWritable) return;
+      if (!snapshot.membersWritable || !categories.credentials) return;
       const now = context.readMembers();
       if (!now.writable) return;
       const next = nextProjectSpaceMembers({
@@ -800,9 +1134,14 @@ export function createProjectSliceRules(
  * rules by references.
  */
 export function teamSliceRulesForChannel(channel: SyncVaultChannel): TeamSliceRules {
+  const syncCategories = readProjectSyncCategories(channel.id);
   const snapshot = readProjectSpaceSnapshot(channel);
   // A4 (3.16): Freedom before migration_v1 keeps the 1.0.0 rules — and never takes another project's items.
-  if (!snapshot) return channel.kind === 'project' ? legacyTeamSliceRulesAmong(channel.id, readProjectSpaces()) : LEGACY_TEAM_SLICE_RULES;
+  if (!snapshot) {
+    return channel.kind === 'project'
+      ? legacyTeamSliceRulesAmong(channel.id, readProjectSpaces(), syncCategories)
+      : LEGACY_TEAM_SLICE_RULES;
+  }
   const id = snapshot.project.id;
   return createProjectSliceRules({
     snapshot,
@@ -810,6 +1149,7 @@ export function teamSliceRulesForChannel(channel: SyncVaultChannel): TeamSliceRu
     writeMembers: (next) => writeProjectSpaceMembers(id, next),
     readCopies: () => readProjectCopies(id), // Fork (clowder projects, A2d)
     addCopies: (added) => addProjectCopies(id, added),
+    syncCategories,
   });
 }
 
@@ -828,10 +1168,39 @@ export function projectSliceHash(
   data: TeamSyncLocalData,
   groupPath: string,
   space: Pick<ProjectSpaceSnapshot, 'project' | 'projects'> | null,
+  syncCategories?: ProjectSyncCategories | ProjectSyncCategoriesInput | null,
 ): string {
-  if (!space) return getTeamPayloadHash(buildTeamPayload(data, groupPath));
+  const projectId = space?.project.id ?? FREEDOM_PROJECT_ID;
+  const categories = syncCategories !== undefined
+    ? normalizeProjectSyncCategories(syncCategories, 'legacy')
+    : readProjectSyncCategories(projectId);
+  const legacyFormat = usesLegacyBucketPayloadFormat(projectId, categories);
+  if (!space) {
+    return legacyFormat
+      ? getTeamPayloadHash(buildTeamPayload(data, groupPath))
+      : getTeamPayloadHash(buildTeamPayload(data, groupPath, { syncCategories: categories, projectId }), categories);
+  }
   const scope = projectScopeFor(space, groupPath);
-  return getTeamPayloadHash(projectOutgoingSlice(data, scope, space.project.members, { file: data as SyncPayload }, 0));
+  const base = projectOutgoingSlice(data, scope, space.project.members, { file: data as SyncPayload }, 0);
+  if (legacyFormat) return getTeamPayloadHash(base);
+  const withCategories = attachProjectCategoriesToTeamPayload(
+    base,
+    data as ProjectCategoryLocalVault,
+    {
+      groupPath: scope.groupPath,
+      otherGroupPaths: scope.otherGroupPaths,
+      projectId: space.project.uid,
+      projectHosts: data.hosts,
+    },
+    categories,
+  );
+  // Ensure `sliceProjectCategories` matches enabled scope cleanly for change detection.
+  const sliced = sliceProjectCategories(
+    data as ProjectCategoryLocalVault,
+    { groupPath: scope.groupPath, otherGroupPaths: scope.otherGroupPaths, projectId: space.project.uid, projectHosts: data.hosts },
+    categories,
+  );
+  return getTeamPayloadHash({ ...withCategories, ...sliced.payload }, categories);
 }
 
 /**

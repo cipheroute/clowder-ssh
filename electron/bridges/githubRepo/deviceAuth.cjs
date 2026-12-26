@@ -56,11 +56,21 @@ function normalizeOAuthBaseUrl(rawUrl) {
   return `${parsed.protocol}//${parsed.host}${trimmedPath}`;
 }
 
-function resolveClientId(explicitClientId) {
+function readBuildTimeClientId(configPath) {
+  try {
+    const cfg = configPath ? require(configPath) : require("./oauthClientConfig.json");
+    return typeof cfg?.clientId === "string" ? cfg.clientId.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+function resolveClientId(explicitClientId, options = {}) {
   const candidate =
     (typeof explicitClientId === "string" && explicitClientId.trim()) ||
     (typeof process.env.CLOWDER_GITHUB_OAUTH_CLIENT_ID === "string" &&
       process.env.CLOWDER_GITHUB_OAUTH_CLIENT_ID.trim()) ||
+    readBuildTimeClientId(options.configPath) ||
     CLOWDER_GITHUB_CLIENT_ID;
   if (!candidate) {
     throw new GitHubDeviceAuthError("missing_client_id", "GitHub OAuth client ID is not configured");

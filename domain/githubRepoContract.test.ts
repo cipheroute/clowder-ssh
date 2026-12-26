@@ -100,7 +100,13 @@ test('repo layout paths validate and reject path traversal / OS-unsafe names', (
 
   assert.deepEqual(parseGitHubRepoPath('.clowder/meta.enc'), { kind: 'meta' });
   assert.deepEqual(parseGitHubRepoPath('.clowder/members.json'), { kind: 'members' });
-  assert.deepEqual(parseGitHubRepoPath('.clowder/key_wraps/Alice.enc'), { kind: 'key_wrap', githubLogin: 'alice' });
+  assert.deepEqual(parseGitHubRepoPath('.clowder/key_wraps/alice.enc'), { kind: 'key_wrap', githubLogin: 'alice' });
+  assert.deepEqual(parseGitHubRepoPath('.clowder/key_wraps/Alice.enc'), { kind: 'other' });
+  assert.deepEqual(
+    parseGitHubRepoPath('.clowder/key_wraps/invite-0123456789abcdef0123456789abcdef.enc'),
+    { kind: 'invite_blob', inviteId: '0123456789abcdef0123456789abcdef' },
+  );
+  assert.deepEqual(parseGitHubRepoPath('.clowder/key_wraps/invite-nothex.enc'), { kind: 'other' });
   assert.deepEqual(parseGitHubRepoPath('.clowder/items/abc_123.enc'), { kind: 'item', itemId: 'abc_123' });
   assert.deepEqual(parseGitHubRepoPath('.clowder/tombstones/abc_123.enc'), { kind: 'tombstone', itemId: 'abc_123' });
   assert.deepEqual(parseGitHubRepoPath('.clowder/items/../meta.enc'), { kind: 'other' });

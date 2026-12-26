@@ -293,6 +293,25 @@ test("rejects mismatched fingerprint, repo binding, spaceId, owner swap, signerL
   assert.equal(badChain.ok, false);
   assert.equal(badChain.error.code, "project_key_changed");
 
+  // 9. Upgrade v1 -> v2 with null/omitted prevKeyPin MUST also be rejected
+  const nullPrevEndorsement = c.endorseProjectKey({
+    projectId: PROJECT_ID,
+    keyVersion: 2,
+    projectKey: keyV2,
+    owners,
+    signer: { githubLogin: "lead", signPriv: lead.signPriv },
+    prevKeyPin: null,
+  });
+  const badNullPrev = store.verifyAndPin({
+    projectId: PROJECT_ID,
+    keyVersion: 2,
+    keyPin: fpV2,
+    endorsement: nullPrevEndorsement,
+  });
+  assert.equal(badNullPrev.ok, false);
+  assert.equal(badNullPrev.error.code, "project_key_changed");
+  assert.equal(badNullPrev.error.reason, "invalid_endorsement");
+
   // Pin was never mutated by any failed check
   assert.equal(store.getPin(PROJECT_ID).keyVersion, 1);
 });

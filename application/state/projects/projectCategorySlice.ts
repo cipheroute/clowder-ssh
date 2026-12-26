@@ -164,7 +164,7 @@ export function sliceProjectCategories(
   const isLegacyMode = isLegacyProjectSyncCategories(syncCategories);
   const categories = syncCategories == null
     ? { ...LEGACY_PROJECT_SYNC_CATEGORIES }
-    : normalizeProjectSyncCategories(syncCategories, 'new');
+    : normalizeProjectSyncCategories(syncCategories, 'legacy');
   const ctx = resolveProjectCategoryScope(scope, local.hosts);
 
   const enabledCategories = enabledSyncCategories(categories);
@@ -355,7 +355,7 @@ export function planProjectCategoryPushDiff(
 ): ProjectCategoryPushDiff {
   const categories = syncCategories == null
     ? { ...LEGACY_PROJECT_SYNC_CATEGORIES }
-    : normalizeProjectSyncCategories(syncCategories, 'new');
+    : normalizeProjectSyncCategories(syncCategories, 'legacy');
   const baseline = remoteBaseline ?? {};
   const ops: ProjectCategoryPushOp[] = [];
   const skippedDisabledCategories: ProjectSyncCategoryKey[] = [];
@@ -445,7 +445,7 @@ export function filterDeletionsForEnabledCategories<T extends CategoryDeletionRe
   if (!Array.isArray(deletions) || deletions.length === 0) return [];
   const categories = syncCategories == null
     ? { ...LEGACY_PROJECT_SYNC_CATEGORIES }
-    : normalizeProjectSyncCategories(syncCategories, 'new');
+    : normalizeProjectSyncCategories(syncCategories, 'legacy');
   return filterDeletionsByEnabledCategories(deletions, categories);
 }
 
@@ -467,7 +467,7 @@ export function preserveDisabledCategoriesForBucketUpload<
 ): T & ProjectCategoryPayload {
   const categories = syncCategories == null
     ? { ...LEGACY_PROJECT_SYNC_CATEGORIES }
-    : normalizeProjectSyncCategories(syncCategories, 'new');
+    : normalizeProjectSyncCategories(syncCategories, 'legacy');
 
   let next: Record<string, unknown> | null = null;
   const ensureCopy = (): Record<string, unknown> => {

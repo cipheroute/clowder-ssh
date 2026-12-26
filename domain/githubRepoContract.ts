@@ -164,10 +164,14 @@ export function githubTombstonePath(itemId: string): string {
   return `${GITHUB_REPO_TOMBSTONES_DIR}/${itemId}.enc`;
 }
 
+const GITHUB_INVITE_BLOB_PREFIX = 'invite-';
+const GITHUB_INVITE_ID_PATTERN = /^[0-9a-f]{32}$/;
+
 export type GitHubRepoParsedPath =
   | { kind: 'meta' }
   | { kind: 'members' }
   | { kind: 'key_wrap'; githubLogin: string }
+  | { kind: 'invite_blob'; inviteId: string }
   | { kind: 'item'; itemId: string }
   | { kind: 'tombstone'; itemId: string }
   | { kind: 'other' };
@@ -179,11 +183,19 @@ export function parseGitHubRepoPath(repoPath: string): GitHubRepoParsedPath {
 
   const keyWrapPrefix = `${GITHUB_REPO_KEY_WRAPS_DIR}/`;
   if (repoPath.startsWith(keyWrapPrefix) && repoPath.endsWith('.enc')) {
-    const login = repoPath.slice(keyWrapPrefix.length, -4);
-    if (!login.includes('/') && isValidGitHubLogin(login)) {
-      return { kind: 'key_wrap', githubLogin: normalizeGitHubLogin(login) };
+    const stem = repoPath.slice(keyWrapPrefix.length, -4);
+    if (!stem || stem.includes('/')) return { kind: 'other' };
+    if (stem.startsWith(GITHUB_INVITE_BLOB_PREFIX)) {
+      const inviteId = stem.slice(GITHUB_INVITE_BLOB_PREFIX.length);
+      if (GITHUB_INVITE_ID_PATTERN.test(inviteId)) {
+        return { kind: 'invite_blob', inviteId };
+      }
+      return { kind: 'other' };
     }
-    return { kind: 'other' };
+    if (stem !== stem.toLowerCase() || !isValidGitHubLogin(stem)) {
+      return { kind: 'other' };
+    }
+    return { kind: 'key_wrap', githubLogin: stem };
   }
 
   const itemPrefix = `${GITHUB_REPO_ITEMS_DIR}/`;

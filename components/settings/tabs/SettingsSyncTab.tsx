@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Cloud } from "lucide-react";
 
 import { ClowderTeamIcon } from "../../icons/ClowderIcons";
 import type { PortForwardingRule } from "../../../domain/models";
+import type { ProjectAIRules, ProjectSftpBookmark } from "../../../domain/projectCategories";
 import type { SyncPayload } from "../../../domain/sync";
 import {
   buildCloudSyncPayload,
@@ -14,6 +15,7 @@ import {
   applyProtectedSyncPayload,
   formatProtectiveBackupFailureMessage,
 } from "../../../application/localVaultBackups";
+import { buildTeamSyncLocalData } from "../../../application/state/teamSyncApply";
 import { usePersonalApplyVault, withPersonalApplyMarks } from "../../../application/state/projects/projectOtherDevice"; // Fork (clowder projects, 3.22, 3.23)
 import type { SyncableVaultData } from "../../../application/syncPayload";
 import { useI18n } from "../../../application/i18n/I18nProvider";
@@ -27,9 +29,12 @@ import { SettingsTabContent } from "../settings-ui";
 // Fork (Clowder team sync): "Cloud sync" (personal, unchanged) and "Team".
 type SyncSection = "personal" | "team";
 
-export default function SettingsSyncTab(props: {
+export interface SettingsSyncTabProps {
   vault: SyncableVaultData;
-  portForwardingRules: PortForwardingRule[];
+  portForwardingRules?: PortForwardingRule[];
+  sftpBookmarks?: ProjectSftpBookmark[];
+  aiRules?: ProjectAIRules;
+  settings?: SyncPayload["settings"];
   importDataFromString: (data: string) => void | Promise<void>;
   importPortForwardingRules: (rules: PortForwardingRule[]) => void;
   clearVaultData: () => void;
@@ -38,10 +43,17 @@ export default function SettingsSyncTab(props: {
   vaultReady?: boolean;
   /** Fork (clowder projects, 1.2): «Новая группа…» of «Создать проект» adds the group to this window's vault. */
   onCreateGroup?: (groupPath: string) => void;
-}) {
+}
+
+export { buildTeamSyncLocalData };
+
+export default function SettingsSyncTab(props: SettingsSyncTabProps) {
   const {
     vault,
-    portForwardingRules,
+    portForwardingRules = [],
+    sftpBookmarks,
+    aiRules,
+    settings,
     importDataFromString,
     importPortForwardingRules,
     clearVaultData,
@@ -58,9 +70,14 @@ export default function SettingsSyncTab(props: {
     setSection(request.syncSubTab === "team" ? "team" : "personal");
   }, [settingsFocus?.request]);
 
+  const effectivePortForwardingRules = useMemo(
+    () => getEffectivePortForwardingRulesForSync(portForwardingRules) ?? [],
+    [portForwardingRules],
+  );
+
   const getEffectivePortForwardingRules = useCallback((): PortForwardingRule[] => {
-    return getEffectivePortForwardingRulesForSync(portForwardingRules) ?? [];
-  }, [portForwardingRules]);
+    return effectivePortForwardingRules;
+  }, [effectivePortForwardingRules]);
 
   const onBuildPayload = useCallback((): Promise<SyncPayload> => {
     return buildCloudSyncPayload(vault, getEffectivePortForwardingRules());
@@ -164,7 +181,7 @@ export default function SettingsSyncTab(props: {
         <TabsContent value="personal" className="mt-0">
           <CloudSyncSettings
             onBuildPayload={onBuildPayload}
-            onBuildLocalPayload={onBuildLocalPayload}
+            onBuildLocalPayload={onBuildLocalPayload as unknown as () => SyncPayload}
             onApplyMigrationPayload={onApplyMigrationPayload}
             onApplyPayload={onApplyPayload}
             onApplyConvergentPayload={onApplyConvergentPayload}
@@ -175,7 +192,13 @@ export default function SettingsSyncTab(props: {
         <TabsContent value="team" className="mt-0">
           <ProjectsTab
             vault={vault}
+            portForwardingRules={effectivePortForwardingRules}
+            sftpBookmarks={sftpBookmarks}
+            aiRules={aiRules}
+            settings={settings}
             importDataFromString={importDataFromString}
+            importPortForwardingRules={importPortForwardingRules}
+            onSettingsApplied={onSettingsApplied}
             onBuildLocalPayload={onBuildLocalPayload}
             vaultReady={vaultReady}
             onRestoreBackupPayload={onApplyLocalPayload} // Fork (clowder projects, A3a, 6.2)

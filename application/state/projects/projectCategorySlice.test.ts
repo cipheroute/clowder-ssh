@@ -571,3 +571,139 @@ test('domain/teamSync.ts hook preserves G1 when syncCategories omitted and handl
   const appliedProjHost = appliedSanitizedHostBms.hosts.find((h) => h.id === 'h-proj-1')!;
   assert.deepEqual(appliedProjHost.sftpBookmarks, [{ id: 'hbm-1', path: '/srv/app', label: 'App' }]);
 });
+
+test('P1 #6: partial syncCategories override { snippets: false } uses legacy fallback and never enables v2 categories', async () => {
+  const { applyProjectCategoriesToLocal } = await import('./projectCategoryApply.ts');
+  const local = makeRichVault();
+  const partial = { snippets: false };
+
+  // 1. sliceProjectCategories
+  const sliced = sliceProjectCategories(local, SCOPE, partial);
+  assert.equal(sliced.categories.snippets, false);
+  assert.equal(sliced.categories.credentials, true);
+  assert.equal(sliced.categories.notes, false);
+  assert.equal(sliced.categories.portForwarding, false);
+  assert.equal(sliced.categories.knownHosts, false);
+  assert.equal(sliced.categories.sftpBookmarks, false);
+  assert.equal(sliced.categories.aiRules, false);
+  assert.deepEqual(Object.keys(sliced.payload), []);
+
+  // 2. buildTeamPayload & applyTeamPayload & getTeamPayloadHash
+  const built = buildTeamPayload(local as unknown as Parameters<typeof buildTeamPayload>[0], 'Freedom', {
+    syncedAt: 10,
+    syncCategories: partial,
+    projectId: 'team',
+  });
+  assert.deepEqual(built.snippets, []);
+  assert.deepEqual(built.snippetPackages, []);
+  for (const field of ['notes', 'noteGroups', 'portForwardingRules', 'knownHosts', 'sftpBookmarks', 'aiRules']) {
+    assert.equal(Object.prototype.hasOwnProperty.call(built, field), false, `partial override leaked ${field}`);
+  }
+  const applied = applyTeamPayload(
+    { ...local, notes: [], portForwardingRules: [], knownHosts: [], sftpBookmarks: [] } as unknown as Parameters<typeof applyTeamPayload>[0],
+    {
+      ...built,
+      notes: local.notes,
+      portForwardingRules: local.portForwardingRules,
+      knownHosts: local.knownHosts,
+      sftpBookmarks: local.sftpBookmarks,
+      aiRules: { commandBlocklist: ['rm -rf /'] },
+    } as never,
+    'Freedom',
+    { syncCategories: partial, projectId: 'team' },
+  );
+  assert.equal(Object.prototype.hasOwnProperty.call(applied, 'notes'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(applied, 'aiRules'), false);
+
+  // 3. planProjectCategoryPushDiff / filterDeletionsForEnabledCategories / applyProjectCategoriesToLocal
+  const fullSlice = sliceProjectCategories(local, SCOPE, DEFAULT_NEW_PROJECT_SYNC_CATEGORIES).payload;
+  const diff = planProjectCategoryPushDiff({}, fullSlice, partial);
+  assert.deepEqual(diff.ops, []);
+  const keptDels = filterDeletionsForEnabledCategories([
+    { entityType: 'hosts', id: 'h1', deletedAt: 1, deviceId: 'd' },
+    { entityType: 'snippets', id: 's1', deletedAt: 1, deviceId: 'd' },
+    { entityType: 'notes', id: 'n1', deletedAt: 1, deviceId: 'd' },
+  ], partial);
+  assert.deepEqual(keptDels.map((d) => d.entityType), ['hosts']);
+  const catApply = applyProjectCategoriesToLocal(
+    { hosts: local.hosts, notes: [], portForwardingRules: [] },
+    fullSlice,
+    SCOPE,
+    { syncCategories: partial },
+  );
+  assert.deepEqual(catApply.local.notes, []);
+  assert.deepEqual(catApply.local.portForwardingRules, []);
+});
+
+test('P0 #2: teamSliceRules enforces syncCategories on bucket slice, guardPush, forUpload, and apply', async () => {
+  const { createProjectSliceRules } = await import('./teamSliceRules.ts');
+  const local = makeRichVault();
+  const teamKey = { id: 'k-proj', label: 'Proj Key', type: 'ED25519' as const, privateKey: 'PK', source: 'generated' as const, category: 'key' as const, created: 1 };
+  const localFull = {
+    ...local,
+    keys: [teamKey],
+    identities: [],
+    proxyProfiles: [],
+    customGroups: ['Freedom'],
+    groupConfigs: [],
+  };
+  const remoteFile = {
+    hosts: [{ ...PROJ_HOST, sftpBookmarks: [{ id: 'rbm-1', path: '/srv/remote', label: 'Remote' }] }],
+    keys: [teamKey],
+    identities: [],
+    proxyProfiles: [],
+    snippets: [{ id: 'sn-remote', label: 'Remote', command: 'uptime', package: 'Freedom' }],
+    snippetPackages: ['Freedom'],
+    customGroups: ['Freedom'],
+    groupConfigs: [],
+    notes: [{ id: 'n-remote', title: 'Remote Note', content: 'body', group: 'Freedom', createdAt: 1, updatedAt: 2 }],
+    noteGroups: ['Freedom'],
+    portForwardingRules: [{ id: 'pf-remote', label: 'Remote PF', type: 'local' as const, localPort: 19999, bindAddress: '127.0.0.1', hostId: 'h-proj-1', status: 'inactive' as const, createdAt: 1 }],
+    aiRules: { commandBlocklist: ['shutdown'] },
+    syncedAt: 50,
+    teamGroupPath: 'Freedom',
+  };
+  const selectiveCategories = {
+    hosts: true as const,
+    credentials: false,
+    snippets: false,
+    notes: false,
+    portForwarding: true,
+    knownHosts: false,
+    sftpBookmarks: false,
+    aiRules: true,
+  };
+  const space = { id: 'p234567234567234' as const, uid: 'p234567234567234' as const, groupPath: 'Freedom', members: { v: 1 as const, keys: ['k-proj'], identities: [], proxyProfiles: [] } };
+  const rules = createProjectSliceRules({
+    snapshot: { project: space, projects: [space], membersWritable: true },
+    readMembers: () => ({ members: space.members, writable: true }),
+    writeMembers: () => true,
+    syncCategories: selectiveCategories,
+  }).forRound(remoteFile as never, remoteFile as never);
+
+  // Outgoing slice: disabled credentials/snippets/notes/sftpBookmarks omitted; enabled portForwarding/aiRules included
+  const outgoing = rules.slice(localFull as never, 'Freedom');
+  assert.deepEqual(outgoing.keys, []);
+  assert.deepEqual(outgoing.snippets, []);
+  assert.deepEqual(outgoing.snippetPackages, []);
+  assert.equal(Object.prototype.hasOwnProperty.call(outgoing, 'notes'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(outgoing.hosts[0], 'sftpBookmarks'), false);
+  assert.deepEqual(outgoing.portForwardingRules?.map((r) => r.id), ['pf-1']);
+  assert.deepEqual(outgoing.aiRules?.commandBlocklist, ['rm -rf /']);
+
+  // forUpload carries forward remote disabled categories so teammates are NEVER wiped
+  const upload = rules.forUpload(outgoing, localFull as never, 'Freedom');
+  assert.deepEqual(upload.keys.map((k) => k.id), ['k-proj']);
+  assert.deepEqual(upload.snippets.map((s) => s.id), ['sn-remote']);
+  assert.deepEqual(upload.notes?.map((n) => n.id), ['n-remote']);
+  assert.deepEqual(upload.hosts[0].sftpBookmarks, [{ id: 'rbm-1', path: '/srv/remote', label: 'Remote' }]);
+
+  // Incoming apply: preserves local disabled categories untouched; applies enabled portForwarding + aiRules
+  const applied = rules.apply(localFull as never, remoteFile as never, 'Freedom');
+  assert.deepEqual(applied.keys.map((k) => k.id), ['k-proj']);
+  assert.deepEqual(applied.snippets.map((s) => s.id), local.snippets?.map((s) => s.id));
+  assert.equal(Object.prototype.hasOwnProperty.call(applied, 'notes'), false);
+  assert.deepEqual(applied.hosts.find((h) => h.id === 'h-proj-1')?.sftpBookmarks, PROJ_HOST.sftpBookmarks);
+  assert.deepEqual(applied.portForwardingRules?.map((r) => r.id), ['pf-personal', 'pf-remote']);
+  assert.deepEqual(applied.aiRules?.commandBlocklist, ['shutdown']);
+});

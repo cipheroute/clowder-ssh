@@ -213,41 +213,43 @@ func (s *Server) handleProjectCreate(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleProjectList(w http.ResponseWriter, r *http.Request) {
 	a := authFrom(r)
-	rows, err := s.st.DB.QueryContext(r.Context(), `SELECT p.id FROM projects p JOIN members m ON m.project_id = p.id
-		WHERE m.account_id = ? AND m.removed_at IS NULL AND p.deleted_at IS NULL ORDER BY p.created_at`, a.AccountID)
+	out := []projectView{}
+	err := s.st.ReadTx(r.Context(), func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(r.Context(), `SELECT p.id FROM projects p JOIN members m ON m.project_id = p.id
+			WHERE m.account_id = ? AND m.removed_at IS NULL AND p.deleted_at IS NULL ORDER BY p.created_at`, a.AccountID)
+		if err != nil {
+			return err
+		}
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return err
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		for _, id := range ids {
+			p, err := membership(tx, id, a.AccountID)
+			if err != nil {
+				return err
+			}
+			v, err := viewOf(tx, p, a.AccountID)
+			if err != nil {
+				return err
+			}
+			out = append(out, v)
+		}
+		return nil
+	})
 	if err != nil {
 		s.fail(w, r, err)
 		return
-	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			s.fail(w, r, err)
-			return
-		}
-		ids = append(ids, id)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		s.fail(w, r, err)
-		return
-	}
-	rows.Close()
-	out := []projectView{}
-	for _, id := range ids {
-		p, err := membership(s.st.DB, id, a.AccountID)
-		if err != nil {
-			s.fail(w, r, err)
-			return
-		}
-		v, err := viewOf(s.st.DB, p, a.AccountID)
-		if err != nil {
-			s.fail(w, r, err)
-			return
-		}
-		out = append(out, v)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"projects": out})
 }
@@ -642,6 +644,9 @@ func (s *Server) handleProjectDelete(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		if err := requireRole(p, "owner"); err != nil {
+			return err
+		}
+		if err := requireKeyOwner(tx, p, a.AccountID); err != nil {
 			return err
 		}
 		projectID = p.ID

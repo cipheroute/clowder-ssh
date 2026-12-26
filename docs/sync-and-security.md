@@ -10,9 +10,12 @@ Clowder provides zero-knowledge, end-to-end encrypted (E2E) synchronization acro
 
 Free, zero-maintenance team and personal sync stored in your own private GitHub repository.
 
-- **Device Flow OAuth (RFC 8628):** Sign in directly from Clowder using a one-time verification code (`ABCD-1234`) and a public GitHub OAuth Client ID. No `client_secret` or central proxy backend is ever used. The OAuth access token is encrypted at rest with the OS keychain (`safeStorage`) and never leaves the Electron main process.
-- **One-Click Provisioning:**
+- **Two Ways to Authenticate (Zero Backend, Main-Process Token Custody):**
+  - **Device Flow OAuth (RFC 8628 — 1-Click Default):** Sign in directly from Clowder using a one-time verification code (`ABCD-1234`) and Clowder's built-in public GitHub OAuth Client ID (`Ov23liRzK8OVTYbZJ3Fu`, overridable via `CLOWDER_GITHUB_OAUTH_CLIENT_ID`). No `client_secret` or central proxy backend is ever used. *Scope transparency:* GitHub OAuth Apps do not offer single-repository scoping, so Device Flow requests `repo read:user` to auto-create private repositories and manage sync; your OAuth token stays encrypted at rest in the OS keychain (`safeStorage`) and never leaves the Electron main process.
+  - **Fine-Grained Personal Access Token (1-Repo Least Privilege):** If you prefer not to grant account-wide OAuth `repo` access, click **Use Fine-grained PAT (1 repo)** and paste a GitHub Fine-grained PAT restricted to **Only select repositories** (a single pre-created private repo) with **`Contents: Read and write`** permission (add `Administration: Read and write` only if you want to manage repository collaborators from inside Clowder). PATs are stored in the exact same `safeStorage`-encrypted main-process token store (`authMethod: "pat"`) and never cross IPC back to the renderer.
+- **One-Click Provisioning & Existing Repo Connect:**
   - *Create Private Project Repo* — creates a private repository (`private: true`), generates the project encryption key (`v1`), creates an owner-signed key wrap, and writes initial encrypted metadata.
+  - *Connect Existing Private Repo* — connects directly to a pre-created private repository (`owner/repo`, ideal for 1-repo Fine-grained PATs or organization-managed repositories), initializing `.clowder/` on a fresh repo or unlocking/joining an existing encrypted vault.
   - *Enable Personal GitHub Sync* — creates or connects your private `clowder-personal-vault` repository.
   - *Join with Invite Code* — accepts a one-time `clowder:gh:1:...` invite code issued by a project Lead.
 - **GitHub-Enforced Role-Based Access:**
@@ -41,7 +44,7 @@ Supports encrypted project vaults on S3-compatible storage (AWS S3, Backblaze B2
 
 ## 2. End-to-End Cryptography
 
-All cryptographic operations and secret key custody live strictly inside the Electron main process (`electron/bridges/githubRepo/` and `electron/bridges/clowderServer/`). Raw project keys, OAuth tokens, and private identity keys never cross the IPC boundary into the renderer. All IPC handlers refuse requests while App Lock is active (`app_locked`).
+All cryptographic operations and secret key custody live strictly inside the Electron main process (`electron/bridges/githubRepo/` and `electron/bridges/clowderServer/`). Raw project keys, OAuth tokens, Fine-grained PATs, and private identity keys never cross the IPC boundary into the renderer. All IPC handlers refuse requests while App Lock is active (`app_locked`).
 
 ### GitHub Private Repo Mode
 
@@ -97,5 +100,5 @@ Clowder's sync, cryptography, and deployment guarantees are verified continuousl
    - `domain/clowderInvariants.prop.test.ts` — P1 zero personal/AI-secret leakage, P2 disabled-category zero-deletion, P3 algebraic merge commutativity/associativity/idempotency, P4 shared script host-scope isolation, P5 legacy 1.x byte-for-byte compatibility, P6 GitHub path traversal rejection & invite roundtrip, P7 GitHub sync round convergence & read-only enforcement.
    - `electron/bridges/githubRepo/cryptoInvariants.prop.test.cjs` — C1 AEAD confidentiality & single-bit tamper rejection across ciphertext/IV/tag/AAD, C2 forward secrecy on arbitrary member removals, C3 monotonic anti-rollback pinning.
    - `electron/bridges/clowderServer/sshDeployInvariants.prop.test.cjs` — S1 zero shell injection across arbitrary unicode/metacharacter inputs, S2 private/reserved IPv4 rejection for `sslip.io`, S3 zero secret leakage across streamed logs and multi-line PEM blocks.
-2. **Headless Electron E2E Suite (`scripts/clowder-e2e-suite.mjs`, 13 checks):** Boots real Electron against the built `dist/` bundle with isolated temp profiles, exercising 3-user GitHub Device Flow, encryption verification on raw server bytes, category toggle zero-deletion, viewer `403` enforcement, v1→v2 key rotation auto-unwrap, anti-rollback rejection, and UI smoke checks with zero console/page errors.
+2. **Headless Electron E2E Suite (`scripts/clowder-e2e-suite.mjs`, 14 checks):** Boots real Electron against the built `dist/` bundle with isolated temp profiles, exercising 3-user GitHub Device Flow, Fine-grained PAT sign-in & existing-repo lookup, encryption verification on raw server bytes, category toggle zero-deletion, viewer `403` enforcement, v1→v2 key rotation auto-unwrap, anti-rollback rejection, and embedded single-window Settings UI smoke checks with zero console/page errors.
 3. **Self-Hosted Go Server & VPS Sandbox E2E (`scripts/clowder-e2e-vps.mjs`, 9 checks + `server/` `go test -race ./...` across 7 packages):** Compiles the real Go binary, runs `server/install.sh` inside a sandboxed `CLOWDER_INSTALL_ROOT`, validates `status --json` / `doctor --json`, multi-user registration, 256 KiB item limits, revision restore, and concurrent last-owner protection.

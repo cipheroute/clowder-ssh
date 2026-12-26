@@ -151,6 +151,10 @@ function isProjectStillHere(channel: SyncVaultChannel): boolean {
 /** True while the vault an apply left still has item (collection, key) (the project's own `paths`: always). */
 function vaultHasItem(vault: TeamSyncApplyResult | TeamSyncLocalData, collection: string, key: string): boolean {
   if (collection === 'groupConfigs') return (vault.groupConfigs ?? []).some((config) => normalizeTeamGroupPath(config.path) === key);
+  if (collection === 'notes' || collection === 'portForwardingRules' || collection === 'knownHosts' || collection === 'sftpBookmarks') {
+    const items = (vault as unknown as Record<string, unknown>)[collection];
+    return Array.isArray(items) ? (items as Array<{ id?: unknown }>).some((item) => item?.id === key) : true;
+  }
   if (!(SERVER_ENTITY_KINDS as readonly string[]).includes(collection)) return true;
   return ((vault[collection as (typeof SERVER_ENTITY_KINDS)[number]] ?? []) as Array<{ id?: unknown }>).some((item) => item?.id === key);
 }

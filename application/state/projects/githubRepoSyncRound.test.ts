@@ -8,6 +8,7 @@ import {
   GITHUB_AEAD_ALG,
   GITHUB_CRYPTO_VERSION,
   githubItemPath,
+  githubTombstonePath,
   type GitHubRole,
   type ItemEnvelope,
   type ItemPlaintext,
@@ -664,4 +665,192 @@ test('anti-rollback rejects keyVersion downgrade and C5 shrink guard blocks bulk
     }),
     (err: unknown) => err instanceof GitHubRepoClientError && err.code === 'project_key_rollback',
   );
+});
+
+test('bridges payload.aiRules <-> settings.ai without leaking API keys and strips/preserves inline host.sftpBookmarks when sftpBookmarks=false', async () => {
+  const fixture = new MiniGitHubRepoFixture();
+  const adapter = new GitHubRepoAdapter(fixture.bridge());
+  const target = adapter.createTeamTarget({ owner: 'alice', repo: 'proj', projectId: PROJECT_ID });
+  const storeA = createMemoryGitHubSyncCacheStore();
+  const storeB = createMemoryGitHubSyncCacheStore();
+
+  const hostWithBookmarks = {
+    ...makeHost('h-sftp'),
+    sftpBookmarks: [{ id: 'bm-1', label: 'Logs', path: '/var/log' }],
+  };
+  const alicePayload: GitHubSyncVaultPayload = {
+    teamGroupPath: 'Team',
+    hosts: [hostWithBookmarks],
+    aiRules: {
+      commandBlocklist: ['dd if=/dev/zero'],
+      webSearchEnabled: true,
+    } as never,
+    settings: {
+      ai: {
+        providers: [{ id: 'openai', apiKey: 'sk-NEVER-PUSH' }],
+      },
+    },
+  };
+
+  await runGitHubRepoSyncRound({
+    adapter,
+    target,
+    store: storeA,
+    localPayload: alicePayload,
+    syncCategories: { sftpBookmarks: false, aiRules: true },
+    actorLogin: 'alice',
+  });
+
+  for (const [, file] of fixture.files) {
+    assert.equal(file.content.includes('sk-NEVER-PUSH'), false, 'must never leak AI API key');
+    const decoded = JSON.parse(Buffer.from(JSON.parse(file.content).ciphertext, 'base64url').toString('utf8'));
+    if (decoded?.kind === 'hosts') {
+      assert.equal(decoded.data.sftpBookmarks, undefined, 'inline host.sftpBookmarks must be stripped when sftpBookmarks=false');
+    }
+  }
+
+  let bobPayload: GitHubSyncVaultPayload = {
+    teamGroupPath: 'Team',
+    hosts: [{ ...makeHost('h-sftp'), sftpBookmarks: [{ id: 'bob-bm', label: 'BobLocal', path: '/home/bob' }] } as never],
+    settings: {
+      ai: {
+        providers: [{ id: 'anthropic', apiKey: 'sk-bob-local' }],
+      },
+    },
+  };
+  await runGitHubRepoSyncRound({
+    adapter,
+    target,
+    store: storeB,
+    localPayload: bobPayload,
+    syncCategories: { sftpBookmarks: false, aiRules: true },
+    actorLogin: 'bob',
+    applyPayload: (p) => { bobPayload = p; },
+  });
+
+  // aiRules roundtrips into BOTH payload.aiRules and payload.settings.ai while keeping Bob's local providers
+  assert.deepEqual(bobPayload.aiRules?.commandBlocklist, ['dd if=/dev/zero']);
+  assert.deepEqual(bobPayload.settings?.ai?.commandBlocklist, ['dd if=/dev/zero']);
+  assert.deepEqual(bobPayload.settings?.ai?.providers, [{ id: 'anthropic', apiKey: 'sk-bob-local' }]);
+  // Bob's inline host.sftpBookmarks is preserved when sftpBookmarks=false
+  assert.deepEqual((bobPayload.hosts?.[0] as { sftpBookmarks?: unknown }).sftpBookmarks, [{ id: 'bob-bm', label: 'BobLocal', path: '/home/bob' }]);
+});
+
+test('handles concurrent tombstone 409 conflict cleanly and updates baseData on 2nd consecutive CAS 409 retry', async () => {
+  const fixture = new MiniGitHubRepoFixture();
+  const adapter = new GitHubRepoAdapter(fixture.bridge());
+  const target = adapter.createTeamTarget({ owner: 'alice', repo: 'proj', projectId: PROJECT_ID });
+  const storeA = createMemoryGitHubSyncCacheStore();
+  const storeB = createMemoryGitHubSyncCacheStore();
+
+  const initialHost = makeHost('h-cas', { label: 'Base', username: 'root', port: 22 });
+  await runGitHubRepoSyncRound({
+    adapter,
+    target,
+    store: storeA,
+    localPayload: { teamGroupPath: 'Team', hosts: [initialHost, makeHost('h-del')] },
+    actorLogin: 'alice',
+  });
+
+  let localB: GitHubSyncVaultPayload = { teamGroupPath: 'Team', hosts: [] };
+  await runGitHubRepoSyncRound({
+    adapter,
+    target,
+    store: storeB,
+    localPayload: localB,
+    actorLogin: 'bob',
+    applyPayload: (p) => { localB = p; },
+  });
+
+  // 1. Two consecutive CAS 409 conflicts on h-cas with non-overlapping fields (Alice updates username on 1st race, label on 2nd race; Bob updates port)
+  const hCasId = encodeGitHubItemId('hosts', 'h-cas');
+  const hCasPath = githubItemPath(hCasId);
+  let casRaceCount = 0;
+  fixture.beforePut = (path) => {
+    if (path !== hCasPath) return;
+    casRaceCount += 1;
+    if (casRaceCount === 1) {
+      fixture.setItemFile(
+        PROJECT_ID,
+        hCasId,
+        { v: 1, kind: 'hosts', entityId: 'h-cas', category: 'hosts', data: makeHost('h-cas', { label: 'Base', username: 'alice-1', port: 22 }), updatedBy: 'alice', updatedAt: 10 },
+        2,
+      );
+      // Schedule a 2nd concurrent push before Bob's 1st retry!
+      fixture.beforePut = (path2) => {
+        if (path2 !== hCasPath) return;
+        casRaceCount += 1;
+        fixture.setItemFile(
+          PROJECT_ID,
+          hCasId,
+          { v: 1, kind: 'hosts', entityId: 'h-cas', category: 'hosts', data: makeHost('h-cas', { label: 'Alice-2', username: 'alice-1', port: 22 }), updatedBy: 'alice', updatedAt: 20 },
+          3,
+        );
+      };
+    }
+  };
+
+  localB = {
+    teamGroupPath: 'Team',
+    hosts: [makeHost('h-cas', { label: 'Base', username: 'root', port: 2222 }), makeHost('h-del')],
+  };
+  const casRes = await runGitHubRepoSyncRound({
+    adapter,
+    target,
+    store: storeB,
+    localPayload: localB,
+    actorLogin: 'bob',
+    applyPayload: (p) => { localB = p; },
+  });
+  assert.equal(casRaceCount, 2);
+  assert.equal(casRes.conflicts.length, 0, '2nd consecutive CAS retry must merge cleanly using updated baseData without false conflict');
+  const mergedCas = localB.hosts?.find((h) => h.id === 'h-cas');
+  assert.equal(mergedCas?.username, 'alice-1');
+  assert.equal(mergedCas?.label, 'Alice-2');
+  assert.equal(mergedCas?.port, 2222);
+
+  // 2. Concurrent tombstone creation race (409 conflict on writeEncryptedTombstone) resolves cleanly without crashing
+  const hDelId = encodeGitHubItemId('hosts', 'h-del');
+  const hDelTombPath = githubTombstonePath(hDelId);
+  fixture.beforePut = (path) => {
+    if (path !== hDelTombPath) return;
+    const tombPlain: TombstonePlaintext = {
+      v: 1,
+      kind: 'hosts',
+      entityId: 'h-del',
+      category: 'hosts',
+      deletedBy: 'alice',
+      deletedAt: 50,
+    };
+    const env: TombstoneEnvelope = {
+      v: GITHUB_CRYPTO_VERSION,
+      projectId: PROJECT_ID,
+      itemId: hDelId,
+      kind: 'hosts',
+      revision: 3,
+      keyVersion: 1,
+      alg: GITHUB_AEAD_ALG,
+      iv: encodeBase64Url(crypto.randomBytes(12)),
+      ciphertext: encodeBase64Url(new TextEncoder().encode(JSON.stringify(tombPlain))),
+      deletedBy: 'alice',
+      deletedAt: 50,
+    };
+    const raw = JSON.stringify(env);
+    fixture.files.set(hDelTombPath, { sha: crypto.createHash('sha1').update(raw).digest('hex'), content: raw });
+  };
+
+  localB = {
+    teamGroupPath: 'Team',
+    hosts: localB.hosts?.filter((h) => h.id !== 'h-del') ?? [],
+  };
+  const delRes = await runGitHubRepoSyncRound({
+    adapter,
+    target,
+    store: storeB,
+    localPayload: localB,
+    actorLogin: 'bob',
+    applyPayload: (p) => { localB = p; },
+  });
+  assert.equal(delRes.conflicts.length, 0);
+  assert.equal(localB.hosts?.some((h) => h.id === 'h-del'), false);
 });

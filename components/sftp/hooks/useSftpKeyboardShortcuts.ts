@@ -25,6 +25,7 @@ import type { SftpFileEntry } from "../../../types";
 import { extractDropEntries, type DropEntry } from "../../../lib/sftpFileUtils";
 import { toast } from "../../ui/toast";
 import { isAppLockOverlayActive } from '../../../infrastructure/appLockOverlayDom';
+import { isInWindowSettingsOpen } from "../../../application/state/inWindowSettingsStore";
 import {
   createDropEntriesFromClipboardFiles,
   getSftpClipboardSystemTextPaths,
@@ -439,7 +440,7 @@ export const useSftpKeyboardShortcuts = ({
 
   const handlePaste = useCallback(
     (e: ClipboardEvent) => {
-      if (!isActive) return;
+      if (!isActive || isAppLockOverlayActive() || isInWindowSettingsOpen()) return;
       if (!isSftpNativeClipboardPasteEnabled(hotkeyScheme, keyBindings)) return;
 
       const target = e.target as HTMLElement;
@@ -545,7 +546,7 @@ export const useSftpKeyboardShortcuts = ({
     async (e: KeyboardEvent) => {
       // Basic SFTP keyboard navigation should work whenever the SFTP tab is active,
       // even if the user has disabled global/custom hotkeys.
-      if (!isActive) return;
+      if (!isActive || isInWindowSettingsOpen()) return;
 
       const target = e.target as HTMLElement;
 
@@ -1019,7 +1020,7 @@ export const useSftpKeyboardShortcuts = ({
     if (!isActive) return;
     // Use capture phase to intercept before other handlers
     const onKeyDown = (event: KeyboardEvent) => {
-      if (isAppLockOverlayActive()) return;
+      if (isAppLockOverlayActive() || isInWindowSettingsOpen()) return;
       handleKeyDown(event);
     };
     window.addEventListener("keydown", onKeyDown, true);

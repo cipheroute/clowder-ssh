@@ -135,7 +135,7 @@ export const ruTeamSyncMessages = {
   'teamSync.backup.reason': 'Перед синхронизацией команды',
   // Fork (clowder projects, A2c, 6.1 M3)
   'teamSync.backup.migrationReason': 'Перед переходом на проекты',
-  'teamSync.backup.panelNote': 'Перед применением изменений команды Netcatty тоже сохраняет точку восстановления («Перед синхронизацией команды»). Последние 5 таких точек хранятся отдельно и не вытесняют остальные точки восстановления.',
+  'teamSync.backup.panelNote': 'Перед применением изменений команды Clowder тоже сохраняет точку восстановления («Перед синхронизацией команды»). Последние 5 таких точек хранятся отдельно и не вытесняют остальные точки восстановления.',
 
   'teamSync.credentials.host': 'хост «{label}»',
   'teamSync.credentials.key': 'ключ «{label}»',

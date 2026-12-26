@@ -203,7 +203,9 @@ function createSettingsWindowApi(ctx) {
       }
       const isAllowedTopLevelUrl = (targetUrl) => {
         try {
-          return allowedOrigins.has(new URL(String(targetUrl)).origin);
+          const parsedUrl = new URL(String(targetUrl));
+          if (parsedUrl.protocol === "app:" && parsedUrl.host === "netcatty") return true;
+          return allowedOrigins.has(parsedUrl.origin);
         } catch {
           return false;
         }

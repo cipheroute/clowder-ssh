@@ -135,7 +135,7 @@ export const enTeamSyncMessages = {
   'teamSync.backup.reason': 'Before team sync',
   // Fork (clowder projects, A2c, 6.1 M3)
   'teamSync.backup.migrationReason': 'Before the switch to projects',
-  'teamSync.backup.panelNote': 'Before team changes are applied, Netcatty also keeps a restore point ("Before team sync"). The last 5 of them are kept separately and never replace your other restore points.',
+  'teamSync.backup.panelNote': 'Before team changes are applied, Clowder also keeps a restore point ("Before team sync"). The last 5 of them are kept separately and never replace your other restore points.',
 
   'teamSync.credentials.host': 'host "{label}"',
   'teamSync.credentials.key': 'key "{label}"',

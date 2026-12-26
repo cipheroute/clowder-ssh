@@ -278,19 +278,26 @@ function validateHostAddress(host) {
   if (typeof host !== "string" || host.length === 0 || host.length > 255) {
     throw new DeployError("bad_input", "SSH target host is required.", { step: "preflight" });
   }
-  if (SHELL_META_RE.test(host)) {
+  const isBracketed = host.startsWith("[") && host.endsWith("]");
+  const candidate = isBracketed ? host.slice(1, -1) : host;
+  if (candidate.length === 0 || SHELL_META_RE.test(candidate)) {
     throw new DeployError("bad_input", "SSH target host contains disallowed characters.", { step: "preflight" });
   }
-  if (parseIpv4(host)) return host;
-  const bareV6 = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
-  if (bareV6.includes(":") && /^[0-9a-fA-F:]+$/.test(bareV6) && bareV6.length >= 2 && bareV6.length <= 45) {
-    return bareV6;
+  if (isBracketed) {
+    if (candidate.includes(":") && /^[0-9a-fA-F:]+$/.test(candidate) && candidate.length >= 2 && candidate.length <= 45) {
+      return candidate;
+    }
+    throw new DeployError("bad_input", "SSH target host contains disallowed characters.", { step: "preflight" });
   }
-  const labels = host.toLowerCase().split(".");
+  if (parseIpv4(candidate)) return candidate;
+  if (candidate.includes(":") && /^[0-9a-fA-F:]+$/.test(candidate) && candidate.length >= 2 && candidate.length <= 45) {
+    return candidate;
+  }
+  const labels = candidate.toLowerCase().split(".");
   if (labels.some((l) => !DOMAIN_LABEL_RE.test(l))) {
     throw new DeployError("bad_input", "SSH target host is not a valid IP address or hostname.", { step: "preflight" });
   }
-  return host;
+  return candidate;
 }
 
 function validateSshTarget(raw) {
@@ -1243,8 +1250,11 @@ function createProgressParser({ deployId, secrets = [], initialStep = "preflight
   const secretList = Array.isArray(secrets) ? [...secrets] : [];
   let currentStep = DEPLOY_STEPS.includes(initialStep) ? initialStep : "preflight";
   let currentProgress = STEP_PROGRESS[currentStep] || 10;
-  let lineBuffer = "";
-  let inPrivateKeyBlock = false;
+  let stdoutLineBuffer = "";
+  let stderrLineBuffer = "";
+  const inPrivateKeyBlock = { stdout: false, stderr: false };
+
+  const normalizeStream = (stream) => (stream === "stderr" ? "stderr" : "stdout");
 
   function addSecret(secret) {
     if (typeof secret === "string" && secret.length >= 3) {
@@ -1253,15 +1263,16 @@ function createProgressParser({ deployId, secrets = [], initialStep = "preflight
   }
 
   function parseLine(rawLine, stream = "stdout") {
+    const key = normalizeStream(stream);
     const stripped = String(rawLine || "").replace(ANSI_ESCAPE_RE, "");
     let lineToRedact = stripped;
 
-    if (inPrivateKeyBlock) {
+    if (inPrivateKeyBlock[key]) {
       const endMatch = PEM_PRIVATE_KEY_END_RE.exec(stripped);
       if (!endMatch) {
         return null;
       }
-      inPrivateKeyBlock = false;
+      inPrivateKeyBlock[key] = false;
       const trailing = stripped.slice(endMatch.index + endMatch[0].length);
       if (!trailing.trim()) {
         return null;
@@ -1272,7 +1283,7 @@ function createProgressParser({ deployId, secrets = [], initialStep = "preflight
     lineToRedact = lineToRedact.replace(PEM_PRIVATE_KEY_BLOCK_RE, "[REDACTED_PRIVATE_KEY]");
     const beginMatch = PEM_PRIVATE_KEY_BEGIN_RE.exec(lineToRedact);
     if (beginMatch) {
-      inPrivateKeyBlock = true;
+      inPrivateKeyBlock[key] = true;
       lineToRedact = `${lineToRedact.slice(0, beginMatch.index)}[REDACTED_PRIVATE_KEY]`;
     }
 
@@ -1344,24 +1355,33 @@ function createProgressParser({ deployId, secrets = [], initialStep = "preflight
   }
 
   function push(chunk, stream = "stdout") {
+    const key = normalizeStream(stream);
     const events = [];
-    lineBuffer += String(chunk || "");
+    let buf = (key === "stderr" ? stderrLineBuffer : stdoutLineBuffer) + String(chunk || "");
     let newlineIdx;
-    while ((newlineIdx = lineBuffer.indexOf("\n")) >= 0) {
-      const line = lineBuffer.slice(0, newlineIdx);
-      lineBuffer = lineBuffer.slice(newlineIdx + 1);
-      const evt = parseLine(line, stream);
+    while ((newlineIdx = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, newlineIdx);
+      buf = buf.slice(newlineIdx + 1);
+      const evt = parseLine(line, key);
       if (evt) events.push(evt);
     }
+    if (key === "stderr") stderrLineBuffer = buf;
+    else stdoutLineBuffer = buf;
     return events;
   }
 
-  function flush(stream = "stdout") {
-    if (!lineBuffer) return [];
-    const line = lineBuffer;
-    lineBuffer = "";
-    const evt = parseLine(line, stream);
-    return evt ? [evt] : [];
+  function flush(stream) {
+    const streams = stream === undefined ? ["stdout", "stderr"] : [normalizeStream(stream)];
+    const events = [];
+    for (const key of streams) {
+      const line = key === "stderr" ? stderrLineBuffer : stdoutLineBuffer;
+      if (!line) continue;
+      if (key === "stderr") stderrLineBuffer = "";
+      else stdoutLineBuffer = "";
+      const evt = parseLine(line, key);
+      if (evt) events.push(evt);
+    }
+    return events;
   }
 
   function setStep(step, state = "running", message = "", extra = {}) {

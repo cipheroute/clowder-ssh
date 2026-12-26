@@ -82,6 +82,7 @@ import {
   type SdkRuntimeModelCatalog,
 } from './AIChatSidePanelHelpers';
 import { AIChatPanelContent } from './AIChatPanelContent';
+import { queueSettingsFocus } from './settings/settingsFocus';
 import { TERMINAL_SIDE_PANEL_INNER_HEADER_CLASS } from './terminalLayer/terminalSidePanelChrome';
 import {
   getAIPanelProfilerProps,
@@ -1113,6 +1114,7 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
   }, [clearScopeDraft, currentAgentId, showScopeDraftView, updateScopeDraft]);
 
   const handleOpenSettings = useCallback(() => {
+    queueSettingsFocus({ tab: 'ai', aiSubTab: 'agents', anchorId: 'ai-default-agent' });
     void openSettingsWindow();
   }, [openSettingsWindow]);
 

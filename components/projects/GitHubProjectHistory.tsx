@@ -468,7 +468,7 @@ export const GitHubProjectHistory: React.FC<GitHubProjectHistoryProps> = ({
         }}
       >
         <DialogContent
-          className="max-w-[calc(100vw-2rem)] overflow-hidden sm:max-w-[540px] z-[70]"
+          className="max-w-[calc(100vw-2rem)] grid-cols-[minmax(0,1fr)] overflow-hidden sm:max-w-[540px] z-[70]"
           data-github-snapshot-dialog
         >
           <DialogHeader className="min-w-0 pr-6">

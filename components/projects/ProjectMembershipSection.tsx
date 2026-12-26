@@ -115,7 +115,7 @@ export const ProjectMembershipSection: React.FC<ProjectMembershipSectionProps> =
         <SettingCard>
           <SettingRow label={t('projects.member.name')} description={t('projects.member.nameDesc')}>
             <Input
-              className="w-56"
+              className="w-56 max-w-full"
               value={name}
               maxLength={100}
               placeholder={t('projects.member.namePlaceholder')}
@@ -128,7 +128,7 @@ export const ProjectMembershipSection: React.FC<ProjectMembershipSectionProps> =
           </SettingRow>
           <SettingRow label={t('projects.member.deviceLabel')} description={t('projects.member.deviceLabelDesc')}>
             <Input
-              className="w-56"
+              className="w-56 max-w-full"
               value={deviceLabel}
               maxLength={100}
               placeholder={t('projects.member.deviceLabelPlaceholder')}

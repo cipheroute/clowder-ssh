@@ -991,3 +991,45 @@ test("MB-3: secretItemsFromPull keeps live secret items without leaking secrets"
     { kind: "groupConfigs", id: "Infra", label: "Infra" },
   ]);
 });
+
+test("B5/B6: rotateProject sends keyOwners so an unrotated owner stays keyOwner=false until explicitly promoted", needsGo, async (t) => {
+  const server = await startLocalServer(t);
+  const { owner, ownerDevice, projectId, members: [m1] } = await teamProject(server, ["editor"]);
+  // Promote m1 to role=owner without rotating the key yet.
+  await project.setMemberRole({ session: owner.session, projectId, accountId: m1.session.accountId, role: "owner" });
+
+  // Normal rotation (promote = []): m1 receives key wrap v2, but is NOT in keyOwners.
+  await rotateAs(owner, ownerDevice, projectId);
+  const afterNormal = await request({ url: server.url, method: "GET", path: `/v1/projects/${projectId}/members`, token: owner.session.token });
+  const byIdNormal = Object.fromEntries(afterNormal.members.map((m) => [m.accountId, m]));
+  assert.equal(byIdNormal[owner.session.accountId].keyOwner, true);
+  assert.equal(byIdNormal[m1.session.accountId].role, "owner");
+  assert.equal(byIdNormal[m1.session.accountId].keyOwner, false, "normal rotation must not mark unpromoted owner as keyOwner");
+
+  // Server enforces last_key_owner protection for owner and blocks m1 from project delete.
+  await assert.rejects(
+    request({ url: server.url, method: "DELETE", path: `/v1/projects/${projectId}/members/${owner.session.accountId}`, token: owner.session.token }),
+    (err) => err.status === 409 && err.code === "last_owner",
+  );
+  await assert.rejects(
+    request({ url: server.url, method: "DELETE", path: `/v1/projects/${projectId}`, token: m1.session.token }),
+    (err) => err.status === 403 && err.code === "not_key_owner",
+  );
+
+  // Explicit promotion rotation (promote = [m1]): m1 is now named in keyOwners.
+  const openedV2 = await ownerDevice.open();
+  const listV2 = await project.listMembers({ session: owner.session, project: openedV2 });
+  const confirmed = listV2.members.filter((m) => m.accountId !== owner.session.accountId && m.bound)
+    .map((m) => ({ accountId: m.accountId, fingerprint: m.fingerprint }));
+  await project.rotateProject({
+    session: owner.session,
+    accountKeys: async () => owner.keys,
+    project: openedV2,
+    confirmed,
+    promote: [m1.session.accountId],
+  });
+  const afterPromote = await request({ url: server.url, method: "GET", path: `/v1/projects/${projectId}/members`, token: owner.session.token });
+  const byIdPromoted = Object.fromEntries(afterPromote.members.map((m) => [m.accountId, m]));
+  assert.equal(byIdPromoted[owner.session.accountId].keyOwner, true);
+  assert.equal(byIdPromoted[m1.session.accountId].keyOwner, true);
+});

@@ -159,7 +159,11 @@ export type GitHubClientErrorCode =
   | GitHubRepoErrorCode
   | 'removed'
   | 'last_owner'
-  | 'forbidden_role';
+  | 'forbidden_role'
+  | 'app_locked'
+  | 'invite_wrong_user'
+  | 'store_unreadable'
+  | 'token_unreadable';
 
 export class GitHubRepoClientError extends Error {
   readonly code: GitHubClientErrorCode;
@@ -214,6 +218,10 @@ const KNOWN_ERROR_CODES = new Set<string>([
   'key_missing',
   'signature_invalid',
   'secure_storage_unavailable',
+  'app_locked',
+  'invite_wrong_user',
+  'store_unreadable',
+  'token_unreadable',
   'removed',
   'last_owner',
   'forbidden_role',
@@ -309,9 +317,14 @@ export function emptyClowderTreeIndex(
 
 export class GitHubRepoAdapter {
   private readonly injectedBridge?: NetcattyGitHubRepoBridge;
+  private readonly emptyRepos = new Set<string>();
 
   constructor(bridge?: NetcattyGitHubRepoBridge) {
     this.injectedBridge = bridge;
+  }
+
+  private repoBranchKey(owner: string, repo: string, branch?: string): string {
+    return `${owner.toLowerCase()}/${repo.toLowerCase()}@${branch || GITHUB_REPO_DEFAULT_BRANCH}`;
   }
 
   private requireBridge(): NetcattyGitHubRepoBridge {
@@ -374,6 +387,9 @@ export class GitHubRepoAdapter {
     const res = this.unwrap(await bridge.createPrivateRepo(input), { isWrite: true });
     if (!res.repo.private) {
       throw new GitHubRepoClientError('repo_not_private', 'Refusing to sync to a non-private repository');
+    }
+    if (input.autoInit === false) {
+      this.emptyRepos.add(this.repoBranchKey(res.repo.owner, res.repo.repo, res.repo.defaultBranch));
     }
     return res.repo;
   }
@@ -453,6 +469,7 @@ export class GitHubRepoAdapter {
       truncated: boolean;
       entries: GitHubRepoTreeEntry[];
     };
+    const repoKey = this.repoBranchKey(target.owner, target.repo, target.branch);
     try {
       tree = this.unwrap(await bridge.getTree({
         owner: target.owner,
@@ -464,12 +481,19 @@ export class GitHubRepoAdapter {
       // Brand new / empty Git repositories return 404/409 until the first commit lands.
       if (
         isGitHubRepoClientError(error)
-        && (error.code === 'not_found' || error.status === 409)
+        && (error.code === 'not_found' || error.code === 'conflict' || error.status === 409)
         && error.message.toLowerCase().includes('empty')
       ) {
+        this.emptyRepos.add(repoKey);
         return emptyClowderTreeIndex('', '', target.branch, false);
       }
       throw error;
+    }
+
+    if (!tree.commitSha) {
+      this.emptyRepos.add(repoKey);
+    } else {
+      this.emptyRepos.delete(repoKey);
     }
 
     const index = emptyClowderTreeIndex(tree.commitSha, tree.treeSha, tree.branch || target.branch, Boolean(tree.truncated));
@@ -528,19 +552,37 @@ export class GitHubRepoAdapter {
     input: { path: string; text: string; message: string; sha?: string },
   ): Promise<{ path: string; sha: string; commitSha: string }> {
     const bridge = this.requireBridge();
-    return this.unwrap(
-      await bridge.putFile({
-        owner: target.owner,
-        repo: target.repo,
-        path: input.path,
-        content: input.text,
-        encoding: 'utf8',
-        message: input.message,
-        branch: target.branch,
-        ...(input.sha ? { sha: input.sha } : {}),
-      }),
-      { isWrite: true },
-    );
+    const repoKey = this.repoBranchKey(target.owner, target.repo, target.branch);
+    const omitBranch = !input.sha && this.emptyRepos.has(repoKey);
+    const buildPayload = (includeBranch: boolean) => ({
+      owner: target.owner,
+      repo: target.repo,
+      path: input.path,
+      content: input.text,
+      encoding: 'utf8' as const,
+      message: input.message,
+      ...(includeBranch ? { branch: target.branch } : {}),
+      ...(input.sha ? { sha: input.sha } : {}),
+    });
+
+    try {
+      const result = this.unwrap(await bridge.putFile(buildPayload(!omitBranch)), { isWrite: true });
+      this.emptyRepos.delete(repoKey);
+      return result;
+    } catch (error) {
+      if (
+        !input.sha
+        && !omitBranch
+        && isGitHubRepoClientError(error)
+        && error.code === 'not_found'
+        && /branch\b.*not found/i.test(error.message)
+      ) {
+        const retried = this.unwrap(await bridge.putFile(buildPayload(false)), { isWrite: true });
+        this.emptyRepos.delete(repoKey);
+        return retried;
+      }
+      throw error;
+    }
   }
 
   async deleteFile(
@@ -577,14 +619,16 @@ export class GitHubRepoAdapter {
     if (!bridge.initProjectKey) {
       return { keyVersion: 1, keyPin: '' };
     }
+    const initPayload: Parameters<NonNullable<NetcattyGitHubRepoBridge['initProjectKey']>>[0] & { branch?: string } = {
+      projectId: input.target.projectId,
+      owner: input.target.owner,
+      repo: input.target.repo,
+      branch: input.target.branch,
+      githubLogin: input.githubLogin,
+      ...(input.displayName ? { displayName: input.displayName } : {}),
+    };
     return this.unwrap(
-      await bridge.initProjectKey({
-        projectId: input.target.projectId,
-        owner: input.target.owner,
-        repo: input.target.repo,
-        githubLogin: input.githubLogin,
-        ...(input.displayName ? { displayName: input.displayName } : {}),
-      }),
+      await bridge.initProjectKey(initPayload),
       { isWrite: true },
     );
   }
@@ -603,18 +647,18 @@ export class GitHubRepoAdapter {
       );
     }
 
-    // Pre-decrypt pin check: reject hard mismatches (rollback, repo_mismatch, unknown_owner,
+    // Pre-decrypt pin check: reject hard mismatches (rollback, repo_mismatch,
     // or same-version key tamper) immediately before decrypting, while letting a keyVersion
     // upgrade (`kv > pinnedKeyVersion`, awaiting owner-endorsed `.clowder/key_wraps/<login>.enc`
     // unwrap) proceed into `decryptMetaEnvelope()` which verifies the Ed25519 endorsement and
-    // advances the local pin.
+    // advances the local pin. Do NOT pass outer `envelope.updatedBy` as `signerLogin`:
+    // editors can legitimately update `meta.enc` and owner trust is verified via endorsements.
     if (opts?.verifyPin !== false) {
       const preCheck = await this.verifyPin({
         projectId: target.projectId,
         owner: target.owner,
         repo: target.repo,
         keyVersion: envelope.keyVersion,
-        signerLogin: envelope.updatedBy,
       });
       if (preCheck.status === 'project_key_rollback') {
         throw new GitHubRepoClientError(
@@ -640,11 +684,21 @@ export class GitHubRepoAdapter {
       }
     }
 
-    const decrypted = await this.decryptMetaEnvelope(target.projectId, envelope);
+    const decrypted = await this.decryptMetaEnvelope(target.projectId, envelope, target.branch);
     if (decrypted.meta.projectId !== target.projectId) {
       throw new GitHubRepoClientError(
         'project_key_changed',
         `Decrypted meta projectId mismatch: expected ${target.projectId}, got ${decrypted.meta.projectId}`,
+      );
+    }
+    if (
+      envelope.updatedBy
+      && decrypted.meta.updatedBy
+      && normalizeGitHubLogin(envelope.updatedBy) !== normalizeGitHubLogin(decrypted.meta.updatedBy)
+    ) {
+      throw new GitHubRepoClientError(
+        'decrypt_failed',
+        'Meta envelope updatedBy does not match decrypted payload updatedBy',
       );
     }
 
@@ -657,7 +711,6 @@ export class GitHubRepoAdapter {
         owner: target.owner,
         repo: target.repo,
         keyVersion: decrypted.keyVersion,
-        signerLogin: envelope.updatedBy,
       });
     }
     return {
@@ -671,13 +724,19 @@ export class GitHubRepoAdapter {
   async decryptMetaEnvelope(
     projectId: string,
     envelope: MetaEnvelope,
+    branch?: string,
   ): Promise<{ meta: MetaPayload; keyVersion: number }> {
     const bridge = this.requireBridge();
     if (bridge.decryptMeta) {
-      return this.unwrap(await bridge.decryptMeta({ projectId, envelope }));
+      const payload: Parameters<NonNullable<NetcattyGitHubRepoBridge['decryptMeta']>>[0] & { branch?: string } = {
+        projectId,
+        envelope,
+        ...(branch ? { branch } : {}),
+      };
+      return this.unwrap(await bridge.decryptMeta(payload));
     }
     // Fallback when a test/minimal bridge only exposes `decryptItem`
-    const res = this.unwrap(await bridge.decryptItem({
+    const fallbackPayload: Parameters<NetcattyGitHubRepoBridge['decryptItem']>[0] & { branch?: string } = {
       projectId,
       envelope: {
         ...envelope,
@@ -685,7 +744,9 @@ export class GitHubRepoAdapter {
         revision: envelope.revision ?? envelope.keyVersion,
       } as ItemEnvelope,
       isTombstone: false,
-    }));
+      ...(branch ? { branch } : {}),
+    };
+    const res = this.unwrap(await bridge.decryptItem(fallbackPayload));
     const plaintext = res.plaintext as ItemPlaintext<MetaPayload>;
     return {
       meta: plaintext.data,
@@ -762,20 +823,23 @@ export class GitHubRepoAdapter {
         `Envelope binding mismatch for ${itemId} (got project=${envelope.projectId}, item=${envelope.itemId})`,
       );
     }
-    const decrypted = await this.decryptItemEnvelope<TData>(target.projectId, envelope);
+    const decrypted = await this.decryptItemEnvelope<TData>(target.projectId, envelope, target.branch);
     return { ...decrypted, envelope, sha: file.sha };
   }
 
   async decryptItemEnvelope<TData = unknown>(
     projectId: string,
     envelope: ItemEnvelope,
+    branch?: string,
   ): Promise<{ plaintext: ItemPlaintext<TData>; keyVersion: number }> {
     const bridge = this.requireBridge();
-    const res = this.unwrap(await bridge.decryptItem({
+    const payload: Parameters<NetcattyGitHubRepoBridge['decryptItem']>[0] & { branch?: string } = {
       projectId,
       envelope,
       isTombstone: false,
-    }));
+      ...(branch ? { branch } : {}),
+    };
+    const res = this.unwrap(await bridge.decryptItem(payload));
     return {
       plaintext: res.plaintext as ItemPlaintext<TData>,
       keyVersion: res.keyVersion,
@@ -836,11 +900,13 @@ export class GitHubRepoAdapter {
       );
     }
     const bridge = this.requireBridge();
-    const res = this.unwrap(await bridge.decryptItem({
+    const tombPayload: Parameters<NetcattyGitHubRepoBridge['decryptItem']>[0] & { branch?: string } = {
       projectId: target.projectId,
       envelope,
       isTombstone: true,
-    }));
+      ...(target.branch ? { branch: target.branch } : {}),
+    };
+    const res = this.unwrap(await bridge.decryptItem(tombPayload));
     return {
       plaintext: res.plaintext as TombstonePlaintext,
       envelope,
@@ -1031,14 +1097,16 @@ export class GitHubRepoAdapter {
     wrappedInviteKey?: string;
   }> {
     const bridge = this.requireBridge();
+    const invitePayload: Parameters<NetcattyGitHubRepoBridge['createInvite']>[0] & { branch?: string } = {
+      owner: input.target.owner,
+      repo: input.target.repo,
+      branch: input.target.branch,
+      projectId: input.target.projectId,
+      role: input.role,
+      ...(input.invitedLogin ? { invitedLogin: input.invitedLogin } : {}),
+    };
     return this.unwrap(
-      await bridge.createInvite({
-        owner: input.target.owner,
-        repo: input.target.repo,
-        projectId: input.target.projectId,
-        role: input.role,
-        ...(input.invitedLogin ? { invitedLogin: input.invitedLogin } : {}),
-      }),
+      await bridge.createInvite(invitePayload),
       { isWrite: true },
     );
   }
@@ -1048,6 +1116,7 @@ export class GitHubRepoAdapter {
     githubLogin?: string;
     expectedOwner?: string;
     expectedRepo?: string;
+    branch?: string;
   }): Promise<{
     projectId: string;
     owner: string;
@@ -1062,7 +1131,14 @@ export class GitHubRepoAdapter {
       throw new GitHubRepoClientError('invalid_invite', decoded.message);
     }
     const bridge = this.requireBridge();
-    return this.unwrap(await bridge.acceptInvite(input));
+    const acceptPayload: Parameters<NetcattyGitHubRepoBridge['acceptInvite']>[0] & { branch?: string } = {
+      inviteCode: input.inviteCode,
+      ...(input.githubLogin ? { githubLogin: input.githubLogin } : {}),
+      ...(input.expectedOwner ? { expectedOwner: input.expectedOwner } : {}),
+      ...(input.expectedRepo ? { expectedRepo: input.expectedRepo } : {}),
+      ...(input.branch ? { branch: input.branch } : {}),
+    };
+    return this.unwrap(await bridge.acceptInvite(acceptPayload));
   }
 
   async rotateProjectKey(input: {
@@ -1082,14 +1158,16 @@ export class GitHubRepoAdapter {
     owners: Array<{ githubLogin: string; signPub: string }>;
   }> {
     const bridge = this.requireBridge();
+    const rotatePayload: Parameters<NetcattyGitHubRepoBridge['rotateProjectKey']>[0] & { branch?: string } = {
+      projectId: input.target.projectId,
+      owner: input.target.owner,
+      repo: input.target.repo,
+      branch: input.target.branch,
+      recipients: input.recipients,
+      ...(input.removedLogin ? { removedLogin: input.removedLogin } : {}),
+    };
     return this.unwrap(
-      await bridge.rotateProjectKey({
-        projectId: input.target.projectId,
-        owner: input.target.owner,
-        repo: input.target.repo,
-        recipients: input.recipients,
-        ...(input.removedLogin ? { removedLogin: input.removedLogin } : {}),
-      }),
+      await bridge.rotateProjectKey(rotatePayload),
       { isWrite: true },
     );
   }

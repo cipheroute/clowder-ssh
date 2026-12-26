@@ -55,7 +55,7 @@
 <a id="3-tier-sync"></a>
 ## Why Clowder?
 
-Most SSH managers force a tradeoff between per-seat SaaS subscriptions and maintaining custom sync infrastructure from scratch. Clowder cleanly separates your personal vault from shared team projects and gives you three zero-knowledge sync backends inside a single desktop client.
+Most SSH managers force a tradeoff between per-seat SaaS subscriptions and maintaining custom sync infrastructure from scratch. Clowder cleanly separates your personal vault from shared team projects and gives you three zero-knowledge sync backends inside a single desktop client
 
 <table>
   <tr>

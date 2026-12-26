@@ -318,17 +318,16 @@ test('CAS-2 wiring: every personal sync apply of AppSideEffects and SettingsSync
   // A2e fix (3.22): the vault the marks compare with, once the window shows the last writes.
   assert.match(app, /const readPersonalApplyVault = usePersonalApplyVault\(isVaultInitialized\s*\? \{ hosts, keys, identities, proxyProfiles, snippets, customGroups, snippetPackages, groupConfigs \}\s*: null\);/);
   const tab = readFileSync(new URL('../../../components/settings/tabs/SettingsSyncTab.tsx', import.meta.url), 'utf8');
-  assert.match(tab, /const applyPersonalPayload = useCallback\(\s*\(payload: SyncPayload, protect\?: \{ commitReplica\?: \(\) => Promise<void> \}\) =>\s*withPersonalApplyMarks\(\{ payload, readVault: readPersonalApplyVault \}, \(\) => \{/);
   assert.match(tab, /const readPersonalApplyVault = usePersonalApplyVault\(vaultReady \? vault : null\);/);
-  // The migration apply without a protective backup, the two others behind it (the convergent one commits its replica inside).
-  assert.match(tab, /const onApplyMigrationPayload = useCallback\(\s*\(payload: SyncPayload\) => applyPersonalPayload\(payload\),/);
-  assert.match(tab, /const onApplyPayload = useCallback\(\s*\(payload: SyncPayload\) => applyPersonalPayload\(payload, \{\}\),/);
-  assert.match(tab, /\) => applyPersonalPayload\(payload, \{ commitReplica \}\),/);
-  assert.match(tab, /return protect\s*\? applyProtectedSyncPayload\(\{\s*buildPreApplyPayload: onBuildLocalPayload,\s*applyPayload: apply,/);
-  assert.match(tab, /const apply = async \(\) => \{\s*await applySyncPayload\(payload, \{[\s\S]*?\}, \{ currentHosts: vault\.hosts \}\);\s*await protect\?\.commitReplica\?\.\(\);/);
-  // The one raw personal apply of the tab runs only inside the hook.
-  assert.equal((tab.match(/applySyncPayload\(/g) ?? []).length, 1);
-  assert.equal((tab.match(/applyPersonalPayload\(payload/g) ?? []).length, 3);
+  // Migration prepares first and returns an apply closure wrapped in withPersonalApplyMarks;
+  // the two other personal applies run applyProtectedSyncPayload inside withPersonalApplyMarks.
+  assert.match(tab, /const onPrepareMigrationPayload = useCallback\(\s*async \(payload: SyncPayload, aiSessionBaseline\?: AiSessionSyncBaseline\) => \{\s*const applyPreparedPayload = await prepareSyncPayloadApply\(payload, \{[\s\S]*?\}, \{ currentHosts: vault\.hosts, aiSessionBaseline \}\);\s*return \(\) => withPersonalApplyMarks\(\{ payload, readVault: readPersonalApplyVault \}, applyPreparedPayload\);/);
+  assert.match(tab, /const applyPersonalPayload = useCallback\(\s*\(\s*payload: SyncPayload,\s*aiSessionBaseline\?: AiSessionSyncBaseline,\s*commitReplica\?: \(\) => Promise<void>,\s*\) =>\s*withPersonalApplyMarks\(\{ payload, readVault: readPersonalApplyVault \}, \(\) =>\s*applyProtectedSyncPayload\(\{\s*buildPreApplyPayload: onBuildLocalPayload,\s*prepareApply: async \(\) => \{\s*const applyPreparedPayload = await prepareSyncPayloadApply\(payload, \{[\s\S]*?\}, \{ currentHosts: vault\.hosts, aiSessionBaseline \}\);\s*return async \(\) => \{\s*await applyPreparedPayload\(\);\s*await commitReplica\?\.\(\);/);
+  assert.match(tab, /const onApplyPayload = useCallback\(\s*\(payload: SyncPayload, aiSessionBaseline\?: AiSessionSyncBaseline\) =>\s*applyPersonalPayload\(payload, aiSessionBaseline\),/);
+  assert.match(tab, /const onApplyConvergentPayload = useCallback\(\s*\(\s*payload: SyncPayload,\s*commitReplica: \(\) => Promise<void>,\s*aiSessionBaseline\?: AiSessionSyncBaseline,\s*\) => applyPersonalPayload\(payload, aiSessionBaseline, commitReplica\),/);
+  // Every prepareSyncPayloadApply call in SettingsSyncTab runs behind withPersonalApplyMarks.
+  assert.equal((tab.match(/prepareSyncPayloadApply\(/g) ?? []).length, 2);
+  assert.equal((tab.match(/applyPersonalPayload\(payload/g) ?? []).length, 2);
   // The hook holds `clowder-vault-replace`: a personal apply waits for a project apply that holds it.
   const { withPersonalApplyMarks } = await import('./projectOtherDevice.ts');
   let release!: () => void;

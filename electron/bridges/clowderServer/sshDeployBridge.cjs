@@ -39,6 +39,33 @@ function formatError(err, extraSecrets = []) {
   return { ok: false, error };
 }
 
+function sanitizeRendererRegisterAccount(raw) {
+  if (!raw || typeof raw !== "object") return undefined;
+  return {
+    username: raw.username,
+    displayName: raw.displayName,
+    password: raw.password,
+    ...(raw.deviceName !== undefined ? { deviceName: raw.deviceName } : {}),
+  };
+}
+
+function sanitizeRendererDeployConfig(input, deployId) {
+  const safe = {
+    deployId,
+    target: input.target,
+    domainMode: input.domainMode,
+  };
+  if (input.customDomain !== undefined) safe.customDomain = input.customDomain;
+  if (input.email !== undefined) safe.email = input.email;
+  if (input.releaseSha256 !== undefined) safe.releaseSha256 = input.releaseSha256;
+  if (input.sha256 !== undefined) safe.sha256 = input.sha256;
+  if (input.registerAccount !== undefined) {
+    safe.registerAccount = sanitizeRendererRegisterAccount(input.registerAccount);
+  }
+  if (input.initialProjectName !== undefined) safe.initialProjectName = input.initialProjectName;
+  return safe;
+}
+
 function collectInputSecrets(input) {
   const secrets = [];
   const src = input?.target && typeof input.target === "object" ? input.target : input;
@@ -146,8 +173,7 @@ function registerHandlers(
     const target = input?.target || input;
     return await deployer.preflight(target, {
       event,
-      installRoot: input?.installRoot,
-      timeoutMs: input?.timeoutMs,
+      ...(Number.isFinite(input?.timeoutMs) ? { timeoutMs: input.timeoutMs } : {}),
     });
   });
 
@@ -160,8 +186,9 @@ function registerHandlers(
       : nodeCrypto.randomUUID();
     const untrack = trackDeployForSender(event?.sender, deployId);
     try {
+      const safeConfig = sanitizeRendererDeployConfig(input, deployId);
       return await deployer.deploy(
-        { ...input, deployId },
+        safeConfig,
         {
           event,
           onProgress(evt) {
@@ -183,11 +210,8 @@ function registerHandlers(
     const target = input?.target || input;
     return await deployer.status(target, {
       event,
-      installRoot: input?.installRoot,
-      listen: input?.listen,
-      extraPath: input?.extraPath,
-      timeoutMs: input?.timeoutMs,
-      json: input?.json,
+      ...(Number.isFinite(input?.timeoutMs) ? { timeoutMs: input.timeoutMs } : {}),
+      ...(input?.json !== undefined ? { json: Boolean(input.json) } : {}),
     });
   });
 
@@ -195,11 +219,8 @@ function registerHandlers(
     const target = input?.target || input;
     return await deployer.doctor(target, {
       event,
-      installRoot: input?.installRoot,
-      listen: input?.listen,
-      extraPath: input?.extraPath,
-      timeoutMs: input?.timeoutMs,
-      json: input?.json,
+      ...(Number.isFinite(input?.timeoutMs) ? { timeoutMs: input.timeoutMs } : {}),
+      ...(input?.json !== undefined ? { json: Boolean(input.json) } : {}),
     });
   });
 

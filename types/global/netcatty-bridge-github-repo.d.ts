@@ -198,6 +198,11 @@ export interface NetcattyGitHubRepoBridge {
     clientId?: string;
   }): Promise<GitHubRepoResult<GitHubRepoDeviceAuthPoll>>;
 
+  cancelDeviceAuth(input?: {
+    pollId?: string;
+    deviceCode?: string;
+  }): Promise<GitHubRepoResult<{ cancelled: boolean }>>;
+
   signInWithToken?(input: {
     token: string;
   }): Promise<GitHubRepoResult<{ account: GitHubRepoAccount; authMethod?: "oauth" | "pat" }>>;

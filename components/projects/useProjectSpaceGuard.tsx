@@ -85,13 +85,13 @@ const notifySpacesChanged = () => {
  * wrote one of the keys the spaces are read from (`subscribeProjectSpaceWrites`).
  */
 export function subscribeProjectSpaces(listener: () => void): () => void {
-  if (typeof window === 'undefined') return () => {};
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return () => {};
   window.addEventListener(PROJECT_SPACES_CHANGED_EVENT, listener);
   window.addEventListener('storage', listener);
   const offWrites = subscribeProjectSpaceWrites(listener);
   return () => {
-    window.removeEventListener(PROJECT_SPACES_CHANGED_EVENT, listener);
-    window.removeEventListener('storage', listener);
+    window.removeEventListener?.(PROJECT_SPACES_CHANGED_EVENT, listener);
+    window.removeEventListener?.('storage', listener);
     offWrites();
   };
 }

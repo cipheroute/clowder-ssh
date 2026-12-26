@@ -821,32 +821,45 @@ test('PSYNC-SCAN every call of applySyncPayload( outside tests sits inside withP
   const outside: string[] = [];
   for (const file of listSources(ROOT)) {
     const raw = fs.readFileSync(file, 'utf8');
-    if (!raw.includes('applySyncPayload(')) continue;
+    if (!raw.includes('applySyncPayload(') && !raw.includes('prepareSyncPayloadApply(')) continue;
+    const rel = path.relative(ROOT, file);
+    if (rel === 'application/syncPayload.ts') continue;
     const text = withoutComments(raw);
     const wrappers: Array<[number, number]> = [];
     for (const match of text.matchAll(/withPersonalApplyMarks\s*\(/g)) {
       const open = (match.index ?? 0) + match[0].length - 1;
       wrappers.push([open, closingParen(text, open)]);
     }
-    for (const match of text.matchAll(/\bapplySyncPayload\(/g)) {
+    for (const match of text.matchAll(/\b(?:applySyncPayload|prepareSyncPayloadApply)\(/g)) {
       const at = match.index ?? 0;
-      // The definition itself (`export function applySyncPayload(`).
       if (/function\s+$/.test(text.slice(Math.max(0, at - 20), at))) continue;
-      const where = `${path.relative(ROOT, file)}:${text.slice(0, at).split('\n').length}`;
+      const where = `${rel}:${text.slice(0, at).split('\n').length}`;
       calls.push(where);
-      if (!wrappers.some(([open, close]) => open < at && close > at)) outside.push(where);
+      const insideWrapper = wrappers.some(([open, close]) => open < at && close > at);
+      // In v1.2.4, onPrepareMigrationPayload prepares credentials before returning a
+      // thunk whose execution is wrapped in withPersonalApplyMarks(..., applyPreparedPayload).
+      const returnsWrappedApply = match[0] === 'prepareSyncPayloadApply('
+        && /return \(\) => withPersonalApplyMarks\(\{ payload, readVault: readPersonalApplyVault \}, applyPreparedPayload\);/.test(
+          text.slice(at, at + 450),
+        );
+      if (!insideWrapper && !returnsWrappedApply) outside.push(where);
     }
   }
   assert.deepEqual(outside, [], 'every personal apply is wrapped (3.22 п. 6)');
-  // The places of 3.22 п. 6: two in AppSideEffects.tsx, one shared by the three applies of SettingsSyncTab.tsx.
+  // The places of 3.22 п. 6: two in AppSideEffects.tsx, two in SettingsSyncTab.tsx (migration prepare + applyPersonalPayload).
   assert.deepEqual(
     [...new Set(calls.map((where) => where.replace(/:\d+$/, '')))].sort(),
     ['application/app/AppSideEffects.tsx', 'components/settings/tabs/SettingsSyncTab.tsx'],
   );
   assert.equal(calls.filter((where) => where.startsWith('application/app/AppSideEffects.tsx')).length, 2);
-  // The three applies of SettingsSyncTab go through the one wrapped call.
+  assert.equal(calls.filter((where) => where.startsWith('components/settings/tabs/SettingsSyncTab.tsx')).length, 2);
+  // The three personal apply handlers of SettingsSyncTab all run through withPersonalApplyMarks.
   const tab = fs.readFileSync(path.join(ROOT, 'components/settings/tabs/SettingsSyncTab.tsx'), 'utf8');
-  for (const handler of ['onApplyMigrationPayload', 'onApplyPayload', 'onApplyConvergentPayload']) {
+  {
+    const body = tab.slice(tab.indexOf('const onPrepareMigrationPayload = useCallback('));
+    assert.match(body.slice(0, body.indexOf('],')), /withPersonalApplyMarks\(\{ payload, readVault: readPersonalApplyVault \}, applyPreparedPayload\)/, 'onPrepareMigrationPayload wraps its returned apply');
+  }
+  for (const handler of ['onApplyPayload', 'onApplyConvergentPayload']) {
     const body = tab.slice(tab.indexOf(`const ${handler} = useCallback(`));
     assert.match(body.slice(0, body.indexOf('],')), /applyPersonalPayload\(payload/, `${handler} uses the wrapped apply`);
   }

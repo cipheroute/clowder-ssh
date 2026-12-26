@@ -2010,3 +2010,57 @@ test("fix7 R5B: changed items the base never had (only the team file has them) a
   assert.equal(based.changedNotInBase, 1, "the host was in the base (changed here); the settings never were");
   assert.equal(findTeamOwnItems(local, local, TEAM, null).changedNotInBase, 0);
 });
+
+test("collectTeamScope retains identities referenced only via host or groupConfig rdpConfig.identityId / vncConfig.identityId", () => {
+  const data = vault({
+    hosts: [
+      host("h-team", TEAM, {
+        rdpConfig: { enabled: true, port: 3389, identityId: "id-host-rdp" },
+        vncConfig: { enabled: true, port: 5900, identityId: "id-host-vnc" },
+      }),
+      host("h-personal", "Personal", {
+        rdpConfig: { enabled: true, port: 3389, identityId: "id-personal-rdp" },
+        vncConfig: { enabled: true, port: 5900, identityId: "id-personal-vnc" },
+      }),
+    ],
+    groupConfigs: [
+      {
+        path: `${TEAM}/Windows`,
+        rdpConfig: { enabled: true, port: 3389, identityId: "id-group-rdp" },
+        vncConfig: { enabled: true, port: 5901, identityId: "id-group-vnc" },
+      } as GroupConfig,
+      {
+        path: "Personal/Windows",
+        rdpConfig: { enabled: true, port: 3389, identityId: "id-personal-group-rdp" },
+      } as GroupConfig,
+    ],
+    identities: [
+      identity("id-host-rdp", { keyId: "k-rdp" }),
+      identity("id-host-vnc"),
+      identity("id-group-rdp"),
+      identity("id-group-vnc"),
+      identity("id-personal-rdp"),
+      identity("id-personal-vnc"),
+      identity("id-personal-group-rdp"),
+      identity("id-unused"),
+    ],
+    keys: [key("k-rdp"), key("k-unused")],
+  });
+
+  const scope = collectTeamScope(data, TEAM);
+  assert.deepEqual(ids(scope.identities), [
+    "id-host-rdp",
+    "id-host-vnc",
+    "id-group-rdp",
+    "id-group-vnc",
+  ]);
+  assert.deepEqual(ids(scope.keys), ["k-rdp"]);
+
+  const payload = buildTeamPayload(data, TEAM);
+  assert.deepEqual(ids(payload.identities), [
+    "id-host-rdp",
+    "id-host-vnc",
+    "id-group-rdp",
+    "id-group-vnc",
+  ]);
+});

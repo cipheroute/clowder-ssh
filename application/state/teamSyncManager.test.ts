@@ -6,12 +6,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+const { installFakeIndexedDb } = await import('./testSupport/fakeIndexedDb.ts');
+const {
+  SYNC_BLOB_IDB_STORE_NAME,
+  resetSyncBlobIdbForTests,
+} = await import('../../infrastructure/services/cloudSync/syncBlobIdbStorage.ts');
+let fakeIdb = installFakeIndexedDb();
+
 if (typeof (globalThis as { localStorage?: unknown }).localStorage === 'undefined') {
   const store = new Map<string, string>();
   Object.defineProperty(globalThis, 'localStorage', {
     configurable: true,
     value: {
-      clear: () => store.clear(),
+      clear: () => {
+        store.clear();
+        resetSyncBlobIdbForTests();
+        fakeIdb.restore();
+        fakeIdb = installFakeIndexedDb();
+      },
       getItem: (key: string) => (store.has(key) ? store.get(key)! : null),
       setItem: (key: string, value: string) => {
         store.set(key, String(value));
@@ -295,6 +307,14 @@ test('two project managers, team and personal write disjoint storage keys', asyn
       assert.equal((await mgr.loadSyncSnapshots('s3')).length, 1);
       mgr.saveProviderAccountId('s3', `account-${id}`);
       mgr.lock();
+      for (const rec of fakeIdb.db.dumpStore(SYNC_BLOB_IDB_STORE_NAME) as Array<{ key?: string }>) {
+        if (typeof rec?.key === 'string') {
+          const belongsToManager = id === 'personal'
+            ? !rec.key.startsWith('netcatty_team_v1::') && !rec.key.startsWith('clowder_project')
+            : rec.key.startsWith(MANAGER_PREFIX[id]);
+          if (belongsToManager) touched.get(id)!.add(rec.key);
+        }
+      }
       recorder.stop();
     }
   } finally {
@@ -509,4 +529,133 @@ test('getCloudSyncManager(unknown) throws', () => {
   assert.equal(getCloudSyncManager('team'), team);
   assert.equal(getCloudSyncManager(), personal);
   freshStorage();
+});
+
+test('P1 #1 (v1.2.4): WebDAV project sync never treats HTTP 304 as deleted remoteFile; personal keeps 304 savings', async (t) => {
+  freshStorage();
+  const INFRA = 'Infra';
+  writeRegistry(projectEntry(P_A, 'Проект WebDAV'));
+  const { netcattyBridge } = await import('../../infrastructure/services/netcattyBridge.ts');
+  const { inspectProviderRemoteStateImpl } = await import('../../infrastructure/services/cloudSync/authMethods.ts');
+  const { createProjectSyncEnvironment } = await import('./projects/projectSyncEnvironment.ts');
+  const { runTeamSyncWith } = await import('./teamSyncRound.ts');
+  const { readClowderMetaField } = await import('../../domain/clowderProjects.ts');
+
+  type StoredRemote = { file: unknown; etag: string; uploads: number };
+  const remotes = new Map<string, StoredRemote>();
+  const downloadCalls: Array<{ fileName: string | undefined; etag: string | undefined }> = [];
+  const webdavConfig = { endpoint: 'https://dav.example.test/remote.php/dav', authType: 'basic' as const, username: 'u', password: 'p' };
+
+  t.mock.method(netcattyBridge, 'get', () => ({
+    cloudSyncWebdavInitialize: async (_config: unknown, fileName?: string) => ({
+      resourceId: `/${fileName ?? 'netcatty-vault.json'}`,
+    }),
+    cloudSyncWebdavDownload: async (_config: unknown, etag?: string, fileName?: string) => {
+      downloadCalls.push({ fileName, etag });
+      const key = fileName ?? 'netcatty-vault.json';
+      const entry = remotes.get(key);
+      if (!entry) return { syncedFile: null };
+      if (etag && etag === entry.etag) return { syncedFile: null, notModified: true };
+      return { syncedFile: structuredClone(entry.file), etag: entry.etag };
+    },
+    cloudSyncWebdavUpload: async (_config: unknown, next: unknown, fileName?: string) => {
+      const key = fileName ?? 'netcatty-vault.json';
+      const prev = remotes.get(key);
+      const uploads = (prev?.uploads ?? 0) + 1;
+      const etag = `"v${uploads}"`;
+      remotes.set(key, { file: structuredClone(next), etag, uploads });
+      return { resourceId: `/${key}`, etag };
+    },
+  }));
+
+  try {
+    // 1. Bucket project (`p…`) over WebDAV: round 1 pushes and anchors `"v1"`;
+    //    round 2 (idle, after restart) MUST fetch the full remoteFile/payload
+    //    instead of triggering HTTP 304 -> remoteFile: null -> infinite re-upload.
+    const projectMgr: AnyManager = getCloudSyncManager(P_A);
+    await projectMgr.decryptionReady;
+    await projectMgr.setupMasterKey('project-webdav-pass-1');
+    await projectMgr.connectConfigProvider('webdav', webdavConfig);
+    const projectChannel = projectMgr.channel;
+    globalThis.localStorage.setItem(
+      projectChannel.teamSyncConfigStorageKey!,
+      JSON.stringify({ groupPath: INFRA, joinDisabled: false }),
+    );
+    const projectLocal = vault([host('h-dav-1', INFRA)], [INFRA]);
+    const projectEnv = createProjectSyncEnvironment(projectChannel);
+    const runProjectRound = () => runTeamSyncWith({
+      trigger: 'auto',
+      getLocalData: () => projectLocal as never,
+      applyResult: async () => undefined,
+    } as never, { ...projectEnv, manager: projectMgr, ensureUnlocked: async () => true });
+
+    const round1 = await runProjectRound();
+    assert.equal(round1.status, 'pushed');
+    const projectFileName = projectChannel.remoteTarget.fileName;
+    assert.equal(remotes.get(projectFileName)?.uploads, 1);
+    assert.equal(projectMgr.loadSyncAnchor('webdav')?.webdavEtag, '"v1"');
+
+    // Simulate restart (drop cached adapter), then inspect directly and run idle round 2.
+    projectMgr.adapters.clear();
+    downloadCalls.length = 0;
+    const inspected = await projectMgr.inspectProviderRemote('webdav');
+    assert.equal(inspected.remoteChanged, false);
+    assert.ok(inspected.remoteFile, 'project WebDAV inspection must return full remoteFile, never null on cached ETag');
+    assert.ok(inspected.payload, 'project WebDAV inspection must decrypt full payload');
+    assert.equal(inspected.payload.teamGroupPath, INFRA);
+    assert.ok(readClowderMetaField(inspected.payload), 'clowderMeta must remain intact');
+    assert.ok(projectMgr.projectInspectedMeta, 'manager must retain projectInspectedMeta');
+    assert.deepEqual(downloadCalls, [{ fileName: projectFileName, etag: undefined }]);
+
+    // Even direct inspectProviderRemoteStateImpl(..., allowNotModified=true) must never omit remoteFile on project vaults.
+    const directAdapter = await projectMgr.getConnectedAdapter('webdav');
+    const directState = await inspectProviderRemoteStateImpl.call(projectMgr, 'webdav', directAdapter, true);
+    assert.equal(directState.remoteChanged, false);
+    assert.ok(directState.remoteFile, 'direct state inspection on project vault must never return 304 remoteFile: null');
+
+    // Idle round 2 must return unchanged with zero extra uploads.
+    projectMgr.adapters.clear();
+    const round2 = await runProjectRound();
+    assert.equal(round2.status, 'unchanged');
+    assert.equal(remotes.get(projectFileName)?.uploads, 1, 'idle WebDAV project round must not re-upload');
+
+    // 2. Freedom (`team`) bucket project over WebDAV behaves identically.
+    const teamMgr: AnyManager = getCloudSyncManager('team');
+    await teamMgr.decryptionReady;
+    await teamMgr.setupMasterKey('team-webdav-pass-1');
+    await teamMgr.connectConfigProvider('webdav', webdavConfig);
+    cfg.setTeamSyncGroupPath(TEAM);
+    const teamLocal = vault([host('h-team-dav', TEAM)], [TEAM]);
+    const teamEnv = createProjectSyncEnvironment(teamMgr.channel);
+    const teamRound1 = await runTeamSyncWith({
+      trigger: 'auto',
+      getLocalData: () => teamLocal as never,
+      applyResult: async () => undefined,
+    } as never, { ...teamEnv, manager: teamMgr, ensureUnlocked: async () => true });
+    assert.equal(teamRound1.status, 'pushed');
+    teamMgr.adapters.clear();
+    downloadCalls.length = 0;
+    const teamInspected = await teamMgr.inspectProviderRemote('webdav');
+    assert.equal(teamInspected.remoteChanged, false);
+    assert.ok(teamInspected.remoteFile, 'Freedom WebDAV inspection must return full remoteFile');
+    assert.deepEqual(downloadCalls, [{ fileName: 'netcatty-team-vault.json', etag: undefined }]);
+
+    // 3. Personal vault STILL uses conditional HTTP 304 GET savings.
+    const personalMgr: AnyManager = getCloudSyncManager('personal');
+    await personalMgr.decryptionReady;
+    await personalMgr.setupMasterKey('personal-webdav-pass-1');
+    await personalMgr.connectConfigProvider('webdav', webdavConfig);
+    const personalUpload = await personalMgr.syncToProvider('webdav', {
+      hosts: [host('h-pers', 'Personal')], keys: [], identities: [], snippets: [], customGroups: ['Personal'], syncedAt: 1,
+    });
+    assert.equal(personalUpload.success, true);
+    assert.equal(personalMgr.loadSyncAnchor('webdav')?.webdavEtag, '"v1"');
+    personalMgr.adapters.clear();
+    downloadCalls.length = 0;
+    const personalInspected = await personalMgr.inspectProviderRemote('webdav');
+    assert.deepEqual(personalInspected, { remoteChanged: false, remoteFile: null, payload: null });
+    assert.deepEqual(downloadCalls, [{ fileName: undefined, etag: '"v1"' }]);
+  } finally {
+    freshStorage();
+  }
 });

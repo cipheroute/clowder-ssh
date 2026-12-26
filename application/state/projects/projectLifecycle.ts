@@ -55,7 +55,8 @@ import {
   type ClowderProjectsRegistry,
   type ClowderProjectsStoragePort,
 } from '../../../domain/clowderProjects';
-import { SYNC_CONSTANTS, type ProviderConnection, type S3Config, type SyncedFile, type SyncPayload, type WebDAVConfig } from '../../../domain/sync';
+import { BUILTIN_CLOUD_PROVIDERS } from '../../../domain/cloudProviderIds';
+import { SYNC_CONSTANTS, SYNC_STORAGE_KEYS, type ProviderConnection, type S3Config, type SyncedFile, type SyncPayload, type WebDAVConfig } from '../../../domain/sync';
 import { PROJECT_SYNC_STORAGE_PREFIX, TEAM_SYNC_STORAGE_PREFIX } from '../../../domain/syncVault';
 import { readTeamGroupPathFromPayload } from '../../../domain/teamSync';
 import {
@@ -64,6 +65,7 @@ import {
   type TeamSyncRoundLockManager,
 } from '../teamSyncRoundLock';
 import { STORAGE_KEY_TEAM_SYNC_CONFIG } from '../../../infrastructure/config/storageKeys';
+import { deleteSyncBlobsFromIdb } from '../../../infrastructure/services/cloudSync/syncBlobIdbStorage';
 import type { NewProjectGroupNameCheck, ProjectGroupRefusal } from './projectGroupChecks';
 
 // ---------------------------------------------------------------------------
@@ -233,6 +235,8 @@ export interface ProjectLifecycleEnvironment {
   manager(projectId: ClowderProjectId): ProjectManagerPort;
   /** Forget the manager instance of a project (it is rebuilt from storage when used again). */
   resetManager(projectId: ClowderProjectId): void;
+  /** Delete all channel-prefixed IndexedDB `netcatty_sync_blobs` entries for a project. */
+  clearProjectIdbBlobs?(projectId: ClowderProjectId): Promise<void>;
   /**
    * The project's config: `groupPath` shared now (a new project), or null —
    * none yet, the first round takes it from the file (a join; not «Не
@@ -342,6 +346,7 @@ async function forgetProject(env: ProjectLifecycleEnvironment, projectId: Clowde
   removeKeysWithPrefix(env.storage, projectId === FREEDOM_PROJECT_ID ? TEAM_SYNC_STORAGE_PREFIX : `${PROJECT_SYNC_STORAGE_PREFIX}${projectId}::`);
   removeKeysWithPrefix(env.storage, `${CLOWDER_PROJECT_LOCAL_STORAGE_PREFIX}${projectId}::`);
   env.resetManager(projectId);
+  await (env.clearProjectIdbBlobs ? env.clearProjectIdbBlobs(projectId) : clearProjectIdbBlobs(projectId)).catch(() => undefined);
   await env.clearSessionPassword(projectId).catch(() => undefined);
 }
 
@@ -546,6 +551,38 @@ const GITHUB_PROJECT_STORAGE_PREFIXES = [
   'clowder_github_conflicts_v1:',
 ] as const;
 
+/** Logical key family for encrypted sync snapshots stored in IndexedDB `netcatty_sync_blobs`. */
+const SYNC_SNAPSHOTS_STORAGE_KEY = 'netcatty_sync_snapshots_v1';
+
+/**
+ * Channel-prefixed IndexedDB `netcatty_sync_blobs` keys owned by a project
+ * (matching `clearSyncBaseImpl`'s key set plus the convergent replica key).
+ */
+export function projectSyncBlobIdbKeysToErase(projectId: ClowderProjectId): string[] {
+  const prefix = projectId === FREEDOM_PROJECT_ID
+    ? TEAM_SYNC_STORAGE_PREFIX
+    : `${PROJECT_SYNC_STORAGE_PREFIX}${projectId}::`;
+  const logicalKeys: string[] = [
+    SYNC_STORAGE_KEYS.SYNC_BASE_PAYLOAD,
+    SYNC_SNAPSHOTS_STORAGE_KEY,
+    SYNC_STORAGE_KEYS.CONVERGENT_REPLICA,
+  ];
+  for (const provider of BUILTIN_CLOUD_PROVIDERS) {
+    logicalKeys.push(
+      `${SYNC_STORAGE_KEYS.SYNC_BASE_PAYLOAD}_${provider}`,
+      `${SYNC_STORAGE_KEYS.CONVERGENT_PROVIDER_BASELINE}_${provider}`,
+      `${SYNC_STORAGE_KEYS.CONVERGENT_PROVIDER_BASELINE}_${provider}:identity`,
+      `${SYNC_SNAPSHOTS_STORAGE_KEY}_${provider}`,
+    );
+  }
+  return logicalKeys.map((key) => `${prefix}${key}`);
+}
+
+/** Delete all channel-prefixed IndexedDB `netcatty_sync_blobs` entries of a project. */
+export function clearProjectIdbBlobs(projectId: ClowderProjectId): Promise<void> {
+  return deleteSyncBlobsFromIdb(projectSyncBlobIdbKeysToErase(projectId));
+}
+
 /** The keys «Покинуть проект» erases here (3.17), exactly. */
 export function projectKeysToErase(
   storage: ProjectLifecycleEnvironment['storage'],
@@ -665,6 +702,7 @@ async function leaveProjectNow(env: ProjectLifecycleEnvironment, projectId: Clow
   };
   if (projectId === FREEDOM_PROJECT_ID && env.followLastRun) env.followLastRun(erase);
   else erase();
+  await (env.clearProjectIdbBlobs ? env.clearProjectIdbBlobs(projectId) : clearProjectIdbBlobs(projectId)).catch(() => undefined);
   env.resetManager(projectId);
   return { status: 'ok' };
 }

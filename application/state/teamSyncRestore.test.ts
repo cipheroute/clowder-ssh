@@ -119,17 +119,17 @@ test('fix7 V6-R4u: every full-vault replacement of personal sync that can includ
   const settings = readFileSync(new URL('../../components/CloudSyncSettings.tsx', import.meta.url), 'utf8');
   // "Use cloud version" in the conflict dialog.
   const useRemote = /resolution === 'USE_REMOTE'\) \{([\s\S]*?)toast\.success\(t\('cloudSync\.resolve\.downloaded'\)\)/.exec(settings)?.[1] ?? '';
-  assert.match(useRemote, /withRestoreBarrier\(async \(\) => \{\s*\/\/ Fork \(Clowder team sync\)[^\n]*\n(\s*\/\/[^\n]*\n)*\s*await withTeamSyncRestoreGuard\(\(\) => Promise\.resolve\(onApplyPayload\(portableRemote\)\)\);/);
+  assert.match(useRemote, /withRestoreBarrier\(async \(\) => \{\s*\/\/ Fork \(Clowder team sync\)[^\n]*\n(\s*\/\/[^\n]*\n)*\s*await withTeamSyncRestoreGuard\(\(\) => Promise\.resolve\(onApplyPayload\(portableRemote,\s*aiSessionBaseline\)\)\);/);
   // A manual sync whose result is the cloud copy (cloud-wins strategy).
-  assert.match(settings, /const applyMerged = \(\) => Promise\.resolve\(onApplyPayload\(portableMerged\)\);\s*await \(result\.action === 'download' \? withTeamSyncRestoreGuard\(applyMerged\) : applyMerged\(\)\);/);
+  assert.match(settings, /const applyMerged = \(\) => Promise\.resolve\(onApplyPayload\(portableMerged,\s*payload\.aiSessions \?\? \[\]\)\);\s*await \(result\.action === 'download' \? withTeamSyncRestoreGuard\(applyMerged\) : applyMerged\(\)\);/);
   const autoSync = readFileSync(new URL('./useAutoSync.ts', import.meta.url), 'utf8');
   assert.match(autoSync, /import \{ withTeamSyncRestoreGuard \} from '\.\/teamSyncRestore';/);
   // syncNow: a cloud-wins download (strategy or the download-remote override).
-  assert.match(autoSync, /const applyMerged = \(\) => Promise\.resolve\(onApplyPayload\(portableMerged\)\);\s*await \(result\.action === 'download' \? withTeamSyncRestoreGuard\(applyMerged\) : applyMerged\(\)\);/);
+  assert.match(autoSync, /const applyMerged = \(\) => Promise\.resolve\(onApplyPayload\(portableMerged,\s*payload\.aiSessions \?\? \[\]\)\);\s*await \(result\.action === 'download' \? withTeamSyncRestoreGuard\(applyMerged\) : applyMerged\(\)\);/);
   // The empty-vault restore (v1) and the startup cloud-wins download.
-  const guardedRemote = autoSync.match(/await withTeamSyncRestoreGuard\(\(\) => Promise\.resolve\(onApplyPayloadRef\.current\(remotePayload\)\)\);/g) ?? [];
+  const guardedRemote = autoSync.match(/await withTeamSyncRestoreGuard\(\(\) => Promise\.resolve\(onApplyPayloadRef\.current\(remotePayload,\s*localPayload\.aiSessions \?\? \[\]\)\)\);/g) ?? [];
   assert.equal(guardedRemote.length, 2, 'empty-vault restore and download-remote');
-  assert.doesNotMatch(autoSync, /^\s*await Promise\.resolve\(onApplyPayloadRef\.current\(remotePayload\)\);/m);
+  assert.doesNotMatch(autoSync, /^\s*await Promise\.resolve\(onApplyPayloadRef\.current\(remotePayload(?:,[^)]*)?\)\);/m);
   // The empty-vault restore (v2: the convergent recovery download).
   assert.match(autoSync, /const restored = await withTeamSyncRestoreGuard\(\(\) => syncNowRef\.current\(\{\s*trigger: 'manual',\s*notifyOnFailure,\s*conflictActionOverride: 'download-remote',\s*\}\)\);/);
 });
@@ -138,6 +138,6 @@ test('fix8 V7-A2: "Send anyway" (force push) of personal sync applies a cloud-wi
   const dialogs = readFileSync(new URL('../../components/cloud-sync/CloudSyncDialogs.tsx', import.meta.url), 'utf8');
   assert.match(dialogs, /import \{ withTeamSyncRestoreGuard \} from '\.\.\/\.\.\/application\/state\/teamSyncRestore';/);
   const forcePush = /overrideShrink: true,([\s\S]*?)setBlockedFinding\(null\);/.exec(dialogs)?.[1] ?? '';
-  assert.match(forcePush, /const applyMerged = \(\) => Promise\.resolve\(onApplyPayload\(portableMerged\)\);\s*await \(result\.action === 'download' \? withTeamSyncRestoreGuard\(applyMerged\) : applyMerged\(\)\);/);
-  assert.doesNotMatch(forcePush, /^\s*await Promise\.resolve\(onApplyPayload\(portableMerged\)\);/m);
+  assert.match(forcePush, /const applyMerged = \(\) => Promise\.resolve\(onApplyPayload\(portableMerged,\s*localPayload\.aiSessions \?\? \[\]\)\);\s*await \(result\.action === 'download' \? withTeamSyncRestoreGuard\(applyMerged\) : applyMerged\(\)\);/);
+  assert.doesNotMatch(forcePush, /^\s*await Promise\.resolve\(onApplyPayload\(portableMerged(?:,[^)]*)?\)\);/m);
 });

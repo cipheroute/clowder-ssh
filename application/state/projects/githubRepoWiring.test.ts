@@ -307,6 +307,7 @@ function createInMemoryGitHubBridge(input: {
   const bridge: NetcattyGitHubRepoBridge = {
     startDeviceAuth: async () => ({ ok: false, error: { code: 'unknown' } }),
     pollDeviceAuth: async () => ({ ok: false, error: { code: 'unknown' } }),
+    cancelDeviceAuth: async () => ({ ok: true, cancelled: true }),
     getAuthStatus: async () => ({
       ok: true,
       authenticated: true,

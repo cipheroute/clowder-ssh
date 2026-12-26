@@ -17,12 +17,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+const { installFakeIndexedDb } = await import('./testSupport/fakeIndexedDb.ts');
+const { resetSyncBlobIdbForTests } = await import('../../infrastructure/services/cloudSync/syncBlobIdbStorage.ts');
+let fakeIdb = installFakeIndexedDb();
+
 if (typeof (globalThis as { localStorage?: unknown }).localStorage === 'undefined') {
   const store = new Map<string, string>();
   Object.defineProperty(globalThis, 'localStorage', {
     configurable: true,
     value: {
-      clear: () => store.clear(),
+      clear: () => {
+        store.clear();
+        resetSyncBlobIdbForTests();
+        fakeIdb.restore();
+        fakeIdb = installFakeIndexedDb();
+      },
       getItem: (key: string) => (store.has(key) ? store.get(key)! : null),
       setItem: (key: string, value: string) => {
         store.set(key, String(value));

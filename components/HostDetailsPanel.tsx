@@ -1,18 +1,16 @@
 import {
   Check,
-  Eye,
-  EyeOff,
   FileText,
   FolderPlus,
-  Plus,
+  PlugZap,
   Settings2,
   Tag,
-  X,
 } from "lucide-react";
 import React, { useEffect, useMemo, useState, useCallback, useRef } from "react";
 import { useI18n } from "../application/i18n/I18nProvider";
 import { useApplicationBackend, type SshAgentStatus } from "../application/state/useApplicationBackend";
 import { applyGroupDefaults, resolveGroupDefaults, resolveGroupTerminalThemeId } from "../domain/groupConfig";
+import { normalizeGroupTargetPath, resolveHostGroupForSave } from "../domain/hostGroupPathMutations";
 import {
   getEffectiveHostDistro,
   normalizePrimaryTelnetState,
@@ -23,14 +21,14 @@ import {
   updateProxyConfigField,
 } from "../domain/proxyProfiles";
 import { hasRequiredHostAuthCredential, resolveHostAuth, resolveHostAuthMethodForPersistence } from "../domain/sshAuth";
-import { customThemeStore } from "../application/state/customThemeStore";
+import { canServeAsSshJumpHost } from "../domain/terminalProtocol";
 import {
   hasHostFontSizeOverride,
   hasHostThemeOverride,
   resolveHostTerminalFontSize,
   resolveHostTerminalThemeId,
 } from "../domain/terminalAppearance";
-import { EnvVar, GroupConfig, Host, Identity, ManagedSource, ProxyConfig, ProxyProfile, Snippet, SSHKey } from "../types";
+import { EnvVar, GroupConfig, Host, Identity, KnownHost, ManagedSource, ProxyConfig, ProxyProfile, Snippet, SSHKey, TerminalSettings } from "../types";
 import { DISTRO_COLORS, DISTRO_LOGOS } from "./DistroAvatar";
 import ThemeSelectPanel from "./ThemeSelectPanel";
 import {
@@ -42,9 +40,9 @@ import {
 } from "./ui/aside-panel";
 import { HostDetailsAdvancedSections } from "./HostDetailsAdvancedSections";
 import { detachEffectiveHostIdentity, HostDetailsConnectionSections } from "./HostDetailsConnectionSections";
+import type { HostTotpFlushResult } from "./HostTotpFields";
 import {
   LINUX_DISTRO_OPTION_IDS,
-  parseOptionalPortInput,
   resolveDetailsTelnetPassword,
   resolveDetailsTelnetPort,
   resolveDetailsTelnetUsername,
@@ -52,14 +50,20 @@ import {
   resolvePrimaryProtocolSwitchPort,
   prepareTelnetCredentialsForSave,
   prepareProxyConfigForSave,
+  mapProxySaveErrorKey,
+  nextFormAfterSelectProxyProfile,
+  nextFormAfterClearHostChain,
+  nextFormAfterRemoveHostFromChain,
+  resolveFormHostChainIds,
+  resolveDisplayProxyProfileId,
 } from "./HostDetailsPanel.helpers";
 export { parseOptionalPortInput } from "./HostDetailsPanel.helpers";
-import { TerminalEncodingSelect } from "./TerminalEncodingSelect";
 import { Button } from "./ui/button";
 import { Combobox, ComboboxOption, MultiCombobox } from "./ui/combobox";
 import { Input } from "./ui/input";
 import { Switch } from "./ui/switch";
 import { toast } from "./ui/toast";
+import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 
 import {
   ChainPanel,
@@ -76,9 +80,27 @@ import {
   sanitizePluginConnection,
   stripBuiltInConnectionFieldsForPluginHost,
 } from "../domain/pluginConnection";
+import {
+  applyHostDefaultConnectProtocol,
+  DEFAULT_RDP_PORT,
+  DEFAULT_VNC_PORT,
+  getHostEnabledProtocols,
+  hasValidRdpFixedResolution,
+  isRemoteDesktopProtocol,
+  resolveHostDefaultConnectProtocol,
+  sanitizeRdpConfig,
+  sanitizeVncConfig,
+  shouldPromptHostProtocolOnConnect,
+  type RdpResolutionDraft,
+} from "../domain/remoteDesktop";
 import { PluginConnectionSection } from "./PluginConnectionSection";
+import { useHostConnectionTest } from "../application/state/useHostConnectionTest";
+import { HostConnectionTestDialog } from "./host-details/HostConnectionTestDialog";
+import { RemoteDesktopOptionsSection } from "./host-details/RemoteDesktopOptionsSection";
 import { useProjectSpaceGuard } from "./projects/useProjectSpaceGuard"; // Fork (clowder projects, A2d)
 import { useProjectAuthorLine } from "./projects/ProjectWhoChanged"; // Fork (clowder projects, 1.2 A6, 7.6)
+
+type EditableHostProtocol = "ssh" | "rdp" | "vnc" | "telnet";
 
 type CredentialType = "sshid" | "key" | "certificate" | "localKeyFile" | null;
 type SubPanel =
@@ -92,8 +114,10 @@ type SubPanel =
 
 interface HostDetailsPanelProps {
   initialData?: Host | null;
+  initialProtocol?: "ssh" | "rdp" | "vnc";
   availableKeys: SSHKey[];
   identities: Identity[];
+  onCreateIdentity?: (identity: Identity) => void;
   proxyProfiles?: ProxyProfile[];
   groups: string[];
   managedSources?: ManagedSource[];
@@ -114,6 +138,9 @@ interface HostDetailsPanelProps {
   snippets?: Snippet[];
   onSnippetsChange?: (snippets: Snippet[]) => void;
   onHostsChange?: (hosts: Host[] | ((prev: Host[]) => Host[])) => void;
+  knownHosts?: KnownHost[];
+  onAddKnownHost?: (knownHost: KnownHost) => void;
+  terminalSettings?: TerminalSettings;
   className?: string;
 }
 
@@ -121,8 +148,10 @@ type HostDetailsPanelPropsWithResize = HostDetailsPanelProps & AsidePanelResizeP
 
 const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
   initialData,
+  initialProtocol,
   availableKeys,
   identities,
+  onCreateIdentity,
   proxyProfiles = [],
   groups,
   managedSources = [],
@@ -142,6 +171,9 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
   snippets = [],
   onSnippetsChange,
   onHostsChange,
+  knownHosts,
+  onAddKnownHost,
+  terminalSettings,
   className,
   resizable,
   persistWidthStorageKey,
@@ -156,13 +188,52 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
   const { checkSshAgent } = useApplicationBackend();
   const spaceGuard = useProjectSpaceGuard(); // Fork (clowder projects, A2d): 3.6, 3.7, 3.9, 7.2
   const baselineSnippetsRef = useRef(snippets);
+  const totpFlushRef = useRef<(() => Promise<HostTotpFlushResult>) | null>(null);
+  const savingHostRef = useRef(false);
   const baselineHydratedRef = useRef(snippets.length > 0);
   const openingQueueIdsRef = useRef<string[]>([]);
   const createdKeyIdRef = useRef<string | null>(null); // Fork (clowder projects, 3.3.1): a key made by this editor
   const [form, setForm] = useState<Host>(
-    () =>
-      (initialData ? normalizePrimaryTelnetState(initialData) : null) ||
-      ({
+    () => {
+      if (initialData) return normalizePrimaryTelnetState(initialData);
+      const startProto = initialProtocol ?? "ssh";
+      if (startProto === "rdp") {
+        return {
+          id: crypto.randomUUID(),
+          label: "",
+          hostname: "",
+          port: groupDefaults?.rdpConfig?.port ? undefined : DEFAULT_RDP_PORT,
+          username: "",
+          protocol: "rdp",
+          tags: [],
+          os: "windows",
+          authMethod: "password",
+          authPolicyVersion: 1,
+          distroMode: "auto",
+          rdpConfig: {},
+          createdAt: Date.now(),
+          group: defaultGroup || undefined,
+        } as Host;
+      }
+      if (startProto === "vnc") {
+        return {
+          id: crypto.randomUUID(),
+          label: "",
+          hostname: "",
+          port: groupDefaults?.vncConfig?.port ? undefined : DEFAULT_VNC_PORT,
+          username: "",
+          protocol: "vnc",
+          tags: [],
+          os: "linux",
+          authMethod: "password",
+          authPolicyVersion: 1,
+          distroMode: "auto",
+          vncConfig: {},
+          createdAt: Date.now(),
+          group: defaultGroup || undefined,
+        } as Host;
+      }
+      return {
         id: crypto.randomUUID(),
         label: "",
         hostname: "",
@@ -173,12 +244,23 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
         os: "linux",
         authMethod: undefined,
         authPolicyVersion: 1,
+        sshInputCompatibility: false,
         charset: groupDefaults?.charset ? undefined : "UTF-8",
         distroMode: "auto",
         createdAt: Date.now(),
         group: defaultGroup || undefined, // Pre-fill with current navigation group
-      } as Host),
+      } as Host;
+    },
   );
+
+  const hasRdpProtocol = form.protocol === "rdp" || form.rdpConfig?.enabled === true;
+  const [resolutionDraft, setResolutionDraft] = useState<RdpResolutionDraft>({});
+  useEffect(() => {
+    setResolutionDraft({});
+  }, [form.id, hasRdpProtocol]);
+  const onResolutionDraftChange = (dimension: "width" | "height", value: string) => {
+    setResolutionDraft((prev) => ({ ...prev, [dimension]: value }));
+  };
 
   const [activeSubPanel, setActiveSubPanel] = useState<SubPanel>("none");
 
@@ -190,6 +272,13 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
 
   const [showPassword, setShowPassword] = useState(false);
   const [showTelnetPassword, setShowTelnetPassword] = useState(false);
+  const [companionCredentialDrafts, setCompanionCredentialDrafts] = useState<{
+    rdp?: { username: string; password: string };
+    vnc?: { username: string; password: string };
+  }>({});
+  const [activeProtocolTab, setActiveProtocolTab] = useState<EditableHostProtocol>(() =>
+    resolveHostDefaultConnectProtocol(initialData ? normalizePrimaryTelnetState(initialData) : { protocol: initialProtocol ?? "ssh" }),
+  );
   const [showAlgorithmOverrides, setShowAlgorithmOverrides] = useState(false);
   const [showNotesEditor, setShowNotesEditor] = useState(() => Boolean(initialData?.notes?.trim()));
   const [pluginConnectionValid, setPluginConnectionValid] = useState(true);
@@ -202,6 +291,32 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
 
   const [sshAgentStatus, setSshAgentStatus] = useState<SshAgentStatus | null>(null);
   const [sshForwardingAgentStatus, setSshForwardingAgentStatus] = useState<SshAgentStatus | null>(null);
+
+  const [testOpen, setTestOpen] = useState(false);
+  const hostConnectionTest = useHostConnectionTest({
+    host: form,
+    hosts: allHosts,
+    keys: availableKeys,
+    identities,
+    knownHosts,
+    groupConfigs,
+    proxyProfiles,
+    terminalSettings,
+    onAddKnownHost,
+  });
+
+  const handleStartTest = () => {
+    setTestOpen(true);
+    const protocolOverride =
+      isCurrentTabEnabled && (activeProtocolTab === "rdp" || activeProtocolTab === "vnc")
+        ? activeProtocolTab
+        : undefined;
+    void hostConnectionTest.startTest(undefined, protocolOverride);
+  };
+
+  const handleCloseTest = () => {
+    setTestOpen(false);
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -243,6 +358,8 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
   }, [form.agentForwarding, form.identityAgent, form.hostname, form.port, form.username, checkSshAgent]);
 
   const [groupInputValue, setGroupInputValue] = useState(form.group || "");
+  const originalGroupRef = useRef(initialData ? initialData.group || "" : undefined);
+  const createdGroupInputRef = useRef<string | null>(null);
 
   const initialHostId = initialData?.id;
   // Fork (clowder projects, 1.2 A6, 7.6): who added and changed the host, under the title.
@@ -279,6 +396,8 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
   }, [initialData, snippets]);
 
   useEffect(() => {
+    originalGroupRef.current = initialData ? initialData.group || "" : undefined;
+    createdGroupInputRef.current = null;
     if (!initialData) return;
     const normalized = normalizePrimaryTelnetState(initialData);
     setForm(
@@ -290,6 +409,7 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
     setPendingReferenceKeyPath(null);
     setShowPassword(false);
     setShowTelnetPassword(false);
+    setActiveProtocolTab(resolveHostDefaultConnectProtocol(normalized));
     setShowNotesEditor(Boolean(normalized.notes?.trim()));
     // Reset only when opening a different host — not when snippets list updates.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -337,14 +457,21 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
   }, [defaultGroup, form.group, groupConfigs, groupDefaults]);
 
   const effectiveAuthHost = useMemo(
-    () => effectiveGroupDefaults ? applyGroupDefaults(form, effectiveGroupDefaults) : form,
+    () => applyGroupDefaults(form, effectiveGroupDefaults ?? {}),
     [effectiveGroupDefaults, form],
   );
 
+  const effectiveIdentityId =
+    form.protocol === "rdp"
+      ? (effectiveAuthHost.identityId || effectiveAuthHost.rdpConfig?.identityId)
+      : form.protocol === "vnc"
+        ? (effectiveAuthHost.identityId || effectiveAuthHost.vncConfig?.identityId)
+        : effectiveAuthHost.identityId;
+
   const selectedIdentity = useMemo(() => {
-    if (!effectiveAuthHost.identityId) return undefined;
-    return identities.find((i) => i.id === effectiveAuthHost.identityId);
-  }, [effectiveAuthHost.identityId, identities]);
+    if (!effectiveIdentityId) return undefined;
+    return identities.find((i) => i.id === effectiveIdentityId);
+  }, [effectiveIdentityId, identities]);
 
   const effectiveAuth = useMemo(() => resolveHostAuth({
     host: effectiveAuthHost,
@@ -394,24 +521,36 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
   );
 
   const effectiveFormDistro = getEffectiveHostDistro(form);
+  const hasHostProxyOverride = form.directProxy === true
+    || form.proxyProfileId !== undefined
+    || form.proxyConfig !== undefined;
+  const displayDirectProxy = form.directProxy === true
+    || (!hasHostProxyOverride && effectiveAuthHost.directProxy === true);
+  const displayProxyProfileId = resolveDisplayProxyProfileId(form, effectiveAuthHost.proxyProfileId);
+  const displayProxyConfig = displayDirectProxy
+    ? undefined
+    : (form.proxyConfig ?? effectiveAuthHost.proxyConfig);
   const selectedProxyProfile = useMemo(
-    () => proxyProfiles.find((profile) => profile.id === form.proxyProfileId),
-    [form.proxyProfileId, proxyProfiles],
+    () => proxyProfiles.find((profile) => profile.id === displayProxyProfileId),
+    [displayProxyProfileId, proxyProfiles],
   );
-  const hasMissingProxyProfile = Boolean(form.proxyProfileId && !selectedProxyProfile);
+  const hasMissingProxyProfile = Boolean(displayProxyProfileId && !selectedProxyProfile);
+  const proxyInherited = !hasHostProxyOverride && Boolean(
+    displayDirectProxy || displayProxyProfileId || displayProxyConfig?.host || displayProxyConfig?.command,
+  );
   const proxySummaryType = hasMissingProxyProfile
     ? t("hostDetails.proxyPanel.missing")
-    : formatProxyConfigType(selectedProxyProfile?.config || form.proxyConfig) || "HTTP";
+    : formatProxyConfigType(selectedProxyProfile?.config || displayProxyConfig) || "HTTP";
   const proxySummaryLabel = hasMissingProxyProfile
     ? t("hostDetails.proxyPanel.missingSaved")
     : selectedProxyProfile
       ? selectedProxyProfile.label
-      : formatProxyConfigEndpoint(form.proxyConfig);
+      : formatProxyConfigEndpoint(displayProxyConfig);
   const proxySummaryTooltip = hasMissingProxyProfile
     ? t("hostDetails.proxyPanel.missingSaved")
     : selectedProxyProfile
       ? `${selectedProxyProfile.label} - ${formatProxyConfigEndpoint(selectedProxyProfile.config)}`
-      : `${formatProxyConfigType(form.proxyConfig)} ${formatProxyConfigEndpoint(form.proxyConfig)}`;
+      : `${formatProxyConfigType(displayProxyConfig)} ${formatProxyConfigEndpoint(displayProxyConfig)}`;
 
   const handleDistroModeChange = useCallback((mode: "auto" | "manual") => {
     setForm((prev) => ({
@@ -427,59 +566,62 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
   const updateProxyConfig = useCallback(
     (field: keyof ProxyConfig, value: ProxyConfig[keyof ProxyConfig]) => {
       setForm((prev) => {
-        const { proxyProfileId: _proxyProfileId, ...rest } = prev;
+        const { proxyProfileId: _proxyProfileId, directProxy: _directProxy, ...rest } = prev;
+        const inheritedConfig = !prev.directProxy
+          && prev.proxyProfileId === undefined
+          && prev.proxyConfig === undefined
+          && effectiveGroupDefaults
+          ? applyGroupDefaults(prev, effectiveGroupDefaults).proxyConfig
+          : undefined;
         return {
           ...rest,
-          proxyConfig: updateProxyConfigField(prev.proxyConfig, field, value),
+          proxyConfig: updateProxyConfigField(prev.proxyConfig ?? inheritedConfig, field, value),
         } as Host;
       });
     },
-    [],
+    [effectiveGroupDefaults],
   );
 
   const clearProxyConfig = useCallback(() => {
     setForm((prev) => {
-      const { proxyConfig: _proxyConfig, proxyProfileId: _proxyProfileId, ...rest } = prev;
+      const { proxyConfig: _proxyConfig, proxyProfileId: _proxyProfileId, directProxy: _directProxy, ...rest } = prev;
       return rest as Host;
     });
   }, []);
 
   const selectProxyProfileNow = useCallback((profileId: string | undefined) => {
-    setForm((prev) => {
-      const { proxyConfig: _proxyConfig, proxyProfileId: _proxyProfileId, ...rest } = prev;
-      if (!profileId) return rest as Host;
-      return { ...rest, proxyProfileId: profileId } as Host;
-    });
-  }, []);
+    setForm((prev) => nextFormAfterSelectProxyProfile(prev, profileId, effectiveGroupDefaults));
+  }, [effectiveGroupDefaults]);
   // Fork (clowder projects, A2d, 7.2): a proxy profile of another space opens the window first.
   const selectProxyProfile = useCallback((profileId: string | undefined) => {
     if (!profileId || !spaceGuard.enabled) return selectProxyProfileNow(profileId);
-    void spaceGuard.pick({ space: spaceGuard.spaceOfPath(form.group), kind: 'proxyProfiles', id: profileId, forLabel: form.label })
+    void spaceGuard.pick({ space: spaceGuard.spaceOfPath(form.group), kind: "proxyProfiles", id: profileId, forLabel: form.label })
       .then((id) => { if (id) selectProxyProfileNow(id); });
   }, [form.group, form.label, selectProxyProfileNow, spaceGuard]);
+
+  const selectDirectProxy = useCallback(() => {
+    setForm((prev) => {
+      const { proxyConfig: _proxyConfig, proxyProfileId: _proxyProfileId, ...rest } = prev;
+      return { ...rest, directProxy: true } as Host;
+    });
+  }, []);
 
   const addHostToChain = (hostId: string) => {
     setForm((prev) => ({
       ...prev,
       hostChain: {
-        hostIds: [...(prev.hostChain?.hostIds || []), hostId],
+        hostIds: [...resolveFormHostChainIds(prev, effectiveGroupDefaults), hostId],
       },
     }));
   };
 
   const removeHostFromChain = (index: number) => {
-    setForm((prev) => {
-      const ids = (prev.hostChain?.hostIds || []).filter((_, i) => i !== index);
-      return { ...prev, hostChain: ids.length > 0 ? { hostIds: ids } : undefined };
-    });
+    setForm((prev) => nextFormAfterRemoveHostFromChain(prev, index, effectiveGroupDefaults));
   };
 
   const clearHostChain = useCallback(() => {
-    setForm((prev) => {
-      const { hostChain: _hostChain, ...rest } = prev;
-      return rest as Host;
-    });
-  }, []);
+    setForm((prev) => nextFormAfterClearHostChain(prev, effectiveGroupDefaults));
+  }, [effectiveGroupDefaults]);
 
   const [newEnvName, setNewEnvName] = useState("");
   const [newEnvValue, setNewEnvValue] = useState("");
@@ -502,16 +644,366 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
     });
   };
   const pluginProtocolActive = isPluginHostProtocol(form.protocol);
+  const isRemoteDesktopPrimary = isRemoteDesktopProtocol(form.protocol);
   const hasHostname = form.hostname.trim().length > 0;
   const canSaveHost = pluginProtocolActive
     ? pluginConnectionValid && Boolean(sanitizePluginConnection(form.pluginConnection, form.protocol))
     : hasHostname;
 
-  const handleSubmit = () => {
+  const enabledProtocols: Record<EditableHostProtocol, boolean> = useMemo(() => {
+    const list = getHostEnabledProtocols(form);
+    return {
+      ssh: list.includes("ssh"),
+      rdp: list.includes("rdp"),
+      vnc: list.includes("vnc"),
+      telnet: list.includes("telnet"),
+    };
+  }, [form]);
+  const enabledProtocolCount = (["ssh", "rdp", "vnc", "telnet"] as const).filter(
+    (proto) => enabledProtocols[proto],
+  ).length;
+  const isCurrentTabEnabled = enabledProtocols[activeProtocolTab];
+  const defaultConnectProtocol = resolveHostDefaultConnectProtocol(form);
+  const effectiveConnectBehavior: "ask" | EditableHostProtocol =
+    enabledProtocolCount >= 2 && shouldPromptHostProtocolOnConnect(form)
+      ? "ask"
+      : defaultConnectProtocol;
+
+  const handleSwitchOnlyProtocol = useCallback(
+    (nextProtocol: EditableHostProtocol) => {
+      setActiveProtocolTab(nextProtocol);
+      setForm((prev) => {
+        const nextPort = resolvePrimaryProtocolSwitchPort(
+          prev.port,
+          nextProtocol,
+          Boolean(effectiveGroupDefaults?.telnetPort),
+          Boolean(effectiveGroupDefaults?.port),
+          Boolean(effectiveGroupDefaults?.rdpConfig?.port),
+          Boolean(effectiveGroupDefaults?.vncConfig?.port),
+        );
+        const isFreshHost = !initialData;
+        if (nextProtocol === "rdp") {
+          const carriedIdentityId = prev.rdpConfig?.identityId || prev.identityId;
+          return {
+            ...prev,
+            protocol: "rdp",
+            port: prev.rdpConfig?.port ?? nextPort,
+            ...(carriedIdentityId ? { identityId: carriedIdentityId } : {}),
+            os: isFreshHost && prev.os === "linux" ? "windows" : prev.os,
+            username: isFreshHost && prev.username === "root" ? "" : (prev.username ?? ""),
+            authMethod: "password",
+            moshEnabled: false,
+            etEnabled: false,
+            telnetEnabled: false,
+            vncConfig: undefined,
+            rdpConfig: {
+              ...(prev.rdpConfig ?? {}),
+              enabled: undefined,
+              defaultConnect: undefined,
+              identityId: undefined,
+              tunnelViaHostSsh: undefined,
+              tunnelTargetHost: undefined,
+            },
+          };
+        }
+        if (nextProtocol === "vnc") {
+          const carriedIdentityId = prev.vncConfig?.identityId || prev.identityId;
+          return {
+            ...prev,
+            protocol: "vnc",
+            port: prev.vncConfig?.port ?? nextPort,
+            ...(carriedIdentityId ? { identityId: carriedIdentityId } : {}),
+            username: isFreshHost && prev.username === "root" ? "" : (prev.username ?? ""),
+            authMethod: "password",
+            moshEnabled: false,
+            etEnabled: false,
+            telnetEnabled: false,
+            rdpConfig: undefined,
+            vncConfig: {
+              ...(prev.vncConfig ?? {}),
+              enabled: undefined,
+              defaultConnect: undefined,
+              identityId: undefined,
+              tunnelViaHostSsh: undefined,
+              tunnelTargetHost: undefined,
+            },
+          };
+        }
+        if (nextProtocol === "telnet") {
+          return {
+            ...prev,
+            protocol: "telnet",
+            port: nextPort,
+            telnetPort: prev.telnetPort ?? nextPort,
+            telnetEnabled: true,
+            moshEnabled: false,
+            etEnabled: false,
+            rdpConfig: undefined,
+            vncConfig: undefined,
+          };
+        }
+        return {
+          ...prev,
+          protocol: "ssh",
+          port: nextPort,
+          telnetEnabled: false,
+          rdpConfig: undefined,
+          vncConfig: undefined,
+          username: isFreshHost && !prev.username && !effectiveGroupDefaults?.username ? "root" : (prev.username ?? ""),
+        };
+      });
+    },
+    [
+      effectiveGroupDefaults?.port,
+      effectiveGroupDefaults?.rdpConfig?.port,
+      effectiveGroupDefaults?.telnetPort,
+      effectiveGroupDefaults?.username,
+      effectiveGroupDefaults?.vncConfig?.port,
+      initialData,
+    ],
+  );
+
+  const isUntouchedNewHost = !initialData
+    && enabledProtocolCount === 1
+    && !form.password
+    && !form.identityId
+    && !form.keyId
+    && !form.identityFilePaths?.length
+    && !form.telnetPassword
+    && !form.telnetIdentityId;
+
+  const handleSelectProtocolTab = useCallback(
+    (tab: EditableHostProtocol) => {
+      if (isUntouchedNewHost && !enabledProtocols[tab]) {
+        handleSwitchOnlyProtocol(tab);
+        return;
+      }
+      setActiveProtocolTab(tab);
+    },
+    [enabledProtocols, handleSwitchOnlyProtocol, isUntouchedNewHost],
+  );
+
+  const handleEnableSecondaryProtocol = useCallback(
+    (proto: EditableHostProtocol) => {
+      setActiveProtocolTab(proto);
+      setForm((prev) => {
+        const hasSsh = !prev.protocol || prev.protocol === "ssh" || prev.protocol === "mosh" || prev.protocol === "et";
+        const hasGroupRdpCreds = Boolean(
+          effectiveGroupDefaults?.rdpConfig?.identityId
+          || effectiveGroupDefaults?.rdpConfig?.username
+          || effectiveGroupDefaults?.rdpConfig?.useHostCredentials !== undefined,
+        );
+        const hasGroupVncCreds = Boolean(
+          effectiveGroupDefaults?.vncConfig?.identityId
+          || effectiveGroupDefaults?.vncConfig?.username
+          || effectiveGroupDefaults?.vncConfig?.useHostCredentials !== undefined,
+        );
+        if (hasSsh) {
+          if (proto === "vnc") {
+            const hasExplicitVncCreds = Boolean(
+              prev.vncConfig?.identityId !== undefined
+              || prev.vncConfig?.username
+              || prev.vncConfig?.useHostCredentials !== undefined,
+            );
+            return {
+              ...prev,
+              vncConfig: {
+                ...(prev.vncConfig ?? {}),
+                enabled: true,
+                ...(!hasExplicitVncCreds && !hasGroupVncCreds ? { useHostCredentials: true } : {}),
+              },
+            };
+          }
+          if (proto === "rdp") {
+            const hasExplicitRdpCreds = Boolean(
+              prev.rdpConfig?.identityId !== undefined
+              || prev.rdpConfig?.username
+              || prev.rdpConfig?.useHostCredentials !== undefined,
+            );
+            return {
+              ...prev,
+              rdpConfig: {
+                ...(prev.rdpConfig ?? {}),
+                enabled: true,
+                ...(!hasExplicitRdpCreds && !hasGroupRdpCreds ? { useHostCredentials: true } : {}),
+              },
+            };
+          }
+          if (proto === "telnet") {
+            return {
+              ...prev,
+              telnetEnabled: true,
+            };
+          }
+        }
+        // Adding SSH to a standalone RDP/VNC/Telnet host: promote host.protocol to SSH
+        // while keeping the existing protocol enabled (and default for RDP/VNC).
+        if (proto === "ssh") {
+          if (prev.protocol === "rdp") {
+            const existingPort = prev.port ?? prev.rdpConfig?.port;
+            const hasExplicitRdpCreds = Boolean(
+              prev.identityId
+              || prev.rdpConfig?.identityId !== undefined
+              || prev.rdpConfig?.username
+              || prev.rdpConfig?.useHostCredentials !== undefined,
+            );
+            return {
+              ...prev,
+              protocol: "ssh",
+              port: effectiveGroupDefaults?.port ? undefined : 22,
+              username: prev.username || (effectiveGroupDefaults?.username ? "" : "root"),
+              rdpConfig: {
+                ...(prev.rdpConfig ?? {}),
+                enabled: true,
+                defaultConnect: true,
+                ...(existingPort !== undefined ? { port: existingPort } : {}),
+                ...(prev.identityId
+                  ? { useHostCredentials: false, identityId: prev.identityId }
+                  : !hasExplicitRdpCreds && !hasGroupRdpCreds
+                    ? { useHostCredentials: true }
+                    : {}),
+              },
+            };
+          }
+          if (prev.protocol === "vnc") {
+            const existingPort = prev.port ?? prev.vncConfig?.port;
+            const hasExplicitVncCreds = Boolean(
+              prev.identityId
+              || prev.vncConfig?.identityId !== undefined
+              || prev.vncConfig?.username
+              || prev.vncConfig?.useHostCredentials !== undefined,
+            );
+            return {
+              ...prev,
+              protocol: "ssh",
+              port: effectiveGroupDefaults?.port ? undefined : 22,
+              username: prev.username || (effectiveGroupDefaults?.username ? "" : "root"),
+              vncConfig: {
+                ...(prev.vncConfig ?? {}),
+                enabled: true,
+                defaultConnect: true,
+                ...(existingPort !== undefined ? { port: existingPort } : {}),
+                ...(prev.identityId
+                  ? { useHostCredentials: false, identityId: prev.identityId }
+                  : !hasExplicitVncCreds && !hasGroupVncCreds
+                    ? { useHostCredentials: true }
+                    : {}),
+              },
+            };
+          }
+          if (prev.protocol === "telnet") {
+            return {
+              ...prev,
+              protocol: "ssh",
+              port: effectiveGroupDefaults?.port ? undefined : 22,
+              telnetPort: prev.telnetPort ?? prev.port ?? 23,
+              telnetEnabled: true,
+              username: prev.username || (effectiveGroupDefaults?.username ? "" : "root"),
+            };
+          }
+        }
+        return prev;
+      });
+    },
+    [
+      effectiveGroupDefaults?.port,
+      effectiveGroupDefaults?.rdpConfig?.identityId,
+      effectiveGroupDefaults?.rdpConfig?.useHostCredentials,
+      effectiveGroupDefaults?.rdpConfig?.username,
+      effectiveGroupDefaults?.username,
+      effectiveGroupDefaults?.vncConfig?.identityId,
+      effectiveGroupDefaults?.vncConfig?.useHostCredentials,
+      effectiveGroupDefaults?.vncConfig?.username,
+    ],
+  );
+
+  const handleSetDefaultProtocol = useCallback((proto: EditableHostProtocol) => {
+    setForm((prev) => applyHostDefaultConnectProtocol(prev, proto));
+  }, []);
+
+  const handleSetConnectBehavior = useCallback((choice: "ask" | EditableHostProtocol) => {
+    if (choice === "ask") {
+      setForm((prev) => ({
+        ...prev,
+        connectProtocolBehavior: "ask",
+      }));
+      return;
+    }
+    setForm((prev) => applyHostDefaultConnectProtocol(prev, choice));
+  }, []);
+
+  const handleRemoveProtocol = useCallback(
+    (proto: EditableHostProtocol) => {
+      if (enabledProtocolCount <= 1) return;
+      const clearAskIfSingle = enabledProtocolCount <= 2
+        ? { connectProtocolBehavior: undefined }
+        : {};
+      if (proto === "vnc") {
+        setForm((prev) => ({ ...prev, ...clearAskIfSingle, vncConfig: undefined }));
+        setActiveProtocolTab("ssh");
+        return;
+      }
+      if (proto === "rdp") {
+        setForm((prev) => ({ ...prev, ...clearAskIfSingle, rdpConfig: undefined }));
+        setActiveProtocolTab("ssh");
+        return;
+      }
+      if (proto === "telnet") {
+        setForm((prev) => {
+          const savedSshPort = prev.protocols?.find((p) => p.protocol === "ssh")?.port;
+          const remainingProtocols = prev.protocols?.filter((p) => p.protocol !== "telnet" && p.protocol !== "ssh");
+          return {
+            ...prev,
+            ...clearAskIfSingle,
+            telnetEnabled: false,
+            ...(prev.protocol === "telnet"
+              ? { protocol: "ssh", ...(savedSshPort ? { port: savedSshPort } : {}) }
+              : {}),
+            ...(prev.protocols ? { protocols: remainingProtocols && remainingProtocols.length > 0 ? remainingProtocols : undefined } : {}),
+          };
+        });
+        setActiveProtocolTab("ssh");
+        return;
+      }
+      if (proto === "ssh") {
+        // Promote remaining enabled protocol to standalone primary
+        const nextPrimary: EditableHostProtocol =
+          form.rdpConfig?.enabled && form.rdpConfig?.defaultConnect
+            ? "rdp"
+            : form.vncConfig?.enabled && form.vncConfig?.defaultConnect
+              ? "vnc"
+              : form.rdpConfig?.enabled
+                ? "rdp"
+                : form.vncConfig?.enabled
+                  ? "vnc"
+                  : "telnet";
+        handleSwitchOnlyProtocol(nextPrimary);
+        setForm((prev) => ({
+          ...prev,
+          connectProtocolBehavior: undefined,
+          protocols: prev.protocols?.filter((p) => p.protocol !== "ssh"),
+        }));
+      }
+    },
+    [enabledProtocolCount, form.rdpConfig?.defaultConnect, form.rdpConfig?.enabled, form.vncConfig?.defaultConnect, form.vncConfig?.enabled, handleSwitchOnlyProtocol],
+  );
+
+  const handleSubmit = async () => {
+    if (savingHostRef.current) return;
+    savingHostRef.current = true;
+    try {
+    if (!pluginProtocolActive && (form.protocol === "rdp" || form.rdpConfig?.enabled)
+      && !hasValidRdpFixedResolution(effectiveAuthHost.rdpConfig, resolutionDraft)) {
+      setActiveProtocolTab("rdp");
+      toast.error(t("hostDetails.rdp.dimensionHint"));
+      return;
+    }
+    const flushed = isRemoteDesktopPrimary ? undefined : await totpFlushRef.current?.();
+    if (flushed && !flushed.ok) return;
     const hostname = form.hostname.trim()
       || (pluginProtocolActive ? form.label.trim() || form.pluginConnection?.providerId || "plugin" : "");
     if (!hostname || !canSaveHost) return;
-    if (!pluginProtocolActive && !hasRequiredHostAuthCredential({ host: effectiveAuthHost, keys: availableKeys, identities })) {
+    if (!pluginProtocolActive && !isRemoteDesktopPrimary && !hasRequiredHostAuthCredential({ host: effectiveAuthHost, keys: availableKeys, identities })) {
       toast.error(t("hostDetails.auth.credentialRequired"));
       return;
     }
@@ -524,24 +1016,17 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
       identities,
     });
     if (proxySave.error) {
-      const messageKey = proxySave.error === "port"
-        ? "proxyProfiles.error.port"
-        : proxySave.error === "required"
-          ? "hostDetails.proxyPanel.error.required"
-          : proxySave.error === "missingSaved"
-            ? "hostDetails.proxyPanel.missingSaved"
-            : proxySave.error === "missingIdentity"
-              ? "hostDetails.proxyPanel.missingIdentity"
-              : proxySave.error === "incompleteIdentity"
-                ? "hostDetails.proxyPanel.incompleteIdentity"
-                : "hostDetails.proxyPanel.unreadableIdentity";
-      toast.error(t(messageKey));
+      toast.error(t(mapProxySaveErrorKey(proxySave.error)));
       setActiveSubPanel("proxy");
       return;
     }
     const normalizedProxyConfig = proxySave.normalizedProxyConfig;
     let finalLabel = form.label?.trim() || hostname;
-    const finalGroup = groupInputValue.trim() || form.group || "";
+    const finalGroup = resolveHostGroupForSave(
+      groupInputValue.trim() || form.group || "",
+      originalGroupRef.current,
+      groupInputValue !== originalGroupRef.current,
+    );
 
     const targetManagedSource = managedSources
       .filter(s => finalGroup === s.groupName || finalGroup.startsWith(s.groupName + "/"))
@@ -563,11 +1048,15 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
     }
 
     const { proxyConfig: _draftProxyConfig, ...formWithoutProxyDraft } = form;
+    const hasGroupRdpPortDefault = Boolean(effectiveGroupDefaults?.rdpConfig?.port);
+    const hasGroupVncPortDefault = Boolean(effectiveGroupDefaults?.vncConfig?.port);
     const finalPort = resolvePrimaryProtocolSavePort(
       form.protocol,
       form.port,
-      Boolean(groupDefaults?.port),
-      Boolean(groupDefaults?.telnetPort),
+      Boolean(effectiveGroupDefaults?.port),
+      Boolean(effectiveGroupDefaults?.telnetPort),
+      hasGroupRdpPortDefault,
+      hasGroupVncPortDefault,
     );
     let cleaned: Host = {
       ...formWithoutProxyDraft,
@@ -588,10 +1077,124 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
       authPolicyVersion: 1,
       managedSourceId: finalManagedSourceId,
     };
+    if (flushed?.ok) {
+      if (flushed.totp) cleaned.totp = flushed.totp;
+      else delete cleaned.totp;
+    }
     if (pluginProtocolActive) {
       const pluginConnection = sanitizePluginConnection(cleaned.pluginConnection, cleaned.protocol);
       if (!pluginConnection) return;
       cleaned = stripBuiltInConnectionFieldsForPluginHost({ ...cleaned, pluginConnection });
+    }
+    const pendingCompanionIdentities: Identity[] = [];
+    if (isRemoteDesktopPrimary) {
+      const sanitizedRdp = cleaned.protocol === "rdp"
+        ? sanitizeRdpConfig({
+            ...(cleaned.rdpConfig ?? {}),
+            port: finalPort ?? (hasGroupRdpPortDefault ? undefined : DEFAULT_RDP_PORT),
+            enabled: undefined,
+            tunnelViaHostSsh: undefined,
+            tunnelTargetHost: undefined,
+          })
+        : undefined;
+      const sanitizedVnc = cleaned.protocol === "vnc"
+        ? sanitizeVncConfig({
+            ...(cleaned.vncConfig ?? {}),
+            port: finalPort ?? (hasGroupVncPortDefault ? undefined : DEFAULT_VNC_PORT),
+            enabled: undefined,
+            tunnelViaHostSsh: undefined,
+            tunnelTargetHost: undefined,
+          })
+        : undefined;
+      const hasInlinePassword = !cleaned.identityId && typeof cleaned.password === "string" && cleaned.password.length > 0;
+      cleaned = {
+        ...cleaned,
+        username: typeof cleaned.username === "string" ? cleaned.username.trim() : "",
+        tags: Array.isArray(cleaned.tags) ? cleaned.tags : [],
+        os: cleaned.os || (cleaned.protocol === "rdp" ? "windows" : "linux"),
+        port: finalPort,
+        authMethod: hasInlinePassword || cleaned.identityId ? "password" : undefined,
+        authPolicyVersion: 1,
+        identityFileId: undefined,
+        identityFilePaths: undefined,
+        password: cleaned.identityId || cleaned.savePassword === false ? undefined : cleaned.password,
+        rdpConfig: sanitizedRdp,
+        vncConfig: sanitizedVnc,
+        moshEnabled: undefined,
+        etEnabled: undefined,
+        telnetEnabled: undefined,
+      };
+    } else if (!pluginProtocolActive) {
+      let nextRdpConfig = cleaned.rdpConfig?.enabled ? sanitizeRdpConfig(cleaned.rdpConfig) : undefined;
+      let nextVncConfig = cleaned.vncConfig?.enabled ? sanitizeVncConfig(cleaned.vncConfig) : undefined;
+      const rdpDraft = companionCredentialDrafts.rdp;
+      if (
+        nextRdpConfig &&
+        onCreateIdentity &&
+        rdpDraft &&
+        rdpDraft.password.length > 0 &&
+        !nextRdpConfig.useHostCredentials &&
+        !nextRdpConfig.identityId
+      ) {
+        const effectiveRdpDomain =
+          nextRdpConfig.domain || effectiveGroupDefaults?.rdpConfig?.domain;
+        const identity: Identity = {
+          id: crypto.randomUUID(),
+          label: `${finalLabel} RDP`,
+          username: (
+            rdpDraft.username ||
+            nextRdpConfig.username ||
+            effectiveGroupDefaults?.rdpConfig?.username ||
+            ""
+          ).trim(),
+          ...(effectiveRdpDomain ? { domain: effectiveRdpDomain } : {}),
+          authMethod: "password",
+          password: rdpDraft.password,
+          created: Date.now(),
+        };
+        pendingCompanionIdentities.push(identity);
+        nextRdpConfig = {
+          ...nextRdpConfig,
+          useHostCredentials: false,
+          identityId: identity.id,
+          username: undefined,
+        };
+      }
+      const vncDraft = companionCredentialDrafts.vnc;
+      if (
+        nextVncConfig &&
+        onCreateIdentity &&
+        vncDraft &&
+        vncDraft.password.length > 0 &&
+        !nextVncConfig.useHostCredentials &&
+        !nextVncConfig.identityId
+      ) {
+        const identity: Identity = {
+          id: crypto.randomUUID(),
+          label: `${finalLabel} VNC`,
+          username: (
+            vncDraft.username ||
+            nextVncConfig.username ||
+            effectiveGroupDefaults?.vncConfig?.username ||
+            ""
+          ).trim(),
+          authMethod: "password",
+          password: vncDraft.password,
+          created: Date.now(),
+        };
+        pendingCompanionIdentities.push(identity);
+        nextVncConfig = {
+          ...nextVncConfig,
+          useHostCredentials: false,
+          identityId: identity.id,
+          username: undefined,
+        };
+      }
+      cleaned = {
+        ...cleaned,
+        rdpConfig: nextRdpConfig,
+        vncConfig: nextVncConfig,
+      };
     }
     cleaned = prepareTelnetCredentialsForSave(normalizePrimaryTelnetState(cleaned));
     if (
@@ -721,49 +1324,101 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
     const finalHost = stripBuiltInConnectionFieldsForPluginHost(cleaned);
     const hostSpace = spaceGuard.spaceOfPath(finalHost.group);
     const moved = Boolean(initialData) && spaceGuard.spaceOfPath(initialData?.group) !== hostSpace;
-    if (!spaceGuard.enabled && !moved) return onSave(finalHost);
+    const createPendingCompanionIdentities = () => {
+      for (const identity of pendingCompanionIdentities) {
+        onCreateIdentity?.(identity);
+      }
+    };
+    if (!spaceGuard.enabled && !moved) {
+      createPendingCompanionIdentities();
+      onSave(finalHost);
+      return;
+    }
     const created = createdKeyIdRef.current;
     // The key counts as the project's in the windows below, and is listed only once they were confirmed.
-    const pending = spaceGuard.enabled && created && hostSpace !== 'personal' && finalHost.identityFileId === created
-      ? { kind: 'keys' as const, id: created } : null;
-    void (async () => {
-      let host = finalHost;
-      if (moved) {
-        const inTargetSpace = await spaceGuard.move({ hosts: [{ ...finalHost, group: initialData?.group }], targetGroupPath: finalHost.group || null, pending });
-        if (!inTargetSpace) return;
-        host = inTargetSpace(finalHost);
+    const pending = spaceGuard.enabled && created && hostSpace !== "personal" && finalHost.identityFileId === created
+      ? { kind: "keys" as const, id: created }
+      : null;
+    let host = finalHost;
+    if (moved) {
+      const inTargetSpace = await spaceGuard.move({
+        hosts: [{ ...finalHost, group: initialData?.group }],
+        targetGroupPath: finalHost.group || null,
+        pending,
+      });
+      if (!inTargetSpace) return;
+      host = inTargetSpace(finalHost);
+    }
+    if (!spaceGuard.enabled) {
+      createPendingCompanionIdentities();
+      onSave(host);
+      return;
+    }
+    const saved = await spaceGuard.save({
+      space: hostSpace,
+      sourceKind: "hosts",
+      item: host,
+      before: initialData,
+      forLabel: host.label,
+      pending,
+    });
+    if (!saved || (pending && !(await spaceGuard.listCreated(hostSpace, "keys", pending.id)))) return;
+    if (hostSpace !== "personal") {
+      for (const identity of pendingCompanionIdentities) {
+        if (!(await spaceGuard.listCreated(hostSpace, "identities", identity.id))) return;
       }
-      if (!spaceGuard.enabled) return onSave(host);
-      const saved = await spaceGuard.save({ space: hostSpace, sourceKind: 'hosts', item: host, before: initialData, forLabel: host.label, pending });
-      if (!saved || (pending && !(await spaceGuard.listCreated(hostSpace, 'keys', pending.id)))) return;
-      onSave(saved);
-    })();
+    }
+    createPendingCompanionIdentities();
+    onSave(saved);
+    } finally {
+      savingHostRef.current = false;
+    }
+  };
+
+  const createAndSelectGroup = (value: string) => {
+    const fullPath = normalizeGroupTargetPath(value);
+    if (!fullPath) return;
+    createdGroupInputRef.current = value;
+    if (!groups.includes(fullPath)) onCreateGroup?.(fullPath);
+    setGroupInputValue(fullPath);
+    update("group", fullPath);
   };
 
   const handleCreateGroup = () => {
     if (!newGroupName.trim()) return;
-    const fullPath = newGroupParent
-      ? `${newGroupParent}/${newGroupName.trim()}`
-      : newGroupName.trim();
-    onCreateGroup?.(fullPath);
-    setGroupInputValue(fullPath);
-    update("group", fullPath);
+    createAndSelectGroup(`${newGroupParent}/${newGroupName}`);
     setNewGroupName("");
     setNewGroupParent("");
     setActiveSubPanel("none");
   };
 
+  const displayHostChainIds = useMemo(
+    () => form.hostChain !== undefined
+      ? (form.hostChain.hostIds || [])
+      : (effectiveAuthHost.hostChain?.hostIds || []),
+    [effectiveAuthHost.hostChain?.hostIds, form.hostChain],
+  );
+  const hostChainInherited = form.hostChain === undefined && displayHostChainIds.length > 0;
+  const canRestoreHostChain = form.hostChain !== undefined
+    && !form.hostChain.hostIds?.length
+    && resolveFormHostChainIds({ ...form, hostChain: undefined }, effectiveGroupDefaults).length > 0;
+
   const availableHostsForChain = useMemo(() => {
-    const chainedIds = new Set(form.hostChain?.hostIds || []);
-    return allHosts.filter((h) => h.id !== form.id && !chainedIds.has(h.id));
-  }, [allHosts, form.id, form.hostChain?.hostIds]);
+    const chainedIds = new Set(displayHostChainIds);
+    // Chain hops are SSH ProxyJump hops; never offer local/serial/telnet/plugin
+    // entries (e.g. saved local shells) as jump hosts.
+    return allHosts.filter((h) =>
+      h.id !== form.id
+      && !chainedIds.has(h.id)
+      && canServeAsSshJumpHost(h),
+    );
+  }, [allHosts, displayHostChainIds, form.id]);
 
   const chainedHosts = useMemo(() => {
-    const ids = form.hostChain?.hostIds || [];
-    return ids
+    return displayHostChainIds
       .map((id) => allHosts.find((h) => h.id === id))
       .filter(Boolean) as Host[];
-  }, [allHosts, form.hostChain?.hostIds]);
+  }, [allHosts, displayHostChainIds]);
 
   const groupOptions: ComboboxOption[] = useMemo(() => {
     return groups.map((g) => ({
@@ -786,12 +1441,12 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
     return project && project.listInForce !== false ? spaceGuard.projectName(space) : null;
   }, [form.group, spaceGuard]);
   // Fork (clowder projects, A2d, 7.2): the pickers list the host's space first.
-  const spaceOrder = useCallback(<T extends { id: string }>(kind: 'keys' | 'identities', items: T[]) =>
+  const spaceOrder = useCallback(<T extends { id: string }>(kind: "keys" | "identities", items: T[]) =>
     spaceGuard.order(spaceGuard.spaceOfPath(form.group), kind, items), [form.group, spaceGuard]);
   const keysByCategory = useMemo(() => {
     return {
-      key: spaceOrder('keys', availableKeys.filter((k) => k.category === "key")).items, // Fork (clowder projects, 7.2)
-      certificate: availableKeys.filter((k) => k.category === "certificate"),
+      key: spaceOrder("keys", availableKeys.filter((k) => k.category === "key")).items, // Fork (clowder projects, 7.2)
+      certificate: spaceOrder("keys", availableKeys.filter((k) => k.category === "certificate")).items,
       identity: availableKeys.filter((k) => k.category === "identity"),
     };
   }, [availableKeys, spaceOrder]);
@@ -822,7 +1477,7 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
           i.username.toLowerCase().includes(q),
       )
       : base;
-    return spaceOrder('identities', filtered).items.slice(0, 6); // Fork (clowder projects, 7.2): the space's first
+    return spaceOrder("identities", filtered).items.slice(0, 6); // Fork (clowder projects, 7.2): the space's first
   }, [form.username, identities, selectedIdentity, spaceOrder]);
 
   useEffect(() => {
@@ -842,6 +1497,17 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
         password: undefined,
         identityFileId: undefined,
         identityFilePaths: undefined,
+        ...(prev.protocol === "rdp"
+          ? {
+            rdpConfig: {
+              ...(prev.rdpConfig ?? {}),
+              identityId: undefined,
+              ...(identity.domain ? { domain: identity.domain } : {}),
+            },
+          }
+          : prev.protocol === "vnc" && prev.vncConfig?.identityId !== undefined
+            ? { vncConfig: { ...prev.vncConfig, identityId: undefined } }
+            : {}),
       }));
       setPendingReferenceKeyPath(null);
       setSelectedCredentialType(null);
@@ -854,20 +1520,56 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
   const applyIdentity = useCallback((identity: Identity) => {
     if (!spaceGuard.enabled) return applyIdentityNow(identity);
     setIdentitySuggestionsOpen(false);
-    void spaceGuard.pick({ space: spaceGuard.spaceOfPath(form.group), kind: 'identities', id: identity.id, forLabel: form.label })
+    void spaceGuard.pick({ space: spaceGuard.spaceOfPath(form.group), kind: "identities", id: identity.id, forLabel: form.label })
       .then((id) => { if (id) applyIdentityNow(id === identity.id ? identity : { ...identity, id }); });
   }, [applyIdentityNow, form.group, form.label, spaceGuard]);
-  const pickCredential = useCallback((kind: 'keys' | 'identities', id: string, assign: (id: string) => void) => {
+  const pickCredential = useCallback((kind: "keys" | "identities", id: string, assign: (id: string) => void) => {
     if (!spaceGuard.enabled) return assign(id);
     void spaceGuard.pick({ space: spaceGuard.spaceOfPath(form.group), kind, id, forLabel: form.label })
       .then((picked) => { if (picked) assign(picked); });
   }, [form.group, form.label, spaceGuard]);
 
-
   const clearIdentity = useCallback(() => {
-    setForm((prev) => detachEffectiveHostIdentity(prev, effectiveAuth.username));
+    const effectiveDetachUsername =
+      selectedIdentity?.username
+      || (form.protocol === "rdp"
+        ? effectiveAuthHost.rdpConfig?.username
+        : form.protocol === "vnc"
+          ? effectiveAuthHost.vncConfig?.username
+          : undefined)
+      || effectiveAuth.username;
+    setForm((prev) => {
+      const detached = detachEffectiveHostIdentity(prev, effectiveDetachUsername);
+      if (prev.protocol === "rdp") {
+        const nextDomain = prev.rdpConfig?.domain || selectedIdentity?.domain;
+        if (prev.rdpConfig?.identityId !== undefined || (nextDomain && !prev.rdpConfig?.domain)) {
+          return {
+            ...detached,
+            rdpConfig: {
+              ...(prev.rdpConfig ?? {}),
+              identityId: undefined,
+              ...(nextDomain ? { domain: nextDomain } : {}),
+            },
+          };
+        }
+      }
+      if (prev.protocol === "vnc" && prev.vncConfig?.identityId !== undefined) {
+        return {
+          ...detached,
+          vncConfig: { ...prev.vncConfig, identityId: undefined },
+        };
+      }
+      return detached;
+    });
     setIdentitySuggestionsOpen(false);
-  }, [effectiveAuth.username]);
+  }, [
+    effectiveAuth.username,
+    effectiveAuthHost.rdpConfig?.username,
+    effectiveAuthHost.vncConfig?.username,
+    form.protocol,
+    selectedIdentity?.domain,
+    selectedIdentity?.username,
+  ]);
 
   const updateTelnetIdentityNow = useCallback((identityId: string) => {
     setForm((prev) => ({
@@ -884,7 +1586,7 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
   // Fork (clowder projects, A2d, 7.2): a telnet identity of another space opens the window first.
   const updateTelnetIdentity = useCallback((identityId: string) => {
     if (!identityId) return updateTelnetIdentityNow(identityId);
-    pickCredential('identities', identityId, updateTelnetIdentityNow);
+    pickCredential("identities", identityId, updateTelnetIdentityNow);
   }, [pickCredential, updateTelnetIdentityNow]);
 
   if (activeSubPanel === "create-group") {
@@ -907,12 +1609,15 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
   if (activeSubPanel === "proxy") {
     return (
       <ProxyPanel
-        proxyConfig={form.proxyConfig}
+        proxyConfig={displayProxyConfig}
         proxyProfiles={spaceGuard.order(spaceGuard.spaceOfPath(form.group), "proxyProfiles", proxyProfiles).items} // Fork (clowder projects, 7.2)
         identities={identities}
-        selectedProxyProfileId={form.proxyProfileId}
+        selectedProxyProfileId={displayProxyProfileId}
+        directProxy={displayDirectProxy}
+        allowClear={hasHostProxyOverride}
         onUpdateProxy={updateProxyConfig}
         onSelectProxyProfile={selectProxyProfile}
+        onSelectDirectProxy={selectDirectProxy}
         onClearProxy={clearProxyConfig}
         onBack={() => setActiveSubPanel("none")}
         onCancel={onCancel}
@@ -1044,16 +1749,39 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
       subtitle={authorLine /* Fork (clowder projects, 1.2 A6, 7.6) */}
       subtitleWraps
       actions={
-        <Button
-          variant="ghost"
-          size="icon"
-          className="h-8 w-8"
-          onClick={handleSubmit}
-          disabled={!canSaveHost}
-          aria-label={t("hostDetails.saveAria")}
-        >
-          <Check size={16} />
-        </Button>
+        <>
+          {!pluginProtocolActive && form.protocol !== "telnet" && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span className="inline-flex">
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="h-8 w-8"
+                    onClick={handleStartTest}
+                    disabled={!canSaveHost}
+                    aria-label={t("hostConnectionTest.title")}
+                  >
+                    <PlugZap size={16} />
+                  </Button>
+                </span>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">
+                {t("hostConnectionTest.title")}
+              </TooltipContent>
+            </Tooltip>
+          )}
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-8 w-8"
+            onClick={handleSubmit}
+            disabled={!canSaveHost}
+            aria-label={t("hostDetails.saveAria")}
+          >
+            <Check size={16} />
+          </Button>
+        </>
       }
     >
       <AsidePanelContent>
@@ -1080,30 +1808,32 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
           />
 
           <div className="flex items-center gap-2">
-            <div className="h-10 w-10 rounded-lg bg-secondary/80 flex items-center justify-center shrink-0">
+            <div className="h-10 w-10 rounded-lg border border-border/60 bg-transparent flex items-center justify-center shrink-0">
               <FolderPlus size={16} className="text-muted-foreground" />
             </div>
             <Combobox
               options={groupOptions}
               value={form.group || ""}
               onValueChange={(val) => {
-                update("group", val);
-                setGroupInputValue(val);
+                // Creation also calls onValueChange with the raw input. Keep that
+                // path normalized while preserving a reselected legacy group.
+                const groupPath = val === createdGroupInputRef.current
+                  ? normalizeGroupTargetPath(val)
+                  : resolveHostGroupForSave(val, originalGroupRef.current, val !== originalGroupRef.current);
+                createdGroupInputRef.current = null;
+                update("group", groupPath);
+                setGroupInputValue(groupPath);
               }}
               placeholder={t("hostDetails.group.placeholder")}
               allowCreate={true}
-              onCreateNew={(val) => {
-                onCreateGroup?.(val);
-                update("group", val);
-                setGroupInputValue(val);
-              }}
+              onCreateNew={createAndSelectGroup}
               createText="Create Group"
               triggerClassName="flex-1 h-10"
             />
           </div>
 
           <div className="flex items-center gap-2">
-            <div className="h-10 w-10 rounded-lg bg-secondary/80 flex items-center justify-center shrink-0">
+            <div className="h-10 w-10 rounded-lg border border-border/60 bg-transparent flex items-center justify-center shrink-0">
               <Tag size={16} className="text-muted-foreground" />
             </div>
             <MultiCombobox
@@ -1132,11 +1862,14 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
           t={t}
           form={form}
           setForm={setForm}
+          resolutionDraft={resolutionDraft}
+          onResolutionDraftChange={onResolutionDraftChange}
+          totpFlushRef={totpFlushRef}
           update={update}
           groupDefaults={effectiveGroupDefaults}
           effectiveAuthMethod={effectiveAuthMethod}
           effectiveUsername={effectiveAuth.username}
-          effectiveIdentityId={effectiveAuthHost.identityId}
+          effectiveIdentityId={effectiveIdentityId}
           selectedIdentity={selectedIdentity}
           clearIdentity={clearIdentity}
           identities={identities}
@@ -1161,12 +1894,52 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
           distroOptions={distroOptions}
           effectiveFormDistro={effectiveFormDistro}
           getDistroOptionLabel={getDistroOptionLabel}
+          onSelectPrimaryProtocol={handleSwitchOnlyProtocol}
+          activeProtocolTab={activeProtocolTab}
+          enabledProtocols={enabledProtocols}
+          defaultConnectProtocol={defaultConnectProtocol}
+          effectiveConnectBehavior={effectiveConnectBehavior}
+          onSelectProtocolTab={handleSelectProtocolTab}
+          onEnableSecondaryProtocol={handleEnableSecondaryProtocol}
+          onSwitchOnlyProtocol={handleSwitchOnlyProtocol}
+          onSetDefaultProtocol={handleSetDefaultProtocol}
+          onSetConnectBehavior={handleSetConnectBehavior}
+          onRemoveProtocol={handleRemoveProtocol}
+          onCreateIdentity={onCreateIdentity}
+          companionCredentialDrafts={companionCredentialDrafts}
+          onCompanionCredentialDraftChange={(proto: "rdp" | "vnc", draft: { username: string; password: string } | undefined) => {
+            setCompanionCredentialDrafts((prev) => ({
+              ...prev,
+              [proto]: draft,
+            }));
+          }}
+          effectiveTelnetPort={effectiveTelnetPort}
+          effectiveTelnetUsername={effectiveTelnetUsername}
+          effectiveTelnetPassword={effectiveTelnetPassword}
+          effectiveTelnetThemeId={effectiveTelnetThemeId}
+          telnetIdentityOptions={telnetIdentityOptions}
+          selectedTelnetIdentity={selectedTelnetIdentity}
+          updateTelnetIdentity={updateTelnetIdentity}
+          showTelnetPassword={showTelnetPassword}
+          setShowTelnetPassword={setShowTelnetPassword}
+          onOpenTelnetThemeSelect={() => setActiveSubPanel("telnet-theme-select")}
           pickCredential={pickCredential}
           spaceOrder={spaceOrder}
           pendingKeyProjectName={pendingKeyProjectName}
         /> : null}
 
-        {onSnippetsChange ? (
+        {isRemoteDesktopPrimary && isCurrentTabEnabled && (activeProtocolTab === "rdp" || activeProtocolTab === "vnc") ? (
+          <RemoteDesktopOptionsSection
+            resolutionDraft={resolutionDraft}
+            onResolutionDraftChange={onResolutionDraftChange}
+            form={form}
+            setForm={setForm}
+            groupDefaults={effectiveGroupDefaults}
+            t={t}
+          />
+        ) : null}
+
+        {onSnippetsChange && isCurrentTabEnabled && (activeProtocolTab === "ssh" || activeProtocolTab === "telnet") ? (
           <HostDetailsScriptsSection
             host={form}
             onHostChange={setForm}
@@ -1207,7 +1980,11 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
           form={form}
           setForm={setForm}
           update={update}
+          activeProtocolTab={activeProtocolTab}
+          isCurrentTabEnabled={isCurrentTabEnabled}
           effectiveThemeId={effectiveThemeId}
+          effectiveTelnetThemeId={effectiveTelnetThemeId}
+          onOpenTelnetThemeSelect={() => setActiveSubPanel("telnet-theme-select")}
           hasEffectiveThemeOverride={hasEffectiveThemeOverride}
           effectiveFontSize={effectiveFontSize}
           hasEffectiveFontSizeOverride={hasEffectiveFontSizeOverride}
@@ -1218,165 +1995,17 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
           showAlgorithmOverrides={showAlgorithmOverrides}
           setShowAlgorithmOverrides={setShowAlgorithmOverrides}
           chainedHosts={chainedHosts}
+          hostChainInherited={hostChainInherited}
+          canRestoreHostChain={canRestoreHostChain}
           setActiveSubPanel={setActiveSubPanel}
           clearHostChain={clearHostChain}
           proxySummaryType={proxySummaryType}
           proxySummaryLabel={proxySummaryLabel}
           proxySummaryTooltip={proxySummaryTooltip}
+          displayDirectProxy={displayDirectProxy}
+          proxyInherited={proxyInherited}
           clearProxyConfig={clearProxyConfig}
         />
-
-        <div className="flex items-center gap-3 py-2">
-          <div className="flex-1 h-px bg-border/60" />
-          <span className="text-xs text-muted-foreground">{t("hostDetails.otherProtocols")}</span>
-          <div className="flex-1 h-px bg-border/60" />
-        </div>
-
-        {form.telnetEnabled || form.protocol === "telnet" ? (
-          <HostDetailsSection
-            icon={<Plus size={14} className="text-muted-foreground" />}
-            title="Telnet"
-          >
-            <div className="flex items-center justify-between">
-              <div className="flex-1 min-w-0 h-10 flex items-center gap-2 bg-secondary/70 border border-border/70 rounded-md px-3">
-                <span className="text-xs text-muted-foreground">{t("hostDetails.telnetOn")}</span>
-                <div className="ml-auto w-1/2 min-w-0 flex items-center gap-2 justify-end">
-	                  <Input
-	                    type="number"
-	                    value={effectiveTelnetPort}
-	                    onChange={(e) => update("telnetPort", parseOptionalPortInput(e.target.value))}
-	                    className="h-8 flex-1 min-w-0 text-center"
-	                  />
-                  <span className="text-xs text-muted-foreground">{t("hostDetails.port")}</span>
-                </div>
-              </div>
-              {form.protocol !== "telnet" && (
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="h-8 w-8 text-muted-foreground hover:text-destructive"
-                  onClick={() => update("telnetEnabled", false)}
-                >
-                  <X size={14} />
-                </Button>
-              )}
-            </div>
-
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-xs text-muted-foreground">{t("hostDetails.telnet.setDefault")}</span>
-              <Switch
-                checked={form.protocol === "telnet"}
-                onCheckedChange={(checked) => {
-                  const nextProtocol = checked ? "telnet" : "ssh";
-                  setForm((prev) => ({
-                    ...prev,
-                    protocol: nextProtocol,
-                    port: resolvePrimaryProtocolSwitchPort(
-                      prev.port,
-                      nextProtocol,
-                      Boolean(groupDefaults?.telnetPort),
-                      Boolean(groupDefaults?.port),
-                    ),
-                  }));
-                }}
-              />
-            </div>
-
-            <p className="text-xs font-semibold">{t("hostDetails.telnet.credentials")}</p>
-            {identities.length > 0 && (
-              <Combobox
-                options={telnetIdentityOptions}
-                value={form.telnetIdentityId || ""}
-                onValueChange={updateTelnetIdentity}
-                placeholder={t("hostDetails.telnet.identity.placeholder")}
-                emptyText={t("common.noResultsFound")}
-                className="w-full"
-              />
-            )}
-            {form.telnetIdentityId ? (
-              <div className="text-xs text-muted-foreground">
-                {selectedTelnetIdentity
-                  ? `${selectedTelnetIdentity.username} - ${selectedTelnetIdentity.label}`
-                  : t("hostDetails.identity.missing")}
-              </div>
-            ) : (
-              <>
-                <Input
-                  placeholder={t("hostDetails.telnet.username")}
-                  value={effectiveTelnetUsername}
-                  onChange={(e) =>
-                    update("telnetUsername" as keyof Host, e.target.value)
-                  }
-                  className="h-10"
-                />
-                <div className="relative">
-                  <Input
-                    placeholder={t("hostDetails.telnet.password")}
-                    type={showTelnetPassword ? "text" : "password"}
-                    value={effectiveTelnetPassword}
-                    onChange={(e) =>
-                      update("telnetPassword" as keyof Host, e.target.value)
-                    }
-                    className="h-10 pr-10"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowTelnetPassword(!showTelnetPassword)}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-muted-foreground hover:text-foreground transition-colors"
-                  >
-                    {showTelnetPassword ? <EyeOff size={16} /> : <Eye size={16} />}
-                  </button>
-                </div>
-              </>
-            )}
-
-            <TerminalEncodingSelect
-              value={form.charset}
-              inheritedValue={effectiveGroupDefaults?.charset}
-              onValueChange={(value) => update("charset", value)}
-            />
-
-            <button
-              type="button"
-              className="w-full flex items-center gap-3 p-2 rounded-lg bg-secondary/50 hover:bg-secondary transition-colors text-left"
-              onClick={() => setActiveSubPanel("telnet-theme-select")}
-            >
-              <div
-                className="w-12 h-8 rounded-md border border-border/60 flex items-center justify-center text-[6px] font-mono overflow-hidden"
-                style={{
-                  backgroundColor:
-                    customThemeStore.getThemeById(effectiveTelnetThemeId)?.colors.background || "#100F0F",
-                  color:
-                    customThemeStore.getThemeById(effectiveTelnetThemeId)?.colors.foreground || "#CECDC3",
-                }}
-              >
-                <div className="p-0.5">
-                  <div
-                    style={{
-                      color: customThemeStore.getThemeById(effectiveTelnetThemeId)?.colors.green,
-                    }}
-                  >
-                    $
-                  </div>
-                </div>
-              </div>
-              <span className="text-sm flex-1">
-                {customThemeStore.getThemeById(effectiveTelnetThemeId)?.name || "Flexoki Dark"}
-              </span>
-            </button>
-          </HostDetailsSection>
-        ) : (
-          <Button
-            variant="ghost"
-            className="w-full h-10 justify-start gap-2 border border-dashed border-border/60"
-            onClick={() => {
-              update("telnetEnabled", true);
-            }}
-          >
-            <Plus size={14} />
-            {t("hostDetails.telnet.add")}
-          </Button>
-        )}
       </AsidePanelContent>
       <AsidePanelFooter>
         <Button
@@ -1387,6 +2016,13 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
           {t("common.save")}
         </Button>
       </AsidePanelFooter>
+      <HostConnectionTestDialog
+        open={testOpen}
+        onClose={handleCloseTest}
+        host={form}
+        keys={availableKeys}
+        test={hostConnectionTest}
+      />
     </AsidePanel>
   );
 };

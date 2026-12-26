@@ -285,3 +285,92 @@ test('P0 #1: buildTeamVaultImport forwards all 5 extended categories and hard-st
   assert.equal(JSON.stringify(builtLocal).includes('tvly-PERSONAL'), false);
   assert.ok(builtLocal.settings?.ai?.commandBlocklist?.includes('rm -rf /'));
 });
+
+test('P2 #3: applyTeamSyncResult does not clobber STORAGE_KEY_PORT_FORWARDING before importPortForwardingRules diffs active tunnels', async () => {
+  const { applyExtendedVaultImportData } = await import('./useVaultState.ts');
+
+  globalThis.localStorage.clear();
+  const previousRules = [{
+    id: 'pf-old',
+    label: 'Old Tunnel',
+    type: 'local' as const,
+    localPort: 15432,
+    bindAddress: '127.0.0.1',
+    remoteHost: '127.0.0.1',
+    remotePort: 5432,
+    hostId: 'a',
+    status: 'inactive' as const,
+    createdAt: 1,
+  }];
+  globalThis.localStorage.setItem('netcatty_port_forwarding_v1', JSON.stringify(previousRules));
+
+  const incomingRules = [{
+    id: 'pf-new',
+    label: 'New Tunnel',
+    type: 'local' as const,
+    localPort: 16379,
+    bindAddress: '127.0.0.1',
+    remoteHost: '127.0.0.1',
+    remotePort: 6379,
+    hostId: 'a',
+    status: 'inactive' as const,
+    createdAt: 2,
+  }];
+  const result: TeamSyncApplyResult = {
+    ...teamResult(),
+    portForwardingRules: incomingRules,
+  };
+
+  let storageDuringImportRules: unknown = null;
+  let receivedInVaultImport: Record<string, unknown> | null = null;
+  await applyTeamSyncResult(result, {
+    buildPreApplyPayload: () => ({}) as SyncPayload,
+    importVaultData: (raw) => {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      receivedInVaultImport = parsed;
+      // Simulate useVaultState.importData calling applyExtendedVaultImportData
+      applyExtendedVaultImportData(parsed);
+    },
+    importPortForwardingRules: (rules) => {
+      // Must still see the PREVIOUS stored rules as diffBaseline so removed/changed tunnels are stopped!
+      storageDuringImportRules = JSON.parse(globalThis.localStorage.getItem('netcatty_port_forwarding_v1')!);
+      globalThis.localStorage.setItem('netcatty_port_forwarding_v1', JSON.stringify(rules));
+    },
+    currentHosts: [],
+    translateProtectiveBackupFailure: (m) => m,
+  }, inlineProtection([]));
+
+  assert.equal('portForwardingRules' in (receivedInVaultImport ?? {}), false, 'importVaultData omits portForwardingRules when importPortForwardingRules owns persistence');
+  assert.deepEqual(
+    (storageDuringImportRules as Array<{ id: string }>).map((r) => r.id),
+    ['pf-old'],
+    'STORAGE_KEY_PORT_FORWARDING still holds previous rules when importPortForwardingRules diffs',
+  );
+  assert.deepEqual(
+    (JSON.parse(globalThis.localStorage.getItem('netcatty_port_forwarding_v1')!) as Array<{ id: string }>).map((r) => r.id),
+    ['pf-new'],
+  );
+
+  // Fallback: without importPortForwardingRules, importVaultData still persists STORAGE_KEY_PORT_FORWARDING.
+  globalThis.localStorage.setItem('netcatty_port_forwarding_v1', JSON.stringify(previousRules));
+  await applyTeamSyncResult(result, {
+    buildPreApplyPayload: () => ({}) as SyncPayload,
+    importVaultData: (raw) => {
+      applyExtendedVaultImportData(JSON.parse(raw));
+    },
+    currentHosts: [],
+    translateProtectiveBackupFailure: (m) => m,
+  }, inlineProtection([]));
+  assert.deepEqual(
+    (JSON.parse(globalThis.localStorage.getItem('netcatty_port_forwarding_v1')!) as Array<{ id: string }>).map((r) => r.id),
+    ['pf-new'],
+  );
+
+  // Explicit skipPortForwardingRules option leaves STORAGE_KEY_PORT_FORWARDING untouched.
+  globalThis.localStorage.setItem('netcatty_port_forwarding_v1', JSON.stringify(previousRules));
+  applyExtendedVaultImportData({ portForwardingRules: incomingRules }, { skipPortForwardingRules: true });
+  assert.deepEqual(
+    (JSON.parse(globalThis.localStorage.getItem('netcatty_port_forwarding_v1')!) as Array<{ id: string }>).map((r) => r.id),
+    ['pf-old'],
+  );
+});

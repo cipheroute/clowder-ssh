@@ -14,10 +14,8 @@ import {
 import type { CompactionTrace } from './types';
 import { buildCattyCompactionTimeout } from './streamTimeouts';
 import {
-  COMPACTION_PROMPT_RESERVE,
   COMPACTION_SUMMARY_MAX_OUTPUT_TOKENS,
   DEFAULT_MAX_OUTPUT_TOKENS,
-  resolveEffectiveMaxOutputTokens,
   computeCompactionThreshold,
   computeTotalInputTokens,
 } from './contextBudget';
@@ -41,6 +39,7 @@ export interface CompactCattyMessagesInput {
   /** Override protect-recent window (default: DEFAULT_PROTECT_RECENT_MESSAGES). */
   protectRecentMessages?: number;
   maxOutputTokens?: number;
+  maxToolResultChars?: number;
   onCompactionStart?: (trigger: 'pre-turn' | '413-retry' | 'force') => void;
   onCompaction?: (trace: CompactionTrace) => void;
   toolOutputStore?: ToolOutputStore;
@@ -84,6 +83,10 @@ export async function compactCattyMessages(
   let twoPassCacheHit = false;
   let twoPassPrefixMessages: number | undefined;
   let compactionSummary: string | undefined;
+  // The diagnostic artifact can evict the archive from a bounded store.
+  const getCurrentArchive = () => archiveHandleId && input.chatSessionId
+    ? input.toolOutputStore?.get(archiveHandleId, input.chatSessionId)
+    : undefined;
   const reservedTokens = input.reservedTokens?.() ?? 0;
   const threshold = computeCompactionThreshold({ contextWindow, maxOutputTokens });
   const estimatedInput = computeTotalInputTokens({
@@ -110,7 +113,7 @@ export async function compactCattyMessages(
           instructions: CONTEXT_COMPACTION_SYSTEM_PROMPT,
           messages: [{
             role: 'user',
-            content: `Create the first-pass note for this stable earlier prefix. Preserve exact decisions, paths, commands, errors, and unfinished work:\n\n${formatMessagesForCompaction(prefix)}`,
+            content: `Create the first-pass note for this stable earlier prefix. Preserve exact decisions, paths, commands, errors, and unfinished work:\n\n${formatMessagesForCompaction(prefix, input.chatSessionId)}`,
           }],
           abortSignal: input.abortSignal,
           maxOutputTokens: COMPACTION_SUMMARY_MAX_OUTPUT_TOKENS,
@@ -129,18 +132,11 @@ export async function compactCattyMessages(
         ? 'force'
         : 'pre-turn';
     input.onCompactionStart?.(summarizeTrigger);
-    const reserved = input.reservedTokens?.() ?? 0;
-    const compactionOutputTokens = resolveEffectiveMaxOutputTokens(
-      contextWindow,
-      COMPACTION_SUMMARY_MAX_OUTPUT_TOKENS,
-    );
-    const availableForInput = Math.max(
-      1,
-      contextWindow - compactionOutputTokens - COMPACTION_PROMPT_RESERVE - reserved,
-    );
+    // Reserve the output requested by generateText below. This text-only call
+    // omits Catty tools, and the pruner already reserves summary instructions.
     const pruned = pruneUntilFitsCompaction({
       messages: messagesToSummarize,
-      availableForInput: Math.max(1, availableForInput),
+      availableForInput: Math.max(1, contextWindow - COMPACTION_SUMMARY_MAX_OUTPUT_TOKENS),
       providerId,
     });
     const cached = input.chatSessionId && input.modelId
@@ -151,13 +147,13 @@ export async function compactCattyMessages(
     const formattedHistory = cached
       ? [
           `[FIRST-PASS NOTE FOR ${cached.prefixLength} EARLIER MESSAGES]\n${cached.note}`,
-          `[REMAINING EXACT MESSAGES]\n${formatMessagesForCompaction(pruned.slice(cached.prefixLength))}`,
+          `[REMAINING EXACT MESSAGES]\n${formatMessagesForCompaction(pruned.slice(cached.prefixLength), input.chatSessionId)}`,
         ].join('\n\n')
-      : formatMessagesForCompaction(pruned);
+      : formatMessagesForCompaction(pruned, input.chatSessionId);
     // Archive the untouched turn input. messagesToSummarize has already passed
     // through integrity repair and stale-result pruning, so it is not an exact
     // recovery source even though it is the right input for the summary model.
-    const exactFormattedHistory = formatMessagesForCompaction(input.messages);
+    const exactFormattedHistory = formatMessagesForCompaction(input.messages, input.chatSessionId);
     archiveChars = exactFormattedHistory.length;
     if (input.toolOutputStore && input.chatSessionId) {
       const archive = storeCompactionArchive(
@@ -193,8 +189,9 @@ export async function compactCattyMessages(
         },
       ).id;
     }
-    const archiveNotice = archiveHandleId
-      ? `\n\n[${archiveSourceTruncated ? 'Bounded conversation snapshot (source exceeded the local archive cap)' : 'Exact conversation snapshot'} archived locally: handleId=${archiveHandleId}. Use tool_output_read search/range only when the summary lacks a needed exact detail.]`
+    const currentArchive = getCurrentArchive();
+    const archiveNotice = currentArchive
+      ? `\n\n[${currentArchive.sourceTruncated ? 'Bounded conversation snapshot (source exceeded the local archive cap)' : 'Exact conversation snapshot'} archived locally: handleId=${currentArchive.id}. Use tool_output_read search/range only when the summary lacks a needed exact detail.]`
       : '';
     compactionSummary = `${result.text}${archiveNotice}`;
     return compactionSummary;
@@ -207,13 +204,19 @@ export async function compactCattyMessages(
       messages: input.messages,
       backend: 'catty',
       contextWindow,
-      reservedTokens: input.reservedTokens?.() ?? 0,
+      reservedTokens,
       maxOutputTokens,
       trigger,
       force: input.force,
       compressForRequestTooLargeRetry: input.compressForRequestTooLargeRetry,
+      maxToolResultChars: input.maxToolResultChars,
       protectRecentMessages: input.protectRecentMessages ?? DEFAULT_PROTECT_RECENT_MESSAGES,
       summarize,
+      getArchiveReference: () => {
+        const archive = getCurrentArchive();
+        if (!archive) return undefined;
+        return `Conversation archive${archive.sourceTruncated ? ' (bounded)' : ''}: tool_output_read handleId=${archive.id}`;
+      },
       sessionId: input.sessionId,
       chatSessionId: input.chatSessionId,
       onEvent: undefined,
@@ -273,9 +276,18 @@ export function prepareCattyMessagesForStream(
   messages: ModelMessage[],
   options: { preserveReasoning?: boolean } = {},
 ): ModelMessage[] {
-  return pruneMessages({
+  const pruned = pruneMessages({
     messages,
     reasoning: options.preserveReasoning ? 'none' : 'all',
     emptyMessages: 'remove',
   });
+  // pruneMessages({ emptyMessages: 'remove' }) can yield [] when every message
+  // was reasoning-only (or otherwise empty after stripping). AI SDK
+  // standardizePrompt then throws "Invalid prompt: messages must not be empty"
+  // (#4102). Refuse to hand an emptied list downstream when we still had input.
+  if (pruned.length === 0 && messages.length > 0) {
+    console.warn('[Catty] prepareCattyMessagesForStream refused empty prune result (#4102)');
+    return messages;
+  }
+  return pruned;
 }

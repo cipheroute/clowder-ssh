@@ -180,6 +180,7 @@ function createFakeGitHubBridge(
       status: 'authorized',
       account: { id: 42, login: 'alice', name: 'Alice Dev' },
     }),
+    cancelDeviceAuth: async () => ({ ok: true, cancelled: true }),
     signInWithToken: async () => ({
       ok: true,
       account: { id: 42, login: 'alice', name: 'Alice Dev' },

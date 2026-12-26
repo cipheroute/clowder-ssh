@@ -53,7 +53,7 @@ import { createWindowVaultLag, subscribeWindowVaultLag, withWindowVaultLagCheck 
 /** Synthetic scheduler group marker for a personal GitHub vault (not tied to one host group). */
 const GITHUB_PERSONAL_SCHEDULER_GROUP = '__clowder_github_personal__';
 
-function personalVaultLocalHash(localData: TeamSyncLocalData): string {
+export function personalVaultLocalHash(localData: TeamSyncLocalData): string {
   return JSON.stringify({
     hosts: localData.hosts ?? [],
     keys: localData.keys ?? [],
@@ -68,7 +68,7 @@ function personalVaultLocalHash(localData: TeamSyncLocalData): string {
     portForwardingRules: localData.portForwardingRules ?? [],
     knownHosts: localData.knownHosts ?? [],
     sftpBookmarks: localData.sftpBookmarks ?? [],
-    aiRules: localData.aiRules ?? null,
+    aiRules: localData.aiRules ?? localData.settings?.ai ?? null,
   });
 }
 

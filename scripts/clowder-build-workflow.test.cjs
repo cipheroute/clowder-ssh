@@ -102,6 +102,7 @@ test("CI workflow runs ESLint, Clowder unit/component/property suites, and Go ra
   const clientRuns = stepRuns(client);
   assert.match(clientRuns, /npm ci/);
   assert.match(clientRuns, /npm run build:plugin-runtime-deps/);
+  assert.match(clientRuns, /npm run build:preload/);
   const eslintRun = stepNamed(client, "ESLint (Clowder files)").run;
   assert.match(eslintRun, /npx eslint --max-warnings=0/);
   for (const lintPath of [
@@ -228,6 +229,7 @@ test("test job runs Clowder sync suites, workflow guards, and lint on Linux", ()
   const runs = stepRuns(job);
   assert.match(runs, /npm ci/);
   assert.match(runs, /npm run build:plugin-runtime-deps/);
+  assert.match(runs, /npm run build:preload/);
   for (const testGlob of [
     "domain/convergentSync/*.test.ts",
     "domain/sync*.test.ts",

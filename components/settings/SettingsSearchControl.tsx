@@ -1,6 +1,7 @@
 import { Search, X } from "lucide-react";
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useI18n } from "../../application/i18n/I18nProvider";
+import { usePinyinMatcherVersion } from "../../application/state/usePinyinMatcherVersion";
 import { filterSettingsSearchCatalog, type SettingsSearchHit } from "../../domain/settingsSearch";
 import { isAppLockOverlayActive } from "../../infrastructure/appLockOverlayDom";
 import { cn } from "../../lib/utils";
@@ -28,11 +29,12 @@ export function SettingsSearchControl({
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const [restoreOpenFocus, setRestoreOpenFocus] = useState(false);
+  const pinyinMatcherVersion = usePinyinMatcherVersion();
 
-  const hits = useMemo(
-    () => filterSettingsSearchCatalog(query, t, { includePlugins, limit: 12 }),
-    [query, t, includePlugins],
-  );
+  const hits = useMemo(() => {
+    void pinyinMatcherVersion;
+    return filterSettingsSearchCatalog(query, t, { includePlugins, limit: 12 });
+  }, [query, t, includePlugins, pinyinMatcherVersion]);
 
   const expandSearch = useCallback(() => {
     const rect = rootRef.current?.getBoundingClientRect();
@@ -104,6 +106,7 @@ export function SettingsSearchControl({
       aiSubTab: hit.entry.aiSubTab,
       syncSubTab: hit.entry.syncSubTab,
       anchorId: hit.entry.id,
+      fallbackAnchorId: hit.entry.fallbackAnchorId,
     });
     collapseSearch(false);
   };

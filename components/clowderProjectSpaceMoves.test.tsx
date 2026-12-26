@@ -204,7 +204,7 @@ async function mountVault(state: MutationState) {
       terminalThemeId: 'default', terminalFontSize: 14,
       onOpenSettings: noop, onOpenQuickSwitcher: noop, onCreateLocalTerminal: noop, onDeleteHost: noop, onConnect: noop,
       onUpdateHosts: (next: Host[]) => { hostUpdates.push(next); setCurrent((prev) => ({ ...prev, hosts: next })); return { status: 'persisted' }; },
-      onUpdateKeys: noop, onImportOrReuseKey: () => vault.keys[0], onUpdateIdentities: noop, onUpdateProxyProfiles: noop,
+      onUpdateKeys: noop, onImportOrReuseKey: () => vault.keys[0], onUpdateIdentities: (next: Identity[]) => { vault.identities = next; publish(); }, onUpdateProxyProfiles: noop,
       onUpdateSnippets: noop, onUpdateSnippetPackages: noop, onUpdateCustomGroups: noop, onUpdateKnownHosts: noop,
       onUpdateManagedSources: noop,
       onReadPersistedHosts: async () => current.hosts, onReadPersistedManagedSources: () => [],
@@ -231,13 +231,25 @@ async function mountVault(state: MutationState) {
   return { view, commits, hostUpdates };
 }
 
+/** Wait for a lazy-loaded DOM element (e.g. GroupDetailsPanel) to mount. */
+async function waitForSelector<T extends Element>(selector: string, timeoutMs = 3000): Promise<T | null> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const found = window.document.querySelector<T>(selector);
+    if (found) return found;
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    });
+  }
+  return window.document.querySelector<T>(selector);
+}
+
 /** The group editor of `groupPath`: «Parent Group» = `parent`, then the check button. */
 async function reparentInGroupSettings(groupPath: string, parent: string) {
   const edit = window.document.querySelector<HTMLElement>(`[data-vault-group-edit-button="${groupPath}"]`);
   assert.ok(edit, `the edit button of the group «${groupPath}»`);
   await act(async () => { edit.click(); });
-  await flush();
-  const input = window.document.querySelector<HTMLInputElement>('input[placeholder="Parent Group"]');
+  const input = await waitForSelector<HTMLInputElement>('input[placeholder="Parent Group"]');
   assert.ok(input, 'the parent group picker of the group settings');
   await act(async () => {
     input.focus();
@@ -359,8 +371,7 @@ async function renameInGroupSettings(groupPath: string, name: string) {
   const edit = window.document.querySelector<HTMLElement>(`[data-vault-group-edit-button="${groupPath}"]`);
   assert.ok(edit, `the edit button of the group «${groupPath}»`);
   await act(async () => { edit.click(); });
-  await flush();
-  const panel = window.document.querySelector('[data-section="group-details-panel"]') ?? window.document;
+  const panel = (await waitForSelector('[data-section="group-details-panel"]')) ?? window.document;
   const input = [...panel.querySelectorAll<HTMLInputElement>('input')].find((item) => item.value === groupPath.split('/').pop());
   assert.ok(input, 'the name field of the group settings');
   await act(async () => {
@@ -783,7 +794,7 @@ test('VaultView wiring (3.15): every path change of a group asks the space guard
   // commitGroupPathChange runs only after a guard: in the helper and in the group editor (after its moveGroup).
   const commits = source.match(/commitGroupPathChange\((?!\s*\))/g) ?? [];
   assert.equal(commits.length, 2, 'two calls of commitGroupPathChange');
-  assert.match(source, /const inTargetSpace = await spaceGuard\.moveGroup\(\{\n\s+fromPath: oldPath,[\s\S]*?if \(!inTargetSpace\) return;\n\s+const result = await commitGroupPathChange\(oldPath, newPath, config, inTargetSpace\);/, 'the group editor');
+  assert.match(source, /const inTargetSpace = await spaceGuard\.moveGroup\(\{\n\s+fromPath: oldPath,[\s\S]*?if \(!inTargetSpace\) return false;\n\s+if \(beforeCommit && !\(await beforeCommit\(\)\)\) return false;\n\s+const result = await commitGroupPathChange\(oldPath, newPath, config, inTargetSpace\);/, 'the group editor');
 });
 
 // ---------------------------------------------------------------------------
@@ -851,9 +862,17 @@ const nestedFreedomState = (personal: { root: string; nested: string } = { root:
 
 const nestedEntryPoints: Array<[string, () => Promise<() => Promise<unknown> | undefined>, () => MutationState, { nested: string; root: string }]> = [
   ['the tree\'s inline rename «Lab» → «Infra»', () => renameInline('Lab', 'Infra'), () => nestedFreedomState(), { nested: 'Infra/Freedom', root: 'Infra' }],
-  ['the group editor\'s name «Lab» → «Infra»', async () => { await renameInGroupSettings('Lab', 'Infra'); return () => undefined; }, () => nestedFreedomState(), { nested: 'Infra/Freedom', root: 'Infra' }],
   ['a sidebar drag of «Old/Infra» to the top level', () => dragGroup('Old/Infra', null), () => nestedFreedomState({ root: 'Old/Infra', nested: 'Old/Infra/Freedom' }, ['Infra/Freedom', 'Old', 'Old/Infra']), { nested: 'Infra/Freedom', root: 'Infra' }],
 ];
+
+test('nested Freedom (3.15): GroupDetailsPanel rejects renaming «Lab» onto existing ancestor «Infra» before any move or copy occurs', async () => {
+  const { commits } = await mountVault(nestedFreedomState());
+  await renameInGroupSettings('Lab', 'Infra');
+  assert.equal(getPendingProjectSpaceDialog(), null, 'duplicate ancestor path blocked inside GroupDetailsPanel');
+  assert.equal(commits.length, 0, 'nothing renamed or moved');
+  assert.deepEqual(listed('keys'), ['k-project'], 'nothing listed');
+  assert.match(window.document.body.textContent ?? '', /already exists|duplicate/i);
+});
 
 for (const [label, change, makeState, after] of nestedEntryPoints) {
   test(`nested Freedom (3.15): ${label} — the hosts landing in Freedom get the window first; cancel renames nothing; confirm moves them with the project copy, the rest stays personal`, async () => {
@@ -887,13 +906,20 @@ for (const [label, change, makeState, after] of nestedEntryPoints) {
 // A8 live4-1: a host at the vault root (no group) dropped next to a project host
 // ---------------------------------------------------------------------------
 
-test('live4-1: a root host (no group) dropped next to a Freedom host shows the 3.15 window; cancel moves nothing, confirm moves it', async () => {
+test('live4-1: a root host (no group) dragged onto a Freedom host never crosses spaces via reorderHost, and moveHostToGroup shows the 3.15 window', async () => {
   const { group: _none, ...rootHost } = host('h-root', '', { identityFileId: 'k-personal', authMethod: 'key' });
   setUp({ hosts: [host('h-project', 'Freedom'), rootHost as Host] });
   const { hostUpdates } = await mountVault({ groups: ['Freedom'], configs: [], hosts: vault.hosts, managedSources: [], snippets: [] });
   const actions = vaultHostTreeActionsStore.getActions();
   assert.ok(actions, 'VaultView registered its tree actions');
+  // In v1.2.4, card-to-card reorderHost is strictly same-group only (canReorderVaultHosts).
   await act(async () => { actions.reorderHost('h-root', 'h-project', 'after'); });
+  await flush();
+  assert.equal(getPendingProjectSpaceDialog(), null, 'cross-group reorderHost is a no-op');
+  assert.equal(hostUpdates.length, 0, 'reorderHost moved nothing across groups');
+  assert.deepEqual(listed('keys'), ['k-project'], 'nothing listed');
+  // Cross-group drop uses moveHostToGroup, which goes through the 3.15 space guard window.
+  await act(async () => { actions.moveHostToGroup('h-root', 'Freedom'); });
   await flush();
   assert.equal(getPendingProjectSpaceDialog()?.model.kind, 'move', 'the 3.15 window');
   assert.match(dialogText(), /The host becomes visible to the members of «Freedom».*«h-root»/);
@@ -901,10 +927,77 @@ test('live4-1: a root host (no group) dropped next to a Freedom host shows the 3
   await answerDialog('cancel');
   assert.equal(hostUpdates.length, 0, 'cancel: nothing moved');
   assert.deepEqual(listed('keys'), ['k-project'], 'cancel: nothing listed');
-  await act(async () => { vaultHostTreeActionsStore.getActions()!.reorderHost('h-root', 'h-project', 'after'); });
+  await act(async () => { vaultHostTreeActionsStore.getActions()!.moveHostToGroup('h-root', 'Freedom'); });
   await flush();
   await answerDialog('confirm');
   const moved = hostUpdates.at(-1)?.find((item) => item.id === 'h-root');
   assert.equal(moved?.group, 'Freedom');
   assert.equal(moved?.identityFileId, keyCopy(), 'the project host uses the project copy of my key');
+});
+
+test('group editor cross-space move with manual RDP password draft: cancel creates zero orphaned identities; confirm creates and lists identity in target project', async () => {
+  const state = labState({ config: { path: 'Lab', rdpConfig: { enabled: true } } as GroupConfig });
+  const { commits } = await mountVault(state);
+  const initialIdentityIds = vault.identities.map((item) => item.id);
+
+  // Open GroupDetailsPanel for personal group Lab
+  const edit = window.document.querySelector<HTMLElement>('[data-vault-group-edit-button="Lab"]');
+  assert.ok(edit, 'edit button for Lab');
+  await act(async () => { edit.click(); });
+  const parentInput = await waitForSelector<HTMLInputElement>('input[placeholder="Parent Group"]');
+  assert.ok(parentInput, 'parent group picker');
+
+  // Reparent Lab under Freedom (cross-space move: personal -> team)
+  await act(async () => {
+    parentInput.focus();
+    const setValue = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!;
+    setValue.call(parentInput, 'Freedom');
+    parentInput.dispatchEvent(new window.Event('input', { bubbles: true }));
+  });
+  await flush();
+  const option = [...window.document.querySelectorAll<HTMLElement>('[role="listbox"] [role="option"], [role="listbox"] button')]
+    .find((item) => (item.textContent ?? '').trim() === 'Freedom');
+  assert.ok(option, 'Freedom option');
+  await act(async () => { option.click(); });
+  await flush();
+
+  // Enter manual RDP username & password draft
+  const panel = window.document.querySelector('[data-section="group-details-panel"]')!;
+  const rdpUserInput = [...panel.querySelectorAll<HTMLInputElement>('input')].find(
+    (input) => /DOMAIN|username/i.test(input.placeholder),
+  );
+  const rdpPasswordInput = panel.querySelector<HTMLInputElement>('input[type="password"]');
+  assert.ok(rdpUserInput && rdpPasswordInput, 'RDP username and password inputs');
+  await act(async () => {
+    const setValue = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!;
+    setValue.call(rdpUserInput, 'winadmin');
+    rdpUserInput.dispatchEvent(new window.Event('input', { bubbles: true }));
+    setValue.call(rdpPasswordInput, 'rdp-draft-secret');
+    rdpPasswordInput.dispatchEvent(new window.Event('input', { bubbles: true }));
+  });
+  await flush();
+
+  // Save -> triggers 3.15 move dialog; before answering, NO identity is created or listed!
+  await clickGroupSave();
+  assert.equal(getPendingProjectSpaceDialog()?.model.kind, 'move');
+  assert.deepEqual(vault.identities.map((item) => item.id), initialIdentityIds, 'no identity created while move dialog is open');
+  assert.deepEqual(listed('identities'), ['i-project'], 'nothing listed while move dialog is open');
+
+  // Cancel -> zero orphaned personal identities, zero commits!
+  await answerDialog('cancel');
+  assert.equal(commits.length, 0, 'cancel commits nothing');
+  assert.deepEqual(vault.identities.map((item) => item.id), initialIdentityIds, 'cancel leaves zero orphaned personal identities');
+  assert.deepEqual(listed('identities'), ['i-project'], 'cancel lists nothing');
+
+  // Save again and Confirm -> creates the identity post-confirmation, lists it in Freedom, and commits Freedom/Lab!
+  await clickGroupSave();
+  assert.equal(getPendingProjectSpaceDialog()?.model.kind, 'move');
+  await answerDialog('confirm');
+  const after = commits.at(-1);
+  const movedConfig = after?.configs.find((cfg) => cfg.path === 'Freedom/Lab');
+  const createdId = movedConfig?.rdpConfig?.identityId;
+  assert.ok(createdId, 'moved Freedom/Lab references the created RDP identity');
+  assert.ok(vault.identities.some((item) => item.id === createdId && item.password === 'rdp-draft-secret'), 'created identity exists in vault');
+  assert.ok(listed('identities').includes(createdId), 'created identity is listed in Freedom');
+  assert.equal(vault.identities.length, initialIdentityIds.length + 1, 'exactly one identity created (no personal orphan/duplicate)');
 });

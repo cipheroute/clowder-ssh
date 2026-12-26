@@ -51,6 +51,9 @@ jobs:
       - name: Build plugin runtime packages
         run: npm run build:plugin-runtime-deps
 
+      - name: Build sandboxed preload bundle
+        run: npm run build:preload
+
       - name: ESLint (Clowder files)
         run: >-
           npx eslint --max-warnings=0
@@ -111,6 +114,8 @@ jobs:
           electron/linuxPasswordStore.test.cjs
           electron/mainWindowReuse.test.cjs
           electron/tilingWm.test.cjs
+          electron/preload/api.clowderProjectVaults.test.cjs
+          electron/preload/api.clowderServer.test.cjs
           electron/preload/api.v2Bridges.test.cjs
           electron/bridges/autoUpdateBridge.test.cjs
           electron/bridges/clowderCloudProbe.test.cjs

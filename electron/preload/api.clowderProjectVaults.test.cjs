@@ -111,6 +111,7 @@ test("preload: personal and team IPC arguments unchanged, p… passes its id", a
 
 test("preload: passwordAvailable:project reaches only that project's subscribers, without payload", () => {
   const { ipcRenderer, api } = createApi();
+  const listenersBefore = totalListeners(ipcRenderer);
   const calls = { personal: [], team: [], a: [], b: [] };
   const offPersonal = api.onCloudSyncSessionPasswordAvailable((...args) => calls.personal.push(args));
   const offTeam = api.onCloudSyncSessionPasswordAvailable((...args) => calls.team.push(args), "team");
@@ -140,5 +141,5 @@ test("preload: passwordAvailable:project reaches only that project's subscribers
   offB();
   offTeam();
   offPersonal();
-  assert.equal(totalListeners(ipcRenderer), 0);
+  assert.equal(totalListeners(ipcRenderer), listenersBefore);
 });

@@ -4,6 +4,9 @@ import type { CloudProvider, ConflictResolution, SyncPayload, SyncResult, WebDAV
 import type { ShrinkFinding } from '../../domain/syncGuards';
 import { stripSyncPayloadEncryptedCredentials } from '../../domain/credentials';
 import type { useCloudSync } from '../../application/state/useCloudSync';
+import type { AiSessionSyncBaseline } from '../../application/syncPayload';
+// Fork (Clowder team sync): a cloud-wins download replaces the whole vault, the
+// team group included: void the team agreement first (fix8, V7-A2).
 import { withTeamSyncRestoreGuard } from '../../application/state/teamSyncRestore';
 import { cn } from '../../lib/utils';
 import { Button } from '../ui/button';
@@ -132,10 +135,11 @@ interface CloudSyncDialogsProps {
   showClearLocalDialog: boolean;
   setShowClearLocalDialog: BooleanSetter;
   onBuildPayload: () => SyncPayload | Promise<SyncPayload>;
-  onApplyPayload: (payload: SyncPayload) => void | Promise<void>;
+  onApplyPayload: (payload: SyncPayload, aiSessionBaseline?: AiSessionSyncBaseline) => void | Promise<void>;
   onApplyConvergentPayload: (
     payload: SyncPayload,
     commitReplica: () => Promise<void>,
+    aiSessionBaseline?: AiSessionSyncBaseline,
   ) => Promise<void>;
   onClearLocalData?: () => void;
   ensureSyncablePayload: (payload: SyncPayload) => boolean;
@@ -143,17 +147,16 @@ interface CloudSyncDialogsProps {
   setShowForcePushConfirm: BooleanSetter;
   blockedFinding: Extract<ShrinkFinding, { suspicious: true }> | null;
   setBlockedFinding: Dispatch<SetStateAction<Extract<ShrinkFinding, { suspicious: true }> | null>>;
-  // Fork (Clowder team sync): optional copy for the master-key dialogs of
-  // another sync vault, and that vault's own steps around a key change: a
-  // sync before it (errors abort the change) and the re-encrypt upload after
-  // it (replaces the build + upload below). Personal passes none of these.
+  /** Fork (Clowder team sync): optional copy overrides for key/unlock dialogs. */
   copy?: {
     changeKeyTitle?: string;
     changeKeyDesc?: string;
     unlockTitle?: string;
     unlockDesc?: string;
   };
+  /** Fork (Clowder team sync): pre-flight check before rotating the master key. */
   prepareKeyChange?: () => Promise<void>;
+  /** Fork (Clowder team sync): custom re-upload after key rotation (replaces personal syncNow). */
   reencryptAfterKeyChange?: () => Promise<void>;
 }
 
@@ -751,8 +754,10 @@ export const CloudSyncDialogs: React.FC<CloudSyncDialogsProps> = ({
                                         await reencryptAfterKeyChange();
                                     }
                                     if (payloadForReencrypt) {
+                                        const aiSessionBaseline = payloadForReencrypt.aiSessions ?? [];
                                         await sync.syncNow(payloadForReencrypt, {
-                                            applyConvergentPayload: onApplyConvergentPayload,
+                                            applyConvergentPayload: (result, commitReplica) =>
+                                                onApplyConvergentPayload(result, commitReplica, aiSessionBaseline),
                                         });
                                     }
 
@@ -915,7 +920,8 @@ export const CloudSyncDialogs: React.FC<CloudSyncDialogsProps> = ({
                                     try {
                                         const results = await sync.syncNow(localPayload, {
                                             overrideShrink: true,
-                                            applyConvergentPayload: onApplyConvergentPayload,
+                                            applyConvergentPayload: (result, commitReplica) =>
+                                                onApplyConvergentPayload(result, commitReplica, localPayload.aiSessions ?? []),
                                         });
 
                                         // Apply any merged payload BEFORE clearing the banner. If a merge happened
@@ -927,7 +933,7 @@ export const CloudSyncDialogs: React.FC<CloudSyncDialogsProps> = ({
                                                 const portableMerged = stripSyncPayloadEncryptedCredentials(result.mergedPayload);
                                                 // Fork (Clowder team sync): a cloud-wins download replaces the whole
                                                 // vault, the team group included: void the team agreement first (fix8, V7-A2).
-                                                const applyMerged = () => Promise.resolve(onApplyPayload(portableMerged));
+                                                const applyMerged = () => Promise.resolve(onApplyPayload(portableMerged, localPayload.aiSessions ?? []));
                                                 await (result.action === 'download' ? withTeamSyncRestoreGuard(applyMerged) : applyMerged());
                                                 if (result.remoteFile) {
                                                     await sync.commitRemoteInspection(result.provider, result.remoteFile, portableMerged, {

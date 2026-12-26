@@ -4,32 +4,69 @@
  */
 
 const net = require("node:net");
-require("./boringSslDhCompat.cjs").installBoringSslDhCompat();
-const { Client: SSHClient } = require("ssh2");
-const { NetcattyAgent } = require("./netcattyAgent.cjs");
+const { createSocks5RequestParser } = require("./socks5Request.cjs");
 const keyboardInteractiveHandler = require("./keyboardInteractiveHandler.cjs");
-const { connectThroughChain, buildAlgorithms } = require("./sshBridge.cjs");
-const { resolveSshConnectionTimeouts } = require("./sshBridge/startSession.cjs");
+const { remoteSoftwareRequiresSingleChannel } = require("../../domain/singleChannelSshBanner.shared.cjs");
 const hostKeyVerifier = require("./hostKeyVerifier.cjs");
-const { createProxySocket, runWhenProxyConnectionReady } = require("./proxyUtils.cjs");
 const {
   openBoundedForwardInCallback,
   openBoundedForwardOutCallback,
 } = require("./boundedSshChannelOpen.cjs");
-const { 
-  buildAuthHandler, 
-  createKeyboardInteractiveHandler, 
-  applyAuthToConnOpts,
-  shouldSkipKiPasswordAutoFill,
-  findAllDefaultPrivateKeys: findAllDefaultPrivateKeysFromHelper,
-  preparePrivateKeyForAuth,
-  loadFirstIdentityFileForAuth,
-  getAvailableAgentSocket,
-  prepareSystemSshAgentForAuth,
-  isPassphraseCancelledError,
-  isTooManyAuthFailuresError,
-  formatTooManyAuthFailuresError,
-} = require("./sshAuthHelper.cjs");
+
+let _ssh2ClientCtor = null;
+function getSshClientCtor() {
+  if (!_ssh2ClientCtor) {
+    require("./boringSslDhCompat.cjs").installBoringSslDhCompat();
+    ({ Client: _ssh2ClientCtor } = require("ssh2"));
+  }
+  return _ssh2ClientCtor;
+}
+if (!process.versions?.electron) {
+  getSshClientCtor();
+}
+let _netcattyAgentCtor = null;
+function getNetcattyAgentCtor() {
+  if (!_netcattyAgentCtor) ({ NetcattyAgent: _netcattyAgentCtor } = require("./netcattyAgent.cjs"));
+  return _netcattyAgentCtor;
+}
+let _sshBridgeMod = null;
+function getSshBridge() {
+  if (!_sshBridgeMod) _sshBridgeMod = require("./sshBridge.cjs");
+  return _sshBridgeMod;
+}
+let _startSessionMod = null;
+function getStartSessionMod() {
+  if (!_startSessionMod) _startSessionMod = require("./sshBridge/startSession.cjs");
+  return _startSessionMod;
+}
+let _proxyUtilsMod = null;
+function getProxyUtils() {
+  if (!_proxyUtilsMod) _proxyUtilsMod = require("./proxyUtils.cjs");
+  return _proxyUtilsMod;
+}
+let _sshAuthHelperMod = null;
+function getSshAuthHelper() {
+  if (!_sshAuthHelperMod) _sshAuthHelperMod = require("./sshAuthHelper.cjs");
+  return _sshAuthHelperMod;
+}
+
+const connectThroughChain = (...args) => getSshBridge().connectThroughChain(...args);
+const buildAlgorithms = (...args) => getSshBridge().buildAlgorithms(...args);
+const resolveSshConnectionTimeouts = (...args) => getStartSessionMod().resolveSshConnectionTimeouts(...args);
+const createProxySocket = (...args) => getProxyUtils().createProxySocket(...args);
+const runWhenProxyConnectionReady = (...args) => getProxyUtils().runWhenProxyConnectionReady(...args);
+const buildAuthHandler = (...args) => getSshAuthHelper().buildAuthHandler(...args);
+const createKeyboardInteractiveHandler = (...args) => getSshAuthHelper().createKeyboardInteractiveHandler(...args);
+const applyAuthToConnOpts = (...args) => getSshAuthHelper().applyAuthToConnOpts(...args);
+const shouldSkipKiPasswordAutoFill = (...args) => getSshAuthHelper().shouldSkipKiPasswordAutoFill(...args);
+const findAllDefaultPrivateKeysFromHelper = (...args) => getSshAuthHelper().findAllDefaultPrivateKeys(...args);
+const preparePrivateKeyForAuth = (...args) => getSshAuthHelper().preparePrivateKeyForAuth(...args);
+const loadFirstIdentityFileForAuth = (...args) => getSshAuthHelper().loadFirstIdentityFileForAuth(...args);
+const getAvailableAgentSocket = (...args) => getSshAuthHelper().getAvailableAgentSocket(...args);
+const prepareSystemSshAgentForAuth = (...args) => getSshAuthHelper().prepareSystemSshAgentForAuth(...args);
+const isPassphraseCancelledError = (...args) => getSshAuthHelper().isPassphraseCancelledError(...args);
+const isTooManyAuthFailuresError = (...args) => getSshAuthHelper().isTooManyAuthFailuresError(...args);
+const formatTooManyAuthFailuresError = (...args) => getSshAuthHelper().formatTooManyAuthFailuresError(...args);
 const {
   getCachedAuthMethod,
   setCachedAuthMethod,
@@ -52,6 +89,12 @@ const {
 
 // Active port forwarding tunnels
 const portForwardingTunnels = new Map();
+const tunnelStatusListeners = new Set();
+
+function onTunnelStatus(listener) {
+  tunnelStatusListeners.add(listener);
+  return () => tunnelStatusListeners.delete(listener);
+}
 
 // Process-scoped authority metadata for renderer projections (#2288).
 // Epoch changes whenever this module (main or terminal worker) boots.
@@ -609,7 +652,7 @@ function bindPortForwardChannels({
         openBoundedForwardOutCallback(
           conn,
           bindAddress,
-          localPort,
+          server.address()?.port ?? localPort,
           remoteHost,
           remotePort,
           (err, stream) => {
@@ -633,7 +676,8 @@ function bindPortForwardChannels({
       });
 
       server.listen(localPort, bindAddress, () => {
-        console.log(`[PortForward] Local forwarding active: ${bindAddress}:${localPort} -> ${remoteHost}:${remotePort}`);
+        const assignedPort = server.address()?.port ?? localPort;
+        console.log(`[PortForward] Local forwarding active: ${bindAddress}:${assignedPort} -> ${remoteHost}:${remotePort}`);
         try {
           // User may have cancelled while listen was pending (shared transport
           // path). Do not resurrect a stopped tunnel or leave the port open.
@@ -645,6 +689,7 @@ function bindPortForwardChannels({
             return;
           }
           tunnelState.type = "local";
+          tunnelState.localPort = assignedPort;
           tunnelState.conn = conn;
           tunnelState.server = server;
           tunnelState.chainConnections = chainConnections;
@@ -658,7 +703,7 @@ function bindPortForwardChannels({
           portForwardingTunnels.set(tunnelId, tunnelState);
           sendStatus?.("active");
           settled = true;
-          resolve({ tunnelId, success: true });
+          resolve({ tunnelId, success: true, localPort: assignedPort });
         } catch (regErr) {
           try { server.close(); } catch { /* ignore */ }
           fail(regErr);
@@ -797,44 +842,25 @@ function bindPortForwardChannels({
     if (type === "dynamic") {
       const server = net.createServer((socket) => {
         const pipeEntry = trackTunnelPipe(tunnelState, socket);
-        socket.once("data", (data) => {
-          if (data[0] !== 0x05) {
-            destroyTunnelPipeEntry(tunnelState, pipeEntry, { abortOpen: false });
+        let greetingSent = false;
+        let onHandshakeData = null;
+        const detachHandshakeListener = () => {
+          if (!onHandshakeData) return;
+          socket.removeListener("data", onHandshakeData);
+          onHandshakeData = null;
+        };
+        const parser = createSocks5RequestParser({
+          onFailure: (code) => {
+            detachHandshakeListener();
+            if (!greetingSent && code === 0xff) socket.write(Buffer.from([0x05, 0xff]));
+            else if (greetingSent) socket.write(Buffer.from([0x05, code, 0, 1, 0, 0, 0, 0, 0, 0]));
             socket.end();
-            return;
-          }
-          socket.write(Buffer.from([0x05, 0x00]));
-          socket.once("data", (request) => {
-            if (request[0] !== 0x05 || request[1] !== 0x01) {
-              socket.write(Buffer.from([0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
-              socket.end();
-              destroyTunnelPipeEntry(tunnelState, pipeEntry, { abortOpen: false });
-              return;
-            }
-
-            let targetHost;
-            let targetPort;
-            const addressType = request[3];
-
-            if (addressType === 0x01) {
-              targetHost = `${request[4]}.${request[5]}.${request[6]}.${request[7]}`;
-              targetPort = request.readUInt16BE(8);
-            } else if (addressType === 0x03) {
-              const domainLength = request[4];
-              targetHost = request.slice(5, 5 + domainLength).toString();
-              targetPort = request.readUInt16BE(5 + domainLength);
-            } else if (addressType === 0x04) {
-              socket.write(Buffer.from([0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
-              socket.end();
-              destroyTunnelPipeEntry(tunnelState, pipeEntry, { abortOpen: false });
-              return;
-            } else {
-              socket.write(Buffer.from([0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
-              socket.end();
-              destroyTunnelPipeEntry(tunnelState, pipeEntry, { abortOpen: false });
-              return;
-            }
-
+            destroyTunnelPipeEntry(tunnelState, pipeEntry, { abortOpen: false });
+          },
+          onConnect: (targetHost, targetPort, remaining) => {
+            detachHandshakeListener();
+            socket.pause();
+            socket.setTimeout(0);
             pipeEntry.openStarted = true;
             openBoundedForwardOutCallback(
               conn,
@@ -857,14 +883,24 @@ function bindPortForwardChannels({
                 reply[3] = 0x01;
                 reply.writeUInt16BE(0, 8);
                 socket.write(reply);
+                if (remaining.length) stream.write(remaining);
                 socket.pipe(stream).pipe(socket);
+                socket.resume();
                 socket.on("error", () => stream.end());
                 stream.on("error", () => socket.end());
               },
               { signal: pipeEntry?.openAbortController?.signal },
             );
-          });
+          },
         });
+        parser.onGreeting = () => {
+          greetingSent = true;
+          socket.write(Buffer.from([0x05, 0x00]));
+        };
+        onHandshakeData = (data) => parser.push(data);
+        socket.setTimeout(15_000, () => socket.destroy());
+        socket.on("data", onHandshakeData);
+        socket.on("error", () => destroyTunnelPipeEntry(tunnelState, pipeEntry, { abortOpen: false }));
       });
 
       server.on("error", (err) => {
@@ -873,7 +909,8 @@ function bindPortForwardChannels({
       });
 
       server.listen(localPort, bindAddress, () => {
-        console.log(`[PortForward] Dynamic SOCKS5 proxy active on ${bindAddress}:${localPort}`);
+        const assignedPort = server.address()?.port;
+        console.log(`[PortForward] Dynamic SOCKS5 proxy active on ${bindAddress}:${assignedPort}`);
         try {
           if (isTunnelCancelled(tunnelState)) {
             try { server.close(); } catch { /* ignore */ }
@@ -896,7 +933,7 @@ function bindPortForwardChannels({
           portForwardingTunnels.set(tunnelId, tunnelState);
           sendStatus?.("active");
           settled = true;
-          resolve({ tunnelId, success: true });
+          resolve({ tunnelId, success: true, localPort: assignedPort });
         } catch (regErr) {
           try { server.close(); } catch { /* ignore */ }
           fail(regErr);
@@ -928,6 +965,11 @@ function publishTunnelStatus(tunnelId, tunnel, status, error = null) {
   if (!tunnel) return;
   tunnel.status = status;
   tunnel.error = error || undefined;
+  for (const listener of tunnelStatusListeners) {
+    try { listener({ tunnelId, status, error }); } catch (listenerError) {
+      console.warn("[PortForward] Tunnel status listener failed:", listenerError);
+    }
+  }
   tunnel.updatedAt = Date.now();
   const runtimeEvent = publishRuntimeUpsert(tunnelId, tunnel);
   const subscribers = tunnel.subscribers instanceof Map
@@ -1136,7 +1178,7 @@ const { safeSend } = require("./ipcUtils.cjs");
 /**
  * Start a port forwarding tunnel
  */
-async function startPortForward(event, payload) {
+async function startPortForward(event, payload, { bindChannels = bindPortForwardChannels } = {}) {
   const {
     ruleId,
     tunnelId,
@@ -1153,6 +1195,7 @@ async function startPortForward(event, payload) {
     authPolicyVersion,
     requiresMfa,
     password,
+    totp,
     privateKey,
     publicKey,
     certificate,
@@ -1178,6 +1221,9 @@ async function startPortForward(event, payload) {
     sshAuthReadyTimeoutMs,
     reuseTransport = true,
   } = payload;
+  // One-channel bastions drop the terminal if a forward opens another
+  // channel on that same TCP connection. Dial a private SSH session instead.
+  const allowTransportReuse = reuseTransport !== false && payload.singleChannelSsh !== true;
 
   // The rule is the durable identity; tunnelId is only one renderer's
   // attempt. Reuse an in-flight/live tunnel so two windows cannot create
@@ -1255,12 +1301,12 @@ async function startPortForward(event, payload) {
   // Atomically join a compatible physical dial when no authenticated
   // transport exists yet. Explicitly dedicated forwards remain isolated and
   // are not published into the shared pool.
-  let pendingDialCoordination = null;
-  let existingTransport = reuseTransport !== false
+  let pendingDialCoordination = payload._pendingDialCoordination || null;
+  let existingTransport = !pendingDialCoordination && allowTransportReuse
     ? findTransportByEndpoint(reuseEndpoint)
     : null;
   try {
-    if (!existingTransport && reuseTransport !== false && typeof beginTransportDial === "function") {
+    if (!existingTransport && !pendingDialCoordination && allowTransportReuse && typeof beginTransportDial === "function") {
       const coordination = beginTransportDial(reuseEndpoint, { kind: "channel" });
       if (coordination.role === "reuse") {
         existingTransport = coordination.transport;
@@ -1283,10 +1329,6 @@ async function startPortForward(event, payload) {
     sendStatus('error', error?.message || String(error));
     throw error;
   }
-  if (isTunnelCancelled(tunnelState)) {
-    portForwardingTunnels.delete(tunnelId);
-    return { tunnelId, success: false, cancelled: true };
-  }
   const abandonPendingDial = (reason) => {
     if (!pendingDialCoordination) return;
     failTransportDial(
@@ -1294,6 +1336,11 @@ async function startPortForward(event, payload) {
       reason instanceof Error ? reason : new Error(String(reason || "Port forward connection cancelled")),
     );
   };
+  if (isTunnelCancelled(tunnelState)) {
+    portForwardingTunnels.delete(tunnelId);
+    abandonPendingDial("Port forward connection cancelled");
+    return { tunnelId, success: false, cancelled: true };
+  }
 
   // Prefer an already-authenticated transport (live terminal or idle park).
   if (existingTransport?.conn) {
@@ -1314,7 +1361,7 @@ async function startPortForward(event, payload) {
       attachSharedTransportLifecycle(tunnelId, tunnelState, existingTransport.conn, sendStatus);
       let sharedResult;
       try {
-        sharedResult = await bindPortForwardChannels({
+        sharedResult = await bindChannels({
           type,
           conn: existingTransport.conn,
           tunnelId,
@@ -1370,6 +1417,7 @@ async function startPortForward(event, payload) {
     }
   }
 
+  const SSHClient = getSshClientCtor();
   const conn = new SSHClient();
   tunnelState.conn = conn;
   tunnelState.chainConnections = chainConnections;
@@ -1413,13 +1461,19 @@ async function startPortForward(event, payload) {
   let defaultKeys = [];
   let portForwardAuthPhase = { hadPartialSuccess: false, passwordAlreadySucceeded: false };
   let authBanner = "";
+  /** @type {(() => void)|null} */
+  let releasePreparedFidoAgent = null;
   try {
     const fallbackAgentSocket = useSshAgent === false
       ? null
       : useSshAgent === true
         ? undefined
         : await getAvailableAgentSocket(identityAgent, { hostname, port, username });
-    const systemAuthAgent = hasCertificate ? null : await prepareSystemSshAgentForAuth({
+    const {
+      enhanceAuthOptionsForFido,
+      looksLikeSkOpenSshMaterial,
+    } = require("./sshAuthHelper.cjs");
+    const prep = await enhanceAuthOptionsForFido({
       useSshAgent,
       agentPublicKeys,
       identityAgent,
@@ -1427,10 +1481,24 @@ async function startPortForward(event, payload) {
       identitiesOnly,
       addKeysToAgent,
       useKeychain,
+      privateKey,
+      certificate,
       hostname,
       port,
       username,
-    }, "[PortForward]");
+    }, sender);
+    const isFido = prep.useFidoAgent === true;
+    const systemAuthAgent = (hasCertificate && !isFido) ? null : await prepareSystemSshAgentForAuth(
+      prep,
+      "[PortForward]",
+    );
+    // Attach immediately so cancelTunnel ending `conn` during/after prepare
+    // still drops the owned FIDO agent + askpass lease. Also keep a direct
+    // handle for cancel-before-connect returns (close may have fired before
+    // this listener existed).
+    releasePreparedFidoAgent = systemAuthAgent
+      ? require("./attachFidoAgentRelease.cjs").attachFidoAgentRelease(conn, systemAuthAgent)
+      : null;
     const identityFile = !privateKey && !systemAuthAgent
       ? await loadFirstIdentityFileForAuth({
         sender,
@@ -1444,7 +1512,9 @@ async function startPortForward(event, payload) {
         },
       })
       : null;
-    const inlineKey = privateKey && !systemAuthAgent
+    const inlineKey = privateKey
+      && !systemAuthAgent
+      && !looksLikeSkOpenSshMaterial(privateKey)
       ? await preparePrivateKeyForAuth({
         sender,
         privateKey,
@@ -1460,6 +1530,7 @@ async function startPortForward(event, payload) {
     const effectivePassphrase = inlineKey?.passphrase || identityFile?.passphrase;
 
     if (isTunnelCancelled(tunnelState)) {
+      try { releasePreparedFidoAgent?.(); } catch { /* ignore */ }
       portForwardingTunnels.delete(tunnelId);
       abandonPendingDial("Port forward connection cancelled");
       return { tunnelId, success: false, cancelled: true };
@@ -1468,7 +1539,8 @@ async function startPortForward(event, payload) {
     if (systemAuthAgent) {
       connectOpts.agent = systemAuthAgent;
     }
-    if (hasCertificate) {
+    if (hasCertificate && !isFido) {
+      const NetcattyAgent = getNetcattyAgentCtor();
       connectOpts.agent = new NetcattyAgent({
         mode: "certificate",
         webContents: sender,
@@ -1479,7 +1551,7 @@ async function startPortForward(event, payload) {
           passphrase: effectivePassphrase,
         },
       });
-    } else if (effectivePrivateKey) {
+    } else if (effectivePrivateKey && !isFido) {
       connectOpts.privateKey = effectivePrivateKey;
       if (effectivePassphrase) {
         connectOpts.passphrase = effectivePassphrase;
@@ -1497,6 +1569,7 @@ async function startPortForward(event, payload) {
       ? []
       : discoveredDefaultKeys;
     if (isTunnelCancelled(tunnelState)) {
+      try { releasePreparedFidoAgent?.(); } catch { /* ignore */ }
       portForwardingTunnels.delete(tunnelId);
       abandonPendingDial("Port forward connection cancelled");
       return { tunnelId, success: false, cancelled: true };
@@ -1526,6 +1599,7 @@ async function startPortForward(event, payload) {
     applyAuthToConnOpts(connectOpts, authConfig);
     portForwardAuthPhase = authConfig.authPhase || portForwardAuthPhase;
     if (isTunnelCancelled(tunnelState)) {
+      try { releasePreparedFidoAgent?.(); } catch { /* ignore */ }
       portForwardingTunnels.delete(tunnelId);
       abandonPendingDial("Port forward connection cancelled");
       return { tunnelId, success: false, cancelled: true };
@@ -1572,6 +1646,7 @@ async function startPortForward(event, payload) {
       chainConnections = chainResult.connections;
       tunnelState.chainConnections = chainConnections;
       if (isTunnelCancelled(tunnelState)) {
+        try { releasePreparedFidoAgent?.(); } catch { /* ignore */ }
         cleanupChainConnections(chainConnections);
         if (!tunnelState.cleanupFailed) {
           portForwardingTunnels.delete(tunnelId);
@@ -1590,6 +1665,7 @@ async function startPortForward(event, payload) {
         },
       });
       if (isTunnelCancelled(tunnelState)) {
+        try { releasePreparedFidoAgent?.(); } catch { /* ignore */ }
         try { connectionSocket?.end?.(); } catch { /* ignore */ }
         try { connectionSocket?.destroy?.(); } catch { /* ignore */ }
         if (!tunnelState.cleanupFailed) {
@@ -1605,6 +1681,7 @@ async function startPortForward(event, payload) {
     }
   } catch (err) {
     if (isTunnelCancelled(tunnelState)) {
+      try { releasePreparedFidoAgent?.(); } catch { /* ignore */ }
       if (!tunnelState.cleanupFailed) {
         portForwardingTunnels.delete(tunnelId);
       }
@@ -1617,10 +1694,12 @@ async function startPortForward(event, payload) {
       } catch {
         /* best-effort cancel on passphrase cancel */
       }
+      try { releasePreparedFidoAgent?.(); } catch { /* ignore */ }
       abandonPendingDial(err);
       return { tunnelId, success: false, cancelled: true };
     }
     tunnelState.cancelled = true;
+    try { releasePreparedFidoAgent?.(); } catch { /* ignore */ }
     if (tunnelState.pendingConn) {
       try { tunnelState.pendingConn.end(); } catch { /* ignore */ }
     }
@@ -1646,6 +1725,7 @@ async function startPortForward(event, payload) {
     hostId,
     hostname,
     password,
+    totp,
     logPrefix: "[PortForward]",
     scope: "external",
     getAuthBanner: () => authBanner,
@@ -1656,6 +1736,7 @@ async function startPortForward(event, payload) {
     // Track whether the Promise has been settled so conn.on('close')
     // can reject if the tunnel was killed during SSH handshake.
     let settled = false;
+    let retryingAuth = false;
     let authReadyTimer = null;
     const clearAuthReadyTimer = () => {
       if (!authReadyTimer) return;
@@ -1690,8 +1771,9 @@ async function startPortForward(event, payload) {
         setCachedAuthMethod(connectOpts.username, hostname, port, succeededAuth);
       }
       console.log(`[PortForward] SSH connection ready for tunnel ${tunnelId}`);
+      const peerSingleChannelSsh = remoteSoftwareRequiresSingleChannel(conn._remoteVer);
 
-      bindPortForwardChannels({
+      Promise.resolve().then(() => bindChannels({
         type,
         conn,
         tunnelId,
@@ -1704,12 +1786,22 @@ async function startPortForward(event, payload) {
         chainConnections,
         sendStatus,
         releaseOnError: false,
-        endpoint: reuseEndpoint,
-        registerTransport: reuseTransport !== false,
+        endpoint: peerSingleChannelSsh
+          ? { ...reuseEndpoint, singleChannelSsh: true }
+          : reuseEndpoint,
+        registerTransport: allowTransportReuse && !peerSingleChannelSsh,
         dialCoordination: pendingDialCoordination,
-      }).then((result) => {
-        if (!result?.success && pendingDialCoordination) {
-          failTransportDial(pendingDialCoordination, new Error("Port forward cancelled before activation"));
+      })).then((result) => {
+        if (pendingDialCoordination) {
+          // No-op when bindChannels already settled the leader via completeTransportDial().
+          // Guarantees custom bindChannels hooks or single-channel peers never leave an
+          // unsettled leader record in sshConnectionPool for later dials to hang on.
+          const reason = !result?.success
+            ? new Error("Port forward cancelled before activation")
+            : peerSingleChannelSsh
+              ? new Error("SSH server does not support shared transport reuse")
+              : new Error("Port forward did not publish a reusable SSH transport");
+          failTransportDial(pendingDialCoordination, reason);
         }
         settled = true;
         resolve(result);
@@ -1734,12 +1826,16 @@ async function startPortForward(event, payload) {
         && (password || connectOpts.privateKey || certificate || connectOpts.agent)
       ) {
         console.log(`[PortForward] Too many authentication failures for tunnel ${tunnelId}; retrying once with explicit method only...`);
+        retryingAuth = true;
+        try { releasePreparedFidoAgent?.(); } catch { /* ignore */ }
         cleanupChainConnections(chainConnections);
+        portForwardingTunnels.delete(tunnelId);
         settled = true;
         resolve(startPortForward(event, {
           ...payload,
           _retriedTooManyAuthFailures: true,
           _explicitAuthOnly: true,
+          _pendingDialCoordination: pendingDialCoordination,
         }));
         return;
       }
@@ -1753,6 +1849,7 @@ async function startPortForward(event, payload) {
 
     conn.once('close', () => {
       clearAuthReadyTimer();
+      if (retryingAuth) return;
       keyboardInteractiveHandler.cancelRequestsForSession(tunnelId, "connection-ended");
       console.log(`[PortForward] SSH connection closed for tunnel ${tunnelId}`);
       const tunnel = portForwardingTunnels.get(tunnelId) || tunnelState;
@@ -1799,35 +1896,25 @@ async function startPortForward(event, payload) {
       clearAuthReadyTimer();
       if (settled) return;
       const err = new Error(`Connection timeout to ${hostname}`);
-      const errMsg = String(err?.message || "").toLowerCase();
-      if (isTooManyAuthFailuresError(err) || errMsg.includes("authentication")) {
-        clearCachedAuthMethod(connectOpts.username, hostname, port);
-      }
-      if (
-        isTooManyAuthFailuresError(err)
-        && !payload._retriedTooManyAuthFailures
-        && (password || connectOpts.privateKey || certificate || connectOpts.agent)
-      ) {
-        console.log(`[PortForward] Too many authentication failures for tunnel ${tunnelId}; retrying once with explicit method only...`);
-        cleanupChainConnections(chainConnections);
-        settled = true;
-        resolve(startPortForward(event, {
-          ...payload,
-          _retriedTooManyAuthFailures: true,
-          _explicitAuthOnly: true,
-        }));
-        return;
-      }
-      const finalErr = isTooManyAuthFailuresError(err) ? formatTooManyAuthFailuresError(err) : err;
-      if (pendingDialCoordination) failTransportDial(pendingDialCoordination, finalErr);
-      sendStatus('error', finalErr.message);
+      if (pendingDialCoordination) failTransportDial(pendingDialCoordination, err);
+      sendStatus('error', err.message);
       cleanupChainConnections(chainConnections);
       settled = true;
-      reject(finalErr);
+      reject(err);
       conn.end();
     });
 
-    conn.connect(connectOpts);
+    try {
+      conn.connect(connectOpts);
+    } catch (connectErr) {
+      clearAuthReadyTimer();
+      if (pendingDialCoordination) failTransportDial(pendingDialCoordination, connectErr);
+      sendStatus('error', connectErr?.message || String(connectErr));
+      cleanupChainConnections(chainConnections);
+      portForwardingTunnels.delete(tunnelId);
+      settled = true;
+      reject(connectErr);
+    }
   });
 }
 
@@ -1999,7 +2086,20 @@ function registerHandlers(ipcMain, options = {}) {
     const trackedTunnelIds = new Set();
     const tunnelRuleIds = new Map();
 
+    const isWorkerRunning = () => (
+      typeof terminalWorkerManager.isRunning === "function"
+        ? terminalWorkerManager.isRunning()
+        : true
+    );
+
+    const emptyRuntimeSnapshot = () => ({
+      epoch: PROCESS_EPOCH,
+      revision: 0,
+      records: [],
+    });
+
     const unsubscribeDestroyedSender = (webContentsId) => {
+      if (!isWorkerRunning()) return;
       void terminalWorkerManager.request(
         "netcatty:portforward:unsubscribeSender",
         { webContentsId },
@@ -2011,11 +2111,11 @@ function registerHandlers(ipcMain, options = {}) {
       if (!tunnelId) return;
       trackedTunnelIds.delete(tunnelId);
       tunnelRuleIds.delete(tunnelId);
-      for (const [webContentsId, entry] of subscriptionsBySender) {
+      for (const entry of subscriptionsBySender.values()) {
         entry.tunnelIds.delete(tunnelId);
-        if (entry.tunnelIds.size > 0) continue;
-        entry.sender.removeListener?.("destroyed", entry.onDestroyed);
-        subscriptionsBySender.delete(webContentsId);
+        // Runtime subscriptions outlive individual tunnels. Keep their owner
+        // destruction hook until both subscription kinds have been released.
+        releaseEmptySenderLifecycle(entry.sender, entry);
       }
     };
 
@@ -2058,8 +2158,11 @@ function registerHandlers(ipcMain, options = {}) {
       if (ruleId) tunnelRuleIds.set(tunnelId, ruleId);
     };
 
-    const requestWorker = (channel, { track = false, cleanup = null } = {}) => {
+    const requestWorker = (channel, { track = false, cleanup = null, idleResult } = {}) => {
       ipcMain.handle(channel, async (event, payload) => {
+        if (idleResult !== undefined && !isWorkerRunning()) {
+          return typeof idleResult === "function" ? idleResult(payload) : idleResult;
+        }
         const pendingSenderEntry = track ? ensureSenderLifecycle(event?.sender) : null;
         try {
           const result = await terminalWorkerManager.request(channel, payload, {
@@ -2091,17 +2194,30 @@ function registerHandlers(ipcMain, options = {}) {
     };
 
     requestWorker("netcatty:portforward:start", { track: true });
-    requestWorker("netcatty:portforward:stop", { cleanup: "tunnel" });
-    requestWorker("netcatty:portforward:status");
-    requestWorker("netcatty:portforward:subscribe", { track: true });
-    requestWorker("netcatty:portforward:list");
-    requestWorker("netcatty:portforward:snapshot");
+    requestWorker("netcatty:portforward:stop", {
+      cleanup: "tunnel",
+      idleResult: (payload) => ({ tunnelId: payload?.tunnelId, success: false, error: "Tunnel not found" }),
+    });
+    requestWorker("netcatty:portforward:status", {
+      idleResult: (payload) => ({ tunnelId: payload?.tunnelId, status: "inactive" }),
+    });
+    requestWorker("netcatty:portforward:subscribe", {
+      track: true,
+      idleResult: (payload) => ({ tunnelId: payload?.tunnelId, status: "inactive" }),
+    });
+    requestWorker("netcatty:portforward:list", { idleResult: () => [] });
+    requestWorker("netcatty:portforward:snapshot", { idleResult: emptyRuntimeSnapshot });
     // Runtime subscriptions are process-scoped (no tunnelId). Keep the sender
     // lifecycle entry so a destroyed window still calls unsubscribeSender,
-    // which clears worker-side runtimeEventSubscribers.
+    // which clears worker-side runtimeEventSubscribers. Do not cold-start the
+    // terminal worker solely to observe an empty runtime; replay active
+    // subscribers once the worker actually boots.
     ipcMain.handle("netcatty:portforward:subscribeRuntime", async (event, payload) => {
       const entry = ensureSenderLifecycle(event?.sender);
       if (entry) entry.runtimeSubscribed = true;
+      if (!isWorkerRunning()) {
+        return emptyRuntimeSnapshot();
+      }
       try {
         return await terminalWorkerManager.request(
           "netcatty:portforward:subscribeRuntime",
@@ -2118,6 +2234,11 @@ function registerHandlers(ipcMain, options = {}) {
     });
     ipcMain.handle("netcatty:portforward:unsubscribeRuntime", async (event, payload) => {
       const entry = subscriptionsBySender.get(event?.sender?.id);
+      if (!isWorkerRunning()) {
+        if (entry) entry.runtimeSubscribed = false;
+        releaseEmptySenderLifecycle(event?.sender, entry);
+        return { success: true };
+      }
       try {
         return await terminalWorkerManager.request(
           "netcatty:portforward:unsubscribeRuntime",
@@ -2129,8 +2250,28 @@ function registerHandlers(ipcMain, options = {}) {
         releaseEmptySenderLifecycle(event?.sender, entry);
       }
     });
-    requestWorker("netcatty:portforward:stopAll", { cleanup: "all" });
-    requestWorker("netcatty:portforward:stopByRuleId", { cleanup: "rule" });
+    requestWorker("netcatty:portforward:stopAll", {
+      cleanup: "all",
+      idleResult: () => {
+        for (const tunnelId of [...trackedTunnelIds]) forgetTunnel(tunnelId);
+        return undefined;
+      },
+    });
+    requestWorker("netcatty:portforward:stopByRuleId", {
+      cleanup: "rule",
+      idleResult: () => ({ stopped: 0, failed: 0, errors: [] }),
+    });
+
+    terminalWorkerManager.onWorkerStarted?.(() => {
+      for (const entry of subscriptionsBySender.values()) {
+        if (!entry.runtimeSubscribed || entry.sender?.isDestroyed?.()) continue;
+        void terminalWorkerManager.request(
+          "netcatty:portforward:subscribeRuntime",
+          undefined,
+          { webContentsId: entry.sender.id },
+        ).catch(() => {});
+      }
+    });
 
     terminalWorkerManager.onWorkerRendererEvent?.((message) => {
       if (message?.channel === "netcatty:portforward:runtime") {
@@ -2179,6 +2320,7 @@ function registerHandlers(ipcMain, options = {}) {
 }
 
 module.exports = {
+  onTunnelStatus,
   registerHandlers,
   startPortForward,
   stopPortForward,

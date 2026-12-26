@@ -20,6 +20,7 @@ import { beginClowderLastRunFollow } from './clowderLastRunMark';
 import { checkGroupForProject } from './projectGroupChecks';
 import {
   checkProjectCloud,
+  clearProjectIdbBlobs,
   knownCloudOf,
   PROJECT_MEMBER_NAME_MAX,
   projectMemberNameKey,
@@ -91,6 +92,7 @@ export function createWindowProjectLifecycleEnvironment(): ProjectLifecycleEnvir
       forgetProjectCloudSyncHook(projectId);
       clearGitHubProjectMemoryState(projectId);
     },
+    clearProjectIdbBlobs: (projectId) => clearProjectIdbBlobs(projectId),
     writeConfig: (projectId, groupPath) => {
       if (projectId === FREEDOM_PROJECT_ID) {
         if (groupPath) setTeamSyncGroupPath(groupPath);

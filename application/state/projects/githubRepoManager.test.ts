@@ -272,6 +272,7 @@ class InMemoryGitHubCloud {
         status: 'authorized',
         account: { id: userId, login, name: login },
       }),
+      cancelDeviceAuth: async () => ({ ok: true, cancelled: true }),
       getAuthStatus: async () => ({
         ok: true,
         authenticated: true,

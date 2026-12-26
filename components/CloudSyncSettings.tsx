@@ -13,6 +13,7 @@ import {
     ShieldCheck,
 } from 'lucide-react';
 import { useCloudSync } from '../application/state/useCloudSync';
+import { collectAiSessionsForSync, type AiSessionSyncBaseline } from '../application/syncPayload';
 import {
     formatProtectiveBackupFailureMessage,
     withRestoreBarrier,
@@ -34,6 +35,7 @@ import {
 import {
     initializePreparedConvergentMigration,
     prepareConvergentSyncMigration,
+    resolvePreparedConvergentMigrationConflict,
     type PreparedConvergentMigration,
 } from '../application/convergentSyncMigration';
 import type { ShrinkFinding } from '../domain/syncGuards';
@@ -50,11 +52,12 @@ import { useCloudSyncConnectFlows } from './cloud-sync/useCloudSyncConnectFlows'
 interface SyncDashboardProps {
     onBuildPayload: () => SyncPayload | Promise<SyncPayload>;
     onBuildLocalPayload: () => SyncPayload;
-    onApplyMigrationPayload: (payload: SyncPayload) => void | Promise<void>;
-    onApplyPayload: (payload: SyncPayload) => void | Promise<void>;
+    onPrepareMigrationPayload: (payload: SyncPayload, aiSessionBaseline?: AiSessionSyncBaseline) => Promise<() => Promise<void>>;
+    onApplyPayload: (payload: SyncPayload, aiSessionBaseline?: AiSessionSyncBaseline) => void | Promise<void>;
     onApplyConvergentPayload: (
         payload: SyncPayload,
         commitReplica: () => Promise<void>,
+        aiSessionBaseline?: AiSessionSyncBaseline,
     ) => Promise<void>;
     onApplyLocalPayload?: (payload: SyncPayload) => void | Promise<void>;
     onClearLocalData?: () => void;
@@ -63,7 +66,7 @@ interface SyncDashboardProps {
 const SyncDashboard: React.FC<SyncDashboardProps> = ({
     onBuildPayload,
     onBuildLocalPayload,
-    onApplyMigrationPayload,
+    onPrepareMigrationPayload,
     onApplyPayload,
     onApplyConvergentPayload,
     onApplyLocalPayload,
@@ -177,7 +180,7 @@ const SyncDashboard: React.FC<SyncDashboardProps> = ({
                 prepared: preparedConvergentMigration,
                 buildCurrentPayload: onBuildPayload,
                 buildPreApplyPayload: onBuildLocalPayload,
-                applyPayload: onApplyMigrationPayload,
+                preparePayloadApply: onPrepareMigrationPayload,
                 translateProtectiveBackupFailure: (message) =>
                     formatProtectiveBackupFailureMessage(t, message),
             });
@@ -190,7 +193,7 @@ const SyncDashboard: React.FC<SyncDashboardProps> = ({
         } finally {
             setConvergentBusy(false);
         }
-    }, [onApplyMigrationPayload, onBuildLocalPayload, onBuildPayload, preparedConvergentMigration, sync, t]);
+    }, [onPrepareMigrationPayload, onBuildLocalPayload, onBuildPayload, preparedConvergentMigration, sync, t]);
 
     const handleResolveConvergentConflict = useCallback(async (
         addressKey: string,
@@ -199,10 +202,20 @@ const SyncDashboard: React.FC<SyncDashboardProps> = ({
         setConvergentBusy(true);
         setConvergentError(null);
         try {
+            if (preparedConvergentMigration && !sync.convergentSyncConfig.initialized) {
+                const prepared = resolvePreparedConvergentMigrationConflict(
+                    preparedConvergentMigration, addressKey, candidateDot,
+                );
+                setPreparedConvergentMigration(prepared);
+                setConvergentPreview(prepared.plan.preview);
+                toast.success(t('cloudSync.convergent.conflict.resolved'));
+                return;
+            }
+            const aiSessionBaseline = collectAiSessionsForSync() ?? [];
             const { results } = await sync.resolveConvergentConflict(
                 addressKey,
                 candidateDot,
-                onApplyConvergentPayload,
+                (result, commitReplica) => onApplyConvergentPayload(result, commitReplica, aiSessionBaseline),
             );
             const failed = [...results.values()].find((result) => !result.success);
             if (failed) throw new Error(failed.error || t('sync.autoSync.syncFailed'));
@@ -212,13 +225,14 @@ const SyncDashboard: React.FC<SyncDashboardProps> = ({
         } finally {
             setConvergentBusy(false);
         }
-    }, [onApplyConvergentPayload, sync, t]);
+    }, [onApplyConvergentPayload, preparedConvergentMigration, sync, t]);
 
     const handleDowngradeConvergent = useCallback(async () => {
         if (!window.confirm(t('cloudSync.convergent.downgrade.confirm'))) return;
         setConvergentBusy(true);
         setConvergentError(null);
         try {
+            let aiSessionBaseline: AiSessionSyncBaseline = [];
             const results = await sync.downgradeConvergentSync(
                 true,
                 async () => {
@@ -226,9 +240,10 @@ const SyncDashboard: React.FC<SyncDashboardProps> = ({
                     if (!ensureSyncablePayload(localPayload)) {
                         throw new Error(t('sync.credentialsUnavailable'));
                     }
+                    aiSessionBaseline = localPayload.aiSessions ?? [];
                     return localPayload;
                 },
-                onApplyConvergentPayload,
+                (result, commitReplica) => onApplyConvergentPayload(result, commitReplica, aiSessionBaseline),
             );
             const failed = [...results.values()].find((result) => !result.success);
             if (failed) throw new Error(failed.error || t('sync.autoSync.syncFailed'));
@@ -285,17 +300,22 @@ const SyncDashboard: React.FC<SyncDashboardProps> = ({
             const payload = await onBuildPayload();
             if (!ensureSyncablePayload(payload)) return;
             const result = await sync.syncToProvider(provider, payload, {
-                applyConvergentPayload: onApplyConvergentPayload,
+                applyConvergentPayload: (result, commitReplica) =>
+                    onApplyConvergentPayload(result, commitReplica, payload.aiSessions ?? []),
+                // A per-provider button must sync only that provider: skip the
+                // convergent fan-out even when convergent mode is active.
+                // Auto-sync / top-bar Sync Now still use syncAllProviders.
+                forceSingleProvider: true,
             });
 
-            // Convergent sync fans out to every provider. Even if the
-            // requested provider fails, another provider can verify a newer
-            // joined replica that must be applied before reporting the error.
+            // The selected provider may still carry a newer joined replica
+            // (e.g. written by another device); apply it locally before
+            // reporting the result. This is per-provider only now.
             if (result.mergedPayload && !result.mergedPayloadApplied && onApplyPayload) {
                 const portableMerged = stripSyncPayloadEncryptedCredentials(result.mergedPayload);
                 // Fork (Clowder team sync): a cloud-wins download replaces the whole
                 // vault, the team group included: void the team agreement first (fix7, V6-R4u).
-                const applyMerged = () => Promise.resolve(onApplyPayload(portableMerged));
+                const applyMerged = () => Promise.resolve(onApplyPayload(portableMerged, payload.aiSessions ?? []));
                 await (result.action === 'download' ? withTeamSyncRestoreGuard(applyMerged) : applyMerged());
                 if (result.remoteFile) {
                     await sync.commitRemoteInspection(result.provider, result.remoteFile, portableMerged, {
@@ -319,6 +339,7 @@ const SyncDashboard: React.FC<SyncDashboardProps> = ({
     // Resolve conflict
     const handleResolveConflict = async (resolution: 'USE_LOCAL' | 'USE_REMOTE') => {
         try {
+            const aiSessionBaseline = collectAiSessionsForSync() ?? [];
             const remoteResult = await sync.resolveConflict(resolution);
             if (remoteResult && resolution === 'USE_REMOTE') {
                 // USE_REMOTE applies cloud data over local — same data-loss
@@ -328,7 +349,7 @@ const SyncDashboard: React.FC<SyncDashboardProps> = ({
                 await withRestoreBarrier(async () => {
                     // Fork (Clowder team sync): the cloud copy replaces the whole vault, the
                     // team group included: void the team agreement first (fix7, V6-R4u).
-                    await withTeamSyncRestoreGuard(() => Promise.resolve(onApplyPayload(portableRemote)));
+                    await withTeamSyncRestoreGuard(() => Promise.resolve(onApplyPayload(portableRemote, aiSessionBaseline)));
                 });
                 await sync.commitRemoteInspection(
                     remoteResult.provider,
@@ -361,7 +382,8 @@ const SyncDashboard: React.FC<SyncDashboardProps> = ({
                     results = await sync.syncNow(localPayload, {
                         overrideShrink: true,
                         conflictActionOverride: 'upload-local',
-                        applyConvergentPayload: onApplyConvergentPayload,
+                        applyConvergentPayload: (result, commitReplica) =>
+                            onApplyConvergentPayload(result, commitReplica, localPayload.aiSessions ?? []),
                     });
                 });
 
@@ -371,7 +393,7 @@ const SyncDashboard: React.FC<SyncDashboardProps> = ({
                     for (const result of (results as Map<CloudProvider, SyncResult>).values()) {
                         if (result.mergedPayload && !result.mergedPayloadApplied) {
                             const portableMerged = stripSyncPayloadEncryptedCredentials(result.mergedPayload);
-                            await Promise.resolve(onApplyPayload(portableMerged));
+                            await Promise.resolve(onApplyPayload(portableMerged, localPayload.aiSessions ?? []));
                             if (result.remoteFile) {
                                 await sync.commitRemoteInspection(result.provider, result.remoteFile, portableMerged, {
                                     recordDownload: true,
@@ -454,7 +476,7 @@ const SyncDashboard: React.FC<SyncDashboardProps> = ({
         await withRestoreBarrier(async () => {
             // Fork (Clowder team sync): the team agreement is voided before the
             // restored vault can be uploaded (fix6, R4).
-            await withTeamSyncRestoreGuard(() => Promise.resolve(onApplyPayload(historyPreview.payload)));
+            await withTeamSyncRestoreGuard(() => Promise.resolve(onApplyPayload(historyPreview.payload, collectAiSessionsForSync() ?? [])));
         });
         toast.success(t('cloudSync.revisionHistory.restored'));
         setShowHistoryModal(false);
@@ -666,11 +688,12 @@ const SyncDashboard: React.FC<SyncDashboardProps> = ({
 interface CloudSyncSettingsProps {
     onBuildPayload: () => SyncPayload | Promise<SyncPayload>;
     onBuildLocalPayload: () => SyncPayload;
-    onApplyMigrationPayload: (payload: SyncPayload) => void | Promise<void>;
-    onApplyPayload: (payload: SyncPayload) => void | Promise<void>;
+    onPrepareMigrationPayload: (payload: SyncPayload, aiSessionBaseline?: AiSessionSyncBaseline) => Promise<() => Promise<void>>;
+    onApplyPayload: (payload: SyncPayload, aiSessionBaseline?: AiSessionSyncBaseline) => void | Promise<void>;
     onApplyConvergentPayload: (
         payload: SyncPayload,
         commitReplica: () => Promise<void>,
+        aiSessionBaseline?: AiSessionSyncBaseline,
     ) => Promise<void>;
     onApplyLocalPayload?: (payload: SyncPayload) => void | Promise<void>;
     onClearLocalData?: () => void;
@@ -683,17 +706,17 @@ export const CloudSyncSettings: React.FC<CloudSyncSettingsProps> = (props) => {
     // so users don't have to manage a separate LOCKED screen.
     if (securityState === 'NO_KEY') {
         return (
-            <div className="space-y-6">
-                <GatekeeperScreen onSetupComplete={() => { }} />
+            <GatekeeperScreen>
                 {/* The master key is not configured yet. Expose the backup
                     history for diagnostic purposes but refuse restores: the
                     vault encryption layer can't re-protect the restored
                     credentials until the user finishes master-key setup (I3). */}
                 <LocalBackupsPanel
+                    inDialog
                     onApplyPayload={props.onApplyPayload}
                     restoreDisabledReason="no-master-key"
                 />
-            </div>
+            </GatekeeperScreen>
         );
     }
 

@@ -1,6 +1,12 @@
 const { ipcRenderer, contextBridge, webUtils } = require("electron");
-const os = require("node:os");
-const { randomUUID } = require("node:crypto");
+const OS_RELEASE_ARG_PREFIX = "--netcatty-os-release=";
+const readOsReleaseFromArgv = () => {
+  const argv = Array.isArray(process?.argv) ? process.argv : [];
+  const arg = argv.find((entry) => typeof entry === "string" && entry.startsWith(OS_RELEASE_ARG_PREFIX));
+  return arg ? arg.slice(OS_RELEASE_ARG_PREFIX.length) : "";
+};
+const os = { release: readOsReleaseFromArgv };
+const randomUUID = () => globalThis.crypto.randomUUID();
 const { SessionTombstones } = require("./preload/sessionTombstones.cjs");
 const { createPreloadApi } = require("./preload/api.cjs");
 const {
@@ -28,6 +34,7 @@ const closedTerminalDataSessions = new SessionTombstones();
 const exitListeners = new Map();
 const globalSftpTransferListeners = new Set();
 const pluginContributionsChangedListeners = new Set();
+const pluginViewBadgesChangedListeners = new Set();
 const chainProgressListeners = new Map();
 const connectionReuseFallbackListeners = new Set();
 const zmodemListeners = new Map();
@@ -50,6 +57,9 @@ const passphraseListeners = new Set();
 const passphraseTimeoutListeners = new Set();
 const passphraseCancelledListeners = new Set();
 const passphraseAuthFailedListeners = new Set();
+const fidoPromptListeners = new Set();
+const fidoPromptTimeoutListeners = new Set();
+const fidoPromptCancelledListeners = new Set();
 const updateDownloadProgressListeners = new Set();
 const updateDownloadedListeners = new Set();
 const updateAvailableListeners = new Set();
@@ -61,6 +71,10 @@ const terminalPopupConfigState = {
   // Keep the last delivered payload so StrictMode remount (unsubscribe →
   // resubscribe) can replay config after the one-shot pending slot was drained.
   lastPayload: null,
+  listeners: new Set(),
+};
+const editorOpenTabState = {
+  pending: [],
   listeners: new Set(),
 };
 
@@ -84,6 +98,16 @@ function dispatchPluginContributionsChanged(payload) {
   }
 }
 
+function dispatchPluginViewBadgesChanged(payload) {
+  for (const cb of pluginViewBadgesChangedListeners) {
+    try {
+      cb(payload);
+    } catch (err) {
+      console.error("Plugin view badges callback failed", err);
+    }
+  }
+}
+
 // ── MCP marker filter with per-session line buffering ──
 // PTY data arrives in arbitrary chunks; the marker string (__NCMCP_) can be
 // split across chunk boundaries so a simple data.includes() guard misses it.
@@ -95,7 +119,7 @@ const _mcpLineMetas = new Map(); // sessionId -> trailing fragment metadata
 const _mcpPendingMetas = new Map(); // sessionId -> metadata from filtered-empty chunks
 const _mcpFlushTimers = new Map(); // sessionId -> delayed-flush timer
 const _mcpDroppingWrappedLine = new Set(); // sessionIds with a split marker echo line in progress
-const _mcpProbePrompts = new Map(); // sessionId -> probe marker awaiting its command
+const _mcpProbePrompts = new Map(); // sessionId -> input/probe marker awaiting command start
 const _mcpAbortedProbes = new Map(); // sessionId -> bounded set of cancelled probe markers
 const MAX_MCP_BUFFERED_LINE_CHARS = 64 * 1024;
 
@@ -122,7 +146,9 @@ function filterProbePromptFragment(sessionId, fragment) {
     if (_mcpProbePrompts.get(sessionId) === reset[1]) _mcpProbePrompts.delete(sessionId);
     return true;
   }
-  const completion = fragment.match(/^\r?(__NCMCP_[A-Za-z0-9_]+)_Q/);
+  // I starts suppression before multiline input; Q keeps it active after
+  // the live shell probe. Both end only at the matching command start/reset.
+  const completion = fragment.match(/^\r?(__NCMCP_[A-Za-z0-9_]+)_[IQ]/);
   if (completion && !_mcpAbortedProbes.get(sessionId)?.has(completion[1])) {
     _mcpProbePrompts.set(sessionId, completion[1]);
   }
@@ -409,6 +435,19 @@ ipcRenderer.on("netcatty:window:terminalPopupConfig", (_event, payload) => {
     }
   });
 });
+ipcRenderer.on("netcatty:window:editorOpenTab", (_event, payload) => {
+  if (editorOpenTabState.listeners.size === 0) {
+    editorOpenTabState.pending.push(payload);
+    return;
+  }
+  editorOpenTabState.listeners.forEach((cb) => {
+    try {
+      cb(payload);
+    } catch (err) {
+      console.error("Editor window open-tab callback failed", err);
+    }
+  });
+});
 ipcRenderer.on("netcatty:zmodem:progress", (_event, payload) => {
   if (closedTerminalDataSessions.has(payload.sessionId)) return;
   const set = zmodemListeners.get(payload.sessionId);
@@ -471,11 +510,11 @@ ipcRenderer.on("netcatty:exit", (_event, payload) => {
 
 // Chain progress events (for jump host connections)
 ipcRenderer.on("netcatty:chain:progress", (_event, payload) => {
-  const { sessionId, hop, total, label, status, error } = payload;
+  const { sessionId, hop, total, label, status, error, address } = payload;
   // Notify all registered chain progress listeners
   chainProgressListeners.forEach((cb) => {
     try {
-      cb(sessionId, hop, total, label, status, error);
+      cb(sessionId, hop, total, label, status, error, address);
     } catch (err) {
       console.error("Chain progress callback failed", err);
     }
@@ -692,6 +731,37 @@ ipcRenderer.on("netcatty:passphrase-auth-failed", (_event, payload) => {
   });
 });
 
+// FIDO2 PIN / touch presence prompts
+ipcRenderer.on("netcatty:fido-prompt-request", (_event, payload) => {
+  fidoPromptListeners.forEach((cb) => {
+    try {
+      cb(payload);
+    } catch (err) {
+      console.error("FIDO prompt request callback failed", err);
+    }
+  });
+});
+
+ipcRenderer.on("netcatty:fido-prompt-timeout", (_event, payload) => {
+  fidoPromptTimeoutListeners.forEach((cb) => {
+    try {
+      cb(payload);
+    } catch (err) {
+      console.error("FIDO prompt timeout callback failed", err);
+    }
+  });
+});
+
+ipcRenderer.on("netcatty:fido-prompt-cancelled", (_event, payload) => {
+  fidoPromptCancelledListeners.forEach((cb) => {
+    try {
+      cb(payload);
+    } catch (err) {
+      console.error("FIDO prompt cancelled callback failed", err);
+    }
+  });
+});
+
 // Auto-update events
 ipcRenderer.on("netcatty:update:update-available", (_event, payload) => {
   updateAvailableListeners.forEach((cb) => {
@@ -760,6 +830,10 @@ ipcRenderer.on("netcatty:sftp:global-transfer", (_event, payload) => {
 
 ipcRenderer.on("netcatty:plugins:contributions-changed", (_event, payload) => {
   dispatchPluginContributionsChanged(payload);
+});
+
+ipcRenderer.on("netcatty:plugins:view-badges-changed", (_event, payload) => {
+  dispatchPluginViewBadgesChanged(payload);
 });
 
 // Port forwarding status listeners
@@ -843,6 +917,7 @@ const api = createPreloadApi({
   closedTerminalDataSessions,
   globalSftpTransferListeners,
   pluginContributionsChangedListeners,
+  pluginViewBadgesChangedListeners,
   chainProgressListeners,
   connectionReuseFallbackListeners,
   zmodemListeners,
@@ -870,6 +945,9 @@ const api = createPreloadApi({
   passphraseTimeoutListeners,
   passphraseCancelledListeners,
   passphraseAuthFailedListeners,
+  fidoPromptListeners,
+  fidoPromptTimeoutListeners,
+  fidoPromptCancelledListeners,
   updateDownloadProgressListeners,
   updateDownloadedListeners,
   updateAvailableListeners,
@@ -877,6 +955,7 @@ const api = createPreloadApi({
   updateErrorListeners,
   updateNeedsSaveListeners,
   terminalPopupConfigState,
+  editorOpenTabState,
   portForwardStatusListeners,
   portForwardRuntimeListeners,
   fileWatchSyncedListeners,
@@ -888,8 +967,8 @@ const api = createPreloadApi({
 
 // Fig autocomplete spec loading via main process
 const figSpecApi = {
-  listFigSpecs: () => ipcRenderer.invoke("netcatty:figspec:list"),
-  loadFigSpec: (commandName) => ipcRenderer.invoke("netcatty:figspec:load", commandName),
+  listFigSpecs: (hostOs) => ipcRenderer.invoke("netcatty:figspec:list", hostOs),
+  loadFigSpec: (commandName, hostOs) => ipcRenderer.invoke("netcatty:figspec:load", commandName, hostOs),
   listAutocompleteRemoteDir: (sessionId, dirPath, foldersOnly, filterPrefix, limit) => ipcRenderer.invoke("netcatty:ssh:listdir", {
     sessionId,
     path: dirPath,
@@ -910,22 +989,27 @@ const existing = (typeof window !== "undefined" && window.netcatty) ? window.net
 
 function getAllowedRendererOrigins() {
   const origins = new Set(["app://netcatty"]);
+  if (process.env.NETCATTY_IS_PACKAGED === "1") {
+    return origins;
+  }
   const devServerUrl = process.env.VITE_DEV_SERVER_URL;
   if (typeof devServerUrl === "string" && devServerUrl.length > 0) {
     try {
       const u = new URL(devServerUrl);
-      origins.add(u.origin);
-      // Vite often binds to 0.0.0.0, but Chromium navigates via localhost.
-      if (
-        u.hostname === "0.0.0.0" ||
-        u.hostname === "127.0.0.1" ||
-        u.hostname === "::1" ||
-        u.hostname === "[::1]" ||
-        u.hostname === "::" ||
-        u.hostname === "[::]"
-      ) {
-        u.hostname = "localhost";
+      if ((u.protocol === "http:" || u.protocol === "https:") && u.origin && u.origin !== "null") {
         origins.add(u.origin);
+        // Vite often binds to 0.0.0.0, but Chromium navigates via localhost.
+        if (
+          u.hostname === "0.0.0.0" ||
+          u.hostname === "127.0.0.1" ||
+          u.hostname === "::1" ||
+          u.hostname === "[::1]" ||
+          u.hostname === "::" ||
+          u.hostname === "[::]"
+        ) {
+          u.hostname = "localhost";
+          origins.add(u.origin);
+        }
       }
     } catch {
       // ignore invalid dev URL
@@ -936,15 +1020,21 @@ function getAllowedRendererOrigins() {
 
 function isTrustedRendererLocation(allowedOrigins) {
   try {
-    const origin = window?.location?.origin;
-    return typeof origin === "string" && allowedOrigins.has(origin);
+    const loc = window?.location;
+    if (loc?.protocol === "app:" && loc?.host === "netcatty") {
+      return true;
+    }
+    const origin = loc?.origin;
+    return typeof origin === "string" && origin.length > 0 && origin !== "null" && allowedOrigins.has(origin);
   } catch {
     return false;
   }
 }
 
 const allowedOrigins = getAllowedRendererOrigins();
-if (isTrustedRendererLocation(allowedOrigins)) {
+// Only the application main frame receives the privileged bridge. Embedded
+// plugin frames remain unprivileged even if they navigate to an app URL.
+if (process.isMainFrame !== false && isTrustedRendererLocation(allowedOrigins)) {
   contextBridge.exposeInMainWorld("netcatty", { ...existing, ...api, ...figSpecApi });
 } else {
   // If a window navigates to an untrusted origin, do NOT expose the bridge.

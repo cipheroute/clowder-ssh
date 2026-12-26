@@ -1,18 +1,19 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 
-import packageJson from '../../../package.json';
+import { version as appVersion } from '../../../package.json';
 import { EncryptionService } from '../EncryptionService';
 import { mergeSyncPayloads } from '../../../domain/syncMerge';
 import { stripSyncPayloadEncryptedCredentials, healPoisonedSecretsForMerge } from '../../../domain/credentials';
 import { summarizeSyncChanges, withSyncReliabilityMeta } from '../../../domain/syncReliability';
 import { detectSuspiciousShrink, type ShrinkFinding } from '../../../domain/syncGuards';
-import { resolveCloudSyncConflictAction } from '../../../domain/syncStrategy';
+import { isPreserveDeletionsStrategy, resolveCloudSyncConflictAction } from '../../../domain/syncStrategy';
 import { assertConvergentSyncWriteCompatible } from '../../../domain/convergentSync';
 import {
   assertIncomingSyncPayload,
   decorateOutgoingSyncPayload,
   finalizeOutgoingSyncPayload,
+  isProjectVaultManager,
   prepareMergeSyncPayloads,
   readConvergentConfigForManager,
 } from './syncVaultManager';
@@ -29,6 +30,7 @@ import type {
   SyncResult,
 } from '../../../domain/sync';
 import { isConditionalWriteConflictError } from '../adapters/encryptedObjectStorageBridge';
+import { providerConnectionIdentity, tryAcceptIdenticalRemoteImpl } from './syncAllStorageMethods';
 
 function getSyncSecurityGeneration(manager: any): number | undefined {
   return typeof manager.getSyncSecurityGeneration === 'function'
@@ -74,7 +76,7 @@ async function uploadLocalPayloadImpl(this: any,
   const directBase = await this.loadSyncBase(provider);
   assertSyncSecurityGeneration(this, syncSecurityGeneration);
   let directRemoteRef: SyncPayload | null = null;
-  if (!directBase && remoteFile) {
+  if ((!directBase || (!isProjectVaultManager(this) && payload.aiSessions === undefined)) && remoteFile) {
     assertSyncSecurityGeneration(this, syncSecurityGeneration);
     try {
       directRemoteRef = await EncryptionService.decryptPayload(
@@ -85,6 +87,11 @@ async function uploadLocalPayloadImpl(this: any,
       directRemoteRef = null;
     }
     assertSyncSecurityGeneration(this, syncSecurityGeneration);
+  }
+  // Whole-vault keep-local does not authorize deleting a collection this
+  // client omitted. Use the checked remote, which may be newer than the base.
+  if (!isProjectVaultManager(this) && payload.aiSessions === undefined && directRemoteRef?.aiSessions !== undefined) {
+    payload = { ...payload, aiSessions: directRemoteRef.aiSessions };
   }
   const metadataBase = directBase ?? directRemoteRef;
   // Fork (clowder projects, A3b, 3.13 п. 3): the marked removal records, after the deletions were computed.
@@ -117,7 +124,7 @@ async function uploadLocalPayloadImpl(this: any,
     this.masterPassword,
     this.state.deviceId,
     this.state.deviceName,
-    packageJson.version,
+    appVersion,
     baseVersion,
   );
   assertSyncSecurityGeneration(this, syncSecurityGeneration);
@@ -188,11 +195,16 @@ export async function uploadToProviderImpl(this: any,
       assertSyncSecurityGeneration(this, syncSecurityGeneration);
       this.state.lastError = null;
 
-      // Update local state (safe to do multiple times if values are same)
-      this.state.localVersion = syncedFile.meta.version;
-      this.state.localUpdatedAt = syncedFile.meta.updatedAt;
-      this.state.remoteVersion = syncedFile.meta.version;
-      this.state.remoteUpdatedAt = syncedFile.meta.updatedAt;
+      // Update local state. Use a monotonic max: with multiple providers
+      // uploading in parallel from different bases, a later completion from a
+      // stale base must not lower the global version that a concurrent
+      // no-op/merge completion already advanced (e.g. v10) — otherwise the
+      // next edit mints a revision below an anchored remote and regresses
+      // the cloud file.
+      this.state.localVersion = Math.max(this.state.localVersion ?? 0, syncedFile.meta.version);
+      this.state.localUpdatedAt = Math.max(this.state.localUpdatedAt ?? 0, syncedFile.meta.updatedAt);
+      this.state.remoteVersion = Math.max(this.state.remoteVersion ?? 0, syncedFile.meta.version);
+      this.state.remoteUpdatedAt = Math.max(this.state.remoteUpdatedAt ?? 0, syncedFile.meta.updatedAt);
       // Invalidate any pending provider decrypt so it cannot overwrite
       // the lastSync/lastSyncVersion we are about to set.
       ++this.providerDecryptSeq[provider];
@@ -365,6 +377,8 @@ export async function syncToProviderImpl(this: any,
       payload: SyncPayload,
       commitReplica: () => Promise<void>,
     ) => Promise<void>;
+    /** One-shot manual sync: skip the convergent fan-out to all providers. */
+    forceSingleProvider?: boolean;
   } = {},
 ): Promise<SyncResult> {
     const convergentConfig = readConvergentConfigForManager(this);
@@ -380,6 +394,7 @@ export async function syncToProviderImpl(this: any,
       const results = await syncAllProvidersConvergentlyImpl.call(this, payload, {
         overrideShrink: opts.overrideShrink,
         applyPayload: opts.applyConvergentPayload,
+        ...(opts.forceSingleProvider ? { targetProviders: [provider] } : {}),
       });
       return selectConvergentSyncToProviderResult(provider, results);
     }
@@ -417,6 +432,7 @@ export async function syncToProviderImpl(this: any,
       };
     }
     assertSyncSecurityGeneration(this, syncSecurityGeneration);
+    const providerIdentity = providerConnectionIdentity(this.state.providers[provider]);
 
     this.updateProviderStatus(provider, 'syncing');
     this.state.lastError = null;
@@ -430,10 +446,32 @@ export async function syncToProviderImpl(this: any,
       // unknown remote state.
       const checkResult = await this.checkProviderConflict(provider, adapter);
       assertSyncSecurityGeneration(this, syncSecurityGeneration);
+      assertConvergentSyncWriteCompatible(checkResult.remoteFile?.meta, payload);
+      // Opting out means this device has no chat changes to publish. Retain
+      // the provider's existing history even on a non-conflicting upload.
+      if (!isProjectVaultManager(this) && payload.aiSessions === undefined && checkResult.remoteFile && !checkResult.conflict) {
+        const remotePayload = await EncryptionService.decryptPayload(checkResult.remoteFile, this.masterPassword);
+        assertSyncSecurityGeneration(this, syncSecurityGeneration);
+        if (remotePayload.aiSessions !== undefined) {
+          payload = { ...payload, aiSessions: remotePayload.aiSessions };
+        }
+      }
+      const unchanged = await tryAcceptIdenticalRemoteImpl.call(
+        this, provider, adapter, payload, checkResult.remoteFile,
+        syncSecurityGeneration, providerIdentity,
+      );
+      if (unchanged) {
+        this.exitBlockedState();
+        this.state.syncState = 'IDLE';
+        this.notifyStateChange();
+        return unchanged;
+      }
 
-      if (checkResult.conflict && checkResult.remoteFile) {
+      if (checkResult.remoteFile && (
+        checkResult.conflict || isPreserveDeletionsStrategy(this.state.syncStrategy)
+      )) {
         const conflictAction = resolveCloudSyncConflictAction(this.state.syncStrategy, {
-          hasConflict: checkResult.conflict,
+          hasConflict: true,
           hasRemoteFile: Boolean(checkResult.remoteFile),
         });
 
@@ -461,6 +499,7 @@ export async function syncToProviderImpl(this: any,
 
         let remotePayloadForConflict: SyncPayload | null = null;
         let baseForConflict: SyncPayload | null = null;
+        let acceptingIdenticalRemote = false;
 
         // Remote is newer — attempt three-way merge instead of blocking
         try {
@@ -483,7 +522,9 @@ export async function syncToProviderImpl(this: any,
           remotePayloadForConflict = remotePayload;
           // Fork (Clowder team sync): stale deletion records are no tombstones. Personal: unchanged.
           const mergeSides = prepareMergeSyncPayloads(this, base, localHealed, remotePayload);
-          const mergeResult = mergeSyncPayloads(base, mergeSides.local, mergeSides.remote);
+          const mergeResult = mergeSyncPayloads(base, mergeSides.local, mergeSides.remote, {
+            preserveDeletions: isPreserveDeletionsStrategy(this.state.syncStrategy),
+          });
           // Fork (clowder projects, A3b, 3.13 п. 3): the marked removal records, after the deletions were computed.
           const mergedPayload = finalizeOutgoingSyncPayload(this, withSyncReliabilityMeta(
             decorateOutgoingSyncPayload(this, stripSyncPayloadEncryptedCredentials(mergeResult.payload)),
@@ -521,13 +562,26 @@ export async function syncToProviderImpl(this: any,
             this.emit({ type: 'SYNC_FORCED', provider, finding: mergedShrink });
           }
 
+          acceptingIdenticalRemote = true;
+          const unchangedMerge = await tryAcceptIdenticalRemoteImpl.call(
+            this, provider, adapter, mergedPayload, checkResult.remoteFile,
+            syncSecurityGeneration, providerIdentity,
+          );
+          acceptingIdenticalRemote = false;
+          if (unchangedMerge) {
+            this.exitBlockedState();
+            this.state.syncState = 'IDLE';
+            this.notifyStateChange();
+            return { ...unchangedMerge, action: 'merge', mergedPayload };
+          }
+
           // Encrypt and upload merged payload
           const mergedSyncedFile = await EncryptionService.encryptPayload(
             mergedPayload,
             this.masterPassword,
             this.state.deviceId,
             this.state.deviceName,
-            packageJson.version,
+            appVersion,
             checkResult.remoteFile.meta.version, // base on remote version
           );
           assertSyncSecurityGeneration(this, syncSecurityGeneration);
@@ -572,6 +626,7 @@ export async function syncToProviderImpl(this: any,
           }
           return uploadResult;
         } catch (mergeError) {
+          if (acceptingIdenticalRemote) throw mergeError;
           assertSyncSecurityGeneration(this, syncSecurityGeneration);
           // Merge failed — fall back to conflict UI
           console.error('[CloudSyncManager] Merge failed, falling back to conflict UI', mergeError);

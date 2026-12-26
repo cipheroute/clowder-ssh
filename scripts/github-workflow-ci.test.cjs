@@ -81,6 +81,8 @@ test("CI workflow covers single-window sources, preload v2 bridges, and Clowder 
     "application/state/inWindowSettingsStore.test.ts",
     "application/state/singleWindowPolicy.test.ts",
     "components/settings/SettingsFocusContext.test.tsx",
+    "electron/preload/api.clowderProjectVaults.test.cjs",
+    "electron/preload/api.clowderServer.test.cjs",
     "electron/preload/api.v2Bridges.test.cjs",
     "electron/clowderDataMigration.test.cjs",
     "electron/clowderLegacySafeStorage.test.cjs",

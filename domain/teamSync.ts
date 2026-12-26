@@ -318,7 +318,7 @@ type ReferenceSource = Pick<
   | 'proxyProfileId'
   | 'proxyConfig'
   | 'loginScriptId'
-> & Partial<Pick<Host, 'connectScriptIds' | 'outputTriggers' | 'pluginConnection'>>;
+> & Partial<Pick<Host, 'connectScriptIds' | 'outputTriggers' | 'pluginConnection' | 'rdpConfig' | 'vncConfig'>>;
 
 const addId = (set: Set<string>, value: unknown) => {
   if (typeof value === 'string' && value.length > 0) set.add(value);
@@ -356,6 +356,8 @@ export function collectTeamScope(
   const collectReferences = (source: ReferenceSource) => {
     addId(identityIds, source.identityId);
     addId(identityIds, source.telnetIdentityId);
+    addId(identityIds, source.rdpConfig?.identityId);
+    addId(identityIds, source.vncConfig?.identityId);
     addId(identityIds, source.proxyConfig?.identityId);
     addId(keyIds, source.identityFileId);
     addId(proxyProfileIds, source.proxyProfileId);

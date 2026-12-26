@@ -454,7 +454,7 @@ test('group and identity editors list their space first, the others under the di
     assert.match(options[otherAt], /Personal — add to project/);
     assert.doesNotMatch(options[ownAt], /Personal — add to project/);
   };
-  // The group editor of the project group: its identities.
+  // The group editor of the project group: its identities (in v1.2.4, unified IdentitySuggestInput with space dividers).
   const group = await mount(React.createElement(GroupDetailsPanel, {
     groupPath: 'Freedom',
     config: { path: 'Freedom', protocol: 'ssh' },
@@ -468,7 +468,23 @@ test('group and identity editors list their space first, the others under the di
     onSave: () => {},
     onCancel: () => {},
   }));
-  assertOrder(await typeInto('Identities', 'login'), 'project login', 'my login');
+  const groupUsername = window.document.querySelector<HTMLInputElement>('input[placeholder="Username"]');
+  assert.ok(groupUsername, 'the username / identity suggest input of GroupDetailsPanel');
+  await act(async () => {
+    groupUsername.focus();
+    groupUsername.dispatchEvent(new window.FocusEvent('focus', { bubbles: true }));
+    groupUsername.dispatchEvent(new window.FocusEvent('focusin', { bubbles: true }));
+  });
+  await flush();
+  const groupText = window.document.body.textContent ?? '';
+  const groupHeadings = [...window.document.querySelectorAll<HTMLElement>('[data-space-divider]')].map((item) => item.textContent ?? '');
+  assert.deepEqual(groupHeadings, ['Personal — add to project']);
+  assert.ok(
+    groupText.indexOf('project login') >= 0
+      && groupText.indexOf('project login') < groupText.indexOf('Personal — add to project')
+      && groupText.indexOf('Personal — add to project') < groupText.indexOf('my login'),
+    'GroupDetailsPanel lists project identity first, then personal identity under divider',
+  );
   await group.unmount();
   // The identity editor of a new identity made in the project: its keys.
   let draft: Partial<Identity> = { label: 'new', username: 'deploy', authMethod: 'key' };
@@ -2107,7 +2123,7 @@ test('1.1.1 k4: a project host\'s pickers — a personal key and another project
   assert.doesNotMatch(optionOf(options, 'my-key'), /Infra/, 'the personal key is not labelled with Infra');
   await keyView.unmount();
 
-  // The group editor of Freedom: its identity picker.
+  // The group editor of Freedom: its identity suggest picker (in v1.2.4, IdentitySuggestInput with per-space dividers).
   const group = await mount(React.createElement(GroupDetailsPanel, {
     groupPath: 'Freedom',
     config: { path: 'Freedom', protocol: 'ssh' },
@@ -2121,10 +2137,16 @@ test('1.1.1 k4: a project host\'s pickers — a personal key and another project
     onSave: () => {},
     onCancel: () => {},
   }));
-  const groupIdentities = await pickerOptions('Identities', 'login');
-  assert.match(optionOf(groupIdentities, 'infra login'), /Project «Infra» — copy here/);
-  assert.match(optionOf(groupIdentities, 'my login'), /Personal — add to project/);
-  assert.doesNotMatch(optionOf(groupIdentities, 'my login'), /Infra/);
+  const groupList = await identitySuggestions();
+  assert.deepEqual(groupList.headings, ['Project «Infra» — copy here', 'Personal — add to project'], 'a heading per space in group editor');
+  const groupAt = (text: string) => groupList.text.indexOf(text);
+  assert.ok(
+    groupAt('project login') < groupAt('Project «Infra» — copy here')
+      && groupAt('Project «Infra» — copy here') < groupAt('infra login')
+      && groupAt('infra login') < groupAt('Personal — add to project')
+      && groupAt('Personal — add to project') < groupAt('my login'),
+    `group editor lists each identity under its own space heading (${groupList.text.slice(0, 400)})`,
+  );
   await group.unmount();
 
   // A proxy profile of Freedom: its identity select.
@@ -2162,4 +2184,356 @@ test('1.1.1 k4: a project host\'s pickers — a personal key and another project
   assert.deepEqual(order.items.map((item: SSHKey) => item.id), ['k-fr-1', 'k-fr-2', 'k-infra', 'k-personal']);
   assert.equal(order.foreignFrom, 2);
   assert.deepEqual(order.labels, [null, null, 'Project «Infra» — copy here', 'Personal — add to project']);
+});
+
+test('companion RDP/VNC picker orders project identities first, guards cross-space pick, and rolls back on cancel', async () => {
+  setUp({
+    identities: [
+      identity('i-personal', { label: 'my login', password: 'pw-personal', domain: 'HOME' }),
+      identity('i-project', { label: 'project login', password: 'pw-project', domain: 'CORP' }),
+    ],
+  });
+  const saved: Host[] = [];
+  const LiveHostPanel = () => {
+    const snapshot = vaultStore.useVaultSnapshot();
+    return React.createElement(HostDetailsPanel, {
+      ...hostPanel(host('h-project', 'Freedom', {
+        rdpConfig: { enabled: true, port: 3389, useHostCredentials: false },
+      }), (item) => saved.push(item)).props,
+      availableKeys: snapshot.keys as SSHKey[],
+      identities: snapshot.identities as Identity[],
+    });
+  };
+  const view = await mount(React.createElement(LiveHostPanel));
+
+  // Switch to companion RDP tab
+  const rdpTab = view.container.querySelector<HTMLButtonElement>('button[data-primary-protocol="rdp"]');
+  assert.ok(rdpTab, 'RDP tab');
+  await act(async () => { rdpTab.click(); });
+  await flush();
+
+  // Enter manual RDP username & password draft before picking a foreign identity
+  const rdpUser = [...view.container.querySelectorAll<HTMLInputElement>('input')].find(
+    (input) => /DOMAIN|user/i.test(input.placeholder),
+  );
+  const rdpPassword = view.container.querySelector<HTMLInputElement>('input[type="password"]');
+  const rdpDomain = [...view.container.querySelectorAll<HTMLInputElement>('input')].find(
+    (input) => /CORP|domain/i.test(input.placeholder),
+  );
+  assert.ok(rdpUser && rdpPassword && rdpDomain, 'companion RDP credential fields');
+  await act(async () => {
+    const setValue = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!;
+    setValue.call(rdpPassword, 'draft-secret');
+    rdpPassword.dispatchEvent(new window.Event('input', { bubbles: true }));
+    rdpUser.focus();
+    rdpUser.dispatchEvent(new window.FocusEvent('focus', { bubbles: true }));
+    rdpUser.dispatchEvent(new window.FocusEvent('focusin', { bubbles: true }));
+  });
+  await flush();
+
+  // Ordered: project login first, then personal divider (with [overflow-wrap:anywhere]), then my login
+  const divider = window.document.querySelector<HTMLElement>('[data-space-divider]');
+  assert.ok(divider, 'space divider rendered in companion RDP picker');
+  assert.match(divider.className, /\[overflow-wrap:anywhere\]/);
+  const bodyText = window.document.body.textContent ?? '';
+  assert.ok(
+    bodyText.indexOf('project login') >= 0
+      && bodyText.indexOf('project login') < bodyText.indexOf('Personal — add to project')
+      && bodyText.indexOf('Personal — add to project') < bodyText.indexOf('my login'),
+    'project identity listed before personal divider in companion RDP picker',
+  );
+
+  // Pick personal identity -> opens addOne dialog; cancel must preserve draft and leave domain empty!
+  const personalBtn = [...window.document.querySelectorAll<HTMLButtonElement>('button')].find(
+    (button) => button.textContent?.includes('my login'),
+  );
+  assert.ok(personalBtn);
+  await act(async () => {
+    personalBtn.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true }));
+  });
+  await flush();
+  assert.equal(getPendingProjectSpaceDialog()?.model.kind, 'addOne');
+  await answerDialog('cancel');
+  assert.equal(rdpPassword.value, 'draft-secret', 'cancel preserves manual RDP password draft');
+  assert.equal(rdpDomain.value, '', 'cancel does not mutate RDP domain');
+
+  // Pick personal identity again and confirm -> assigns project copy & sets domain
+  await act(async () => {
+    rdpUser.focus();
+    rdpUser.dispatchEvent(new window.FocusEvent('focus', { bubbles: true }));
+    rdpUser.dispatchEvent(new window.FocusEvent('focusin', { bubbles: true }));
+  });
+  await flush();
+  const personalBtnAgain = [...window.document.querySelectorAll<HTMLButtonElement>('button')].find(
+    (button) => button.textContent?.includes('my login'),
+  );
+  assert.ok(personalBtnAgain);
+  await act(async () => {
+    personalBtnAgain.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true }));
+  });
+  await flush();
+  await answerDialog('confirm');
+
+  const saveBtn = [...view.container.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === 'Save');
+  assert.ok(saveBtn);
+  await act(async () => { saveBtn.click(); });
+  await flush();
+  const expectedCopy = spaces.projectCopyId(
+    'team',
+    'i-personal',
+    spaces.projectItemHash('identities', identity('i-personal', { label: 'my login', password: 'pw-personal', domain: 'HOME' })),
+  );
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].rdpConfig?.identityId, expectedCopy, 'companion RDP uses project copy, never personal identity');
+  assert.equal(saved[0].rdpConfig?.domain, 'HOME');
+  await view.unmount();
+});
+
+test('standalone RDP identity pick does not mutate form.rdpConfig.domain when cross-space dialog is cancelled', async () => {
+  setUp({
+    identities: [
+      identity('i-personal', { label: 'my rdp', password: 'pw', domain: 'HOME' }),
+      identity('i-project', { label: 'proj rdp', password: 'pw', domain: 'CORP' }),
+    ],
+  });
+  const view = await mount(hostPanel(host('h-rdp', 'Freedom', { protocol: 'rdp', port: 3389, username: '' }), () => {}));
+  const userInput = [...view.container.querySelectorAll<HTMLInputElement>('input')].find(
+    (input) => /DOMAIN|user/i.test(input.placeholder),
+  );
+  const domainInput = [...view.container.querySelectorAll<HTMLInputElement>('input')].find(
+    (input) => /CORP|domain/i.test(input.placeholder),
+  );
+  assert.ok(userInput && domainInput, 'standalone RDP username and domain inputs');
+  await act(async () => {
+    userInput.focus();
+    userInput.dispatchEvent(new window.FocusEvent('focus', { bubbles: true }));
+    userInput.dispatchEvent(new window.FocusEvent('focusin', { bubbles: true }));
+  });
+  await flush();
+  const personalBtn = [...window.document.querySelectorAll<HTMLButtonElement>('button')].find(
+    (button) => button.textContent?.includes('my rdp'),
+  );
+  assert.ok(personalBtn);
+  await act(async () => {
+    personalBtn.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true }));
+  });
+  await flush();
+  assert.equal(getPendingProjectSpaceDialog()?.model.kind, 'addOne');
+  assert.equal(domainInput.value, '', 'domain stays empty while dialog is open');
+  await answerDialog('cancel');
+  assert.equal(domainInput.value, '', 'domain remains unchanged after cancel');
+  await view.unmount();
+});
+
+test('host editor manual companion RDP draft creates identity only after spaceGuard confirms and respects listCreated failure', async () => {
+  setUp();
+  const saved: Host[] = [];
+  const created: Identity[] = [];
+  const onCreateIdentity = (item: Identity) => {
+    created.push(item);
+    vault.identities = [...vault.identities, item];
+    publish();
+  };
+  // Project host has a foreign telnetIdentityId so spaceGuard.save opens addAll dialog!
+  const view = await mount(React.createElement(HostDetailsPanel, {
+    ...hostPanel(host('h-project', 'Freedom', {
+      telnetIdentityId: 'i-personal',
+      rdpConfig: { enabled: true, port: 3389, useHostCredentials: false },
+    }), (item) => saved.push(item)).props,
+    onCreateIdentity,
+  }));
+  const rdpTab = view.container.querySelector<HTMLButtonElement>('button[data-primary-protocol="rdp"]');
+  assert.ok(rdpTab);
+  await act(async () => { rdpTab.click(); });
+  await flush();
+  const rdpPassword = view.container.querySelector<HTMLInputElement>('input[type="password"]');
+  assert.ok(rdpPassword);
+  await act(async () => {
+    const setValue = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!;
+    setValue.call(rdpPassword, 'companion-rdp-secret');
+    rdpPassword.dispatchEvent(new window.Event('input', { bubbles: true }));
+  });
+  await flush();
+
+  const clickSaveBtn = async () => {
+    const saveBtn = [...view.container.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === 'Save');
+    assert.ok(saveBtn);
+    await act(async () => { saveBtn.click(); });
+    await flush();
+  };
+
+  await clickSaveBtn();
+  assert.equal(getPendingProjectSpaceDialog()?.model.kind, 'addAll');
+  const model = getPendingProjectSpaceDialog()?.model as { items: Array<{ id: string }> };
+  assert.deepEqual(model.items.map((i) => i.id), ['i-personal'], 'new companion identity is not flagged as foreign');
+  assert.equal(created.length, 0, 'no personal identity created before confirmation');
+
+  // Cancel -> zero orphaned identities!
+  await answerDialog('cancel');
+  assert.equal(created.length, 0, 'cancel leaves zero created identities');
+  assert.equal(saved.length, 0, 'cancel does not save host');
+
+  // Confirm -> identity is listed in Freedom and created post-confirmation!
+  await clickSaveBtn();
+  await answerDialog('confirm');
+  assert.equal(created.length, 1);
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].rdpConfig?.identityId, created[0].id);
+  const listedIds = JSON.parse(window.localStorage.getItem(clowderProjectLocalStorageKey('team', 'space_members_v1')) ?? '{}').identities as string[];
+  assert.ok(listedIds.includes(created[0].id), 'companion identity is listed in Freedom');
+  await view.unmount();
+
+  // Storage-full failure on listCreated must abort cleanly (no identity created, no onSave)!
+  setUp();
+  const savedOnFull: Host[] = [];
+  const createdOnFull: Identity[] = [];
+  const fullView = await mount(React.createElement(HostDetailsPanel, {
+    ...hostPanel(host('h-project', 'Freedom', {
+      rdpConfig: { enabled: true, port: 3389, useHostCredentials: false },
+    }), (item) => savedOnFull.push(item)).props,
+    onCreateIdentity: (item: Identity) => { createdOnFull.push(item); },
+  }));
+  const fullRdpTab = fullView.container.querySelector<HTMLButtonElement>('button[data-primary-protocol="rdp"]');
+  assert.ok(fullRdpTab);
+  await act(async () => { fullRdpTab.click(); });
+  await flush();
+  const fullRdpPassword = fullView.container.querySelector<HTMLInputElement>('input[type="password"]');
+  assert.ok(fullRdpPassword);
+  await act(async () => {
+    const setValue = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!;
+    setValue.call(fullRdpPassword, 'storage-full-secret');
+    fullRdpPassword.dispatchEvent(new window.Event('input', { bubbles: true }));
+  });
+  await flush();
+  const origSetItem = window.Storage.prototype.setItem;
+  window.Storage.prototype.setItem = () => { throw new DOMException('Storage full', 'QuotaExceededError'); };
+  try {
+    const saveBtn = [...fullView.container.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === 'Save');
+    assert.ok(saveBtn);
+    await act(async () => { saveBtn.click(); });
+    await flush();
+    assert.equal(getPendingProjectSpaceDialog()?.model.kind, 'notice');
+    await answerDialog('cancel');
+  } finally {
+    window.Storage.prototype.setItem = origSetItem;
+  }
+  assert.equal(createdOnFull.length, 0, 'storageFull aborts before creating identity');
+  assert.equal(savedOnFull.length, 0, 'storageFull aborts before saving host');
+  await fullView.unmount();
+});
+
+test('group editor: cancel rollback preserves SSH authMethod/picker & RDP manual draft, and defers manual RDP identity until spaceGuard confirms', async () => {
+  setUp({
+    keys: [key('k-project', { label: 'project key' }), key('k-personal', { label: 'my key' })],
+    identities: [
+      identity('i-project', { label: 'project login', password: 'pw1' }),
+      identity('i-personal', { label: 'my login', password: 'pw2', domain: 'HOME' }),
+    ],
+  });
+  const saved: Array<{ authMethod?: string; rdpConfig?: { identityId?: string } }> = [];
+  const created: Identity[] = [];
+  const view = await mount(React.createElement(GroupDetailsPanel, {
+    groupPath: 'Freedom',
+    config: { path: 'Freedom', protocol: 'ssh', identityFileId: undefined, telnetIdentityId: 'i-personal', rdpConfig: { enabled: true } },
+    availableKeys: vault.keys,
+    identities: vault.identities,
+    onCreateIdentity: (item: Identity) => {
+      created.push(item);
+      vault.identities = [...vault.identities, item];
+      publish();
+    },
+    proxyProfiles: [],
+    allHosts: vault.hosts,
+    groups: ['Freedom', 'Private'],
+    terminalThemeId: 'default',
+    terminalFontSize: 14,
+    onSave: (cfg) => { saved.push(cfg as never); },
+    onCancel: () => {},
+  }));
+
+  // 1. Cancel cross-space SSH key pick -> picker stays open & authMethod stays auto (not mutated to key)!
+  const clickBtn = async (text: string) => {
+    const btn = [...window.document.querySelectorAll<HTMLButtonElement>('button')].find((item) => item.textContent?.trim() === text);
+    assert.ok(btn, `button «${text}»`);
+    await act(async () => { btn.click(); });
+    await flush();
+  };
+  await clickBtn('Key, Certificate, Local Key File');
+  await clickBtn('Key');
+  const search = window.document.querySelector<HTMLInputElement>('input[placeholder="Search keys..."]');
+  assert.ok(search, 'group key picker');
+  await act(async () => {
+    search.focus();
+    const setValue = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!;
+    setValue.call(search, 'my key');
+    search.dispatchEvent(new window.Event('input', { bubbles: true }));
+  });
+  await flush();
+  for (const keyName of ['ArrowDown', 'Enter']) {
+    await act(async () => {
+      search.dispatchEvent(new window.KeyboardEvent('keydown', { key: keyName, bubbles: true }));
+    });
+  }
+  await flush();
+  assert.equal(getPendingProjectSpaceDialog()?.model.kind, 'addOne');
+  assert.ok(window.document.querySelector('input[placeholder="Search keys..."]'), 'key picker stays open while dialog is pending');
+  await answerDialog('cancel');
+  assert.ok(window.document.querySelector('input[placeholder="Search keys..."]'), 'key picker stays open after cancel');
+  const authCombobox = view.container.querySelector<HTMLElement>('[role="combobox"][aria-label="Login method"]');
+  assert.match(authCombobox?.textContent ?? '', /Automatic/, 'authMethod was not mutated to Key on cancel');
+
+  // 2. Switch to RDP tab, enter manual password draft, pick personal identity -> cancel keeps manual draft!
+  const rdpTab = view.container.querySelector<HTMLButtonElement>('button[data-group-protocol="rdp"]');
+  assert.ok(rdpTab);
+  await act(async () => { rdpTab.click(); });
+  await flush();
+  const rdpUser = [...view.container.querySelectorAll<HTMLInputElement>('input')].find(
+    (input) => /DOMAIN|user/i.test(input.placeholder),
+  );
+  const rdpPassword = view.container.querySelector<HTMLInputElement>('input[type="password"]');
+  assert.ok(rdpUser && rdpPassword);
+  await act(async () => {
+    const setValue = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!;
+    setValue.call(rdpPassword, 'group-rdp-secret');
+    rdpPassword.dispatchEvent(new window.Event('input', { bubbles: true }));
+    rdpUser.focus();
+    rdpUser.dispatchEvent(new window.FocusEvent('focus', { bubbles: true }));
+    rdpUser.dispatchEvent(new window.FocusEvent('focusin', { bubbles: true }));
+  });
+  await flush();
+  const personalIdentityBtn = [...window.document.querySelectorAll<HTMLButtonElement>('button')].find(
+    (btn) => btn.textContent?.includes('my login'),
+  );
+  assert.ok(personalIdentityBtn);
+  await act(async () => {
+    personalIdentityBtn.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true }));
+  });
+  await flush();
+  assert.equal(getPendingProjectSpaceDialog()?.model.kind, 'addOne');
+  await answerDialog('cancel');
+  assert.equal(rdpPassword.value, 'group-rdp-secret', 'cancel preserves group manual RDP password draft');
+
+  // 3. Save group -> addAll dialog opens (for telnetIdentityId: i-personal); cancel creates zero identities, confirm lists & creates post-confirmation!
+  const clickSave = async () => {
+    const btn = [...view.container.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === 'Save');
+    assert.ok(btn);
+    await act(async () => { btn.click(); });
+    await flush();
+  };
+  await clickSave();
+  assert.equal(getPendingProjectSpaceDialog()?.model.kind, 'addAll');
+  assert.equal(created.length, 0, 'no identity created before save confirmation');
+  await answerDialog('cancel');
+  assert.equal(created.length, 0, 'cancel creates zero identities');
+  assert.equal(saved.length, 0);
+
+  await clickSave();
+  await answerDialog('confirm');
+  assert.equal(created.length, 1);
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].authMethod, undefined, 'cancelled SSH key pick never leaked authMethod into saved config');
+  assert.equal(saved[0].rdpConfig?.identityId, created[0].id);
+  const listedIds = JSON.parse(window.localStorage.getItem(clowderProjectLocalStorageKey('team', 'space_members_v1')) ?? '{}').identities as string[];
+  assert.ok(listedIds.includes(created[0].id), 'created group RDP identity is listed in Freedom');
+  await view.unmount();
 });

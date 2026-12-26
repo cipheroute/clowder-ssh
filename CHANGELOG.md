@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [2.0.0]
 
-Initial public release of **Clowder**, forked from [Netcatty](https://github.com/binaricat/Netcatty) 1.1.83 (`GPL-3.0-or-later`), adding zero-knowledge 3-tier team and personal sync, 1-click VPS server deployment, selectable sync categories, and native Linux tiling window manager support.
+Initial public release of **Clowder**, forked from [Netcatty](https://github.com/binaricat/Netcatty) v1.2.4 (`GPL-3.0-or-later`), adding zero-knowledge 3-tier team and personal sync, 1-click VPS server deployment, selectable sync categories, and native Linux tiling window manager support.
 
 ### Added
 
@@ -25,8 +25,9 @@ Initial public release of **Clowder**, forked from [Netcatty](https://github.com
   - Automatic Linux tiling WM detection (`Hyprland`, `Sway`, `i3`, `Niri`, `River`, `bspwm`, `dwl`, `Awesome`, `Qtile`, `Xmonad`) with compact minimum window dimensions (`380×320`), embedded in-window Settings, and clean chromeless header controls (`CLOWDER_HIDE_WINDOW_CONTROLS` override).
   - Automatic D-Bus `org.freedesktop.secrets` detection (`--password-store=gnome-libsecret`) for `safeStorage` on standalone Wayland/X11 sessions.
 - **Complete English & Russian Localization:** 100% key and placeholder parity across all sync, deployment, category, and workspace surfaces.
+- **Upstream Base (Netcatty v1.2.4):** Electron 45.5 runtime with sandboxed preload, SDK v2 plugin architecture, OpenSSH config export, RDP/VNC session recording, and Git compose bar support.
 - **Automated Verification Suite:** 25 `fast-check` property-based invariants (10,800 randomized trials), real headless Electron 3-profile E2E suite, real Go server + `install.sh` sandbox E2E suite, and Go `-race` tests.
 
 ### Attribution
 
-- Built on top of [Netcatty 1.1.83](https://github.com/binaricat/Netcatty) by binaricat under the GNU General Public License v3.0 or later (`GPL-3.0-or-later`).
+- Built on top of [Netcatty v1.2.4](https://github.com/binaricat/Netcatty) by binaricat under the GNU General Public License v3.0 or later (`GPL-3.0-or-later`).

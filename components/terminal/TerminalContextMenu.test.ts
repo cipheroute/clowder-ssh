@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import en from "../../application/i18n/locales/en.ts";
 import ru from "../../application/i18n/locales/ru.ts";
 import es from "../../application/i18n/locales/es.ts";
+import ar from "../../application/i18n/locales/ar.ts";
 import zhCN from "../../application/i18n/locales/zh-CN.ts";
 import { markMiddleClickContextMenuEvent } from "./runtime/middleClickBehavior.ts";
 import * as terminalContextMenu from "./TerminalContextMenu.tsx";
@@ -46,9 +47,15 @@ const shouldOpenTerminalContextMenu = (
       terminalMouseTrackingMode?: string;
       showReconnectAction?: boolean;
       forceMenuInAlternateScreen?: boolean;
+      isComposeBarTarget?: boolean;
     }) => boolean;
   }
 ).shouldOpenTerminalContextMenu;
+const isComposeBarContextMenuTarget = (
+  terminalContextMenu as {
+    isComposeBarContextMenuTarget?: (target: EventTarget | null) => boolean;
+  }
+).isComposeBarContextMenuTarget;
 const shouldRenderTerminalContextMenuContent = (
   terminalContextMenu as {
     shouldRenderTerminalContextMenuContent?: (options: {
@@ -113,7 +120,7 @@ test("shows upload clipboard image context menu action when a handler exists", (
 });
 
 test("localizes the upload clipboard image context menu label", () => {
-  const locales = { en, ru, es, "zh-CN": zhCN };
+  const locales = { en, ru, es, "zh-CN": zhCN, ar };
   const keys = [
     "terminal.menu.uploadClipboardImage",
     "terminal.clipboardImageUpload.noImage",
@@ -488,4 +495,25 @@ test("opens Shift right-click menu content for all right-click modes while mouse
     }),
     false,
   );
+});
+
+test("excludes compose bar targets from terminal context menu and right-click paste decisions", () => {
+  assert.equal(typeof shouldOpenTerminalContextMenu, "function");
+  assert.equal(typeof isComposeBarContextMenuTarget, "function");
+
+  for (const rightClickBehavior of ["context-menu", "paste", "select-word"] as const) {
+    assert.equal(
+      shouldOpenTerminalContextMenu({
+        event: {
+          shiftKey: true,
+          nativeEvent: {} as MouseEvent,
+        },
+        rightClickBehavior,
+        isComposeBarTarget: true,
+      }),
+      false,
+    );
+  }
+
+  assert.equal(isComposeBarContextMenuTarget(null), false);
 });

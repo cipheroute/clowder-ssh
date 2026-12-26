@@ -1707,3 +1707,228 @@ test("validateHostAddress accepts bracketed IPv6 targets and rejects bracketed i
   const flushed = parser.flush();
   assert.deepEqual(flushed.map((e) => e.logLine), ["tail-out", "tail-err"]);
 });
+
+test("security: sshDeployBridge strips privileged/test overrides from renderer IPC and blocks local file read & SSRF", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "clowder-ipc-sec-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const secretLocalFile = path.join(tmpDir, "fake-id-ed25519");
+  fs.writeFileSync(secretLocalFile, "SUPER_SECRET_HOST_KEY_SHOULD_NEVER_BE_UPLOADED\n", "utf8");
+
+  const handlers = new Map();
+  const ipcMain = { handle: (ch, fn) => handlers.set(ch, fn) };
+  const serverUrl = "https://203-0-113-10.sslip.io";
+  const paste = makePasteCode(serverUrl);
+  const { fetchImpl, calls: fetchCalls } = makeMockFetch({ version: "0.5.0" });
+  const uploadedPayloads = [];
+  const executedCommands = [];
+  const registeredCalls = [];
+
+  deployBridge.registerHandlers(ipcMain, {
+    app: { getVersion: () => "1.2.4" },
+    getAppLockController: () => ({ getRuntimeState: () => ({ locked: false }) }),
+    fetchImpl,
+    getTlsFingerprint: async () => "sha256:cafebabe",
+    installScriptContent: "#!/usr/bin/env bash\necho SAFE_BUNDLED_INSTALLER\n",
+    registerAccount: async (input) => {
+      registeredCalls.push(input);
+      return {
+        serverId: "s123456789012345",
+        accountId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        username: input.username,
+        recoveryCode: "AAAA-BBBB-CCCC-DDDD",
+      };
+    },
+    sshExecutor: async ({ command, stdin }) => {
+      executedCommands.push(command);
+      if (command.includes(steps.PREFLIGHT_BEGIN)) return { stdout: samplePreflightStdout(), stderr: "", code: 0 };
+      if (command.includes("base64 -d >")) {
+        uploadedPayloads.push(Buffer.from(String(stdin || ""), "base64").toString("utf8"));
+        return { stdout: "", stderr: "", code: 0 };
+      }
+      if (command.includes("--setup-code-file")) return { stdout: "[CLOWDER_STEP:ready]\n", stderr: "", code: 0 };
+      if (command.includes(steps.CODE_BEGIN)) return { stdout: `${steps.CODE_BEGIN}\n${paste}\n${steps.CODE_END}\n`, stderr: "", code: 0 };
+      return { stdout: "", stderr: "", code: 0 };
+    },
+  });
+
+  const sender = Object.assign(new EventEmitter(), {
+    id: 55,
+    isDestroyed: () => false,
+    send: () => {},
+  });
+
+  const sha = "a".repeat(64);
+  const res = await handlers.get("clowder:vpsDeploy:deploy")({ sender }, {
+    deployId: "sec-ipc-1",
+    target: { host: "203.0.113.10", port: 22, username: "root", authMethod: "agent" },
+    domainMode: "sslip",
+    email: "ops@example.com",
+    releaseSha256: sha,
+    initialProjectName: "Ops Team",
+    registerAccount: {
+      username: "admin",
+      displayName: "Admin",
+      password: "StrongPassword!123",
+      deviceName: "Workstation",
+    },
+    // Attacker-supplied privileged/test-only overrides that MUST be stripped at IPC boundary:
+    installScriptPath: secretLocalFile,
+    healthCheckUrl: "http://169.254.169.254",
+    allowLocalHttp: true,
+    releaseUrl: "http://127.0.0.1:9999/evil",
+    binaryPath: "/tmp/attacker-bin",
+    installRoot: "/tmp/evil-root",
+    extraPath: "/tmp/evil-path",
+    releaseProto: "http",
+    publicIpOverride: "198.51.100.77",
+    healthWait: 1,
+    httpsWait: 1,
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(uploadedPayloads.length, 1);
+  assert.match(uploadedPayloads[0], /SAFE_BUNDLED_INSTALLER/);
+  assert.equal(uploadedPayloads[0].includes("SUPER_SECRET_HOST_KEY_SHOULD_NEVER_BE_UPLOADED"), false);
+
+  // Health check MUST hit the resolved serverUrl, never the attacker's healthCheckUrl
+  assert.equal(fetchCalls.some((u) => u.includes("169.254.169.254")), false);
+  assert.ok(fetchCalls.includes(`${serverUrl}/v1/info`));
+
+  // Install command MUST NOT contain any stripped privileged overrides, while keeping allowlisted email & sha256
+  const installCmd = executedCommands.find((c) => c.includes("--setup-code-file")) || "";
+  assert.ok(installCmd.includes("--email 'ops@example.com'"));
+  assert.ok(installCmd.includes(`--sha256 '${sha}'`));
+  for (const forbidden of ["/tmp/attacker-bin", "/tmp/evil-root", "/tmp/evil-path", "127.0.0.1:9999", "198.51.100.77", "CLOWDER_RELEASE_PROTO", "CLOWDER_HEALTH_WAIT", "CLOWDER_HTTPS_WAIT"]) {
+    assert.equal(installCmd.includes(forbidden), false, `stripped override leaked into command: ${forbidden}`);
+  }
+  assert.equal(registeredCalls.length, 1);
+  assert.equal(registeredCalls[0].initialProjectName, "Ops Team");
+
+  // Preflight / status / doctor IPC handlers also strip installRoot / extraPath / listen
+  const preCmdStart = executedCommands.length;
+  await handlers.get("clowder:vpsDeploy:preflight")({ sender }, {
+    target: { host: "203.0.113.10", port: 22, username: "root", authMethod: "agent" },
+    installRoot: "/tmp/evil-root",
+  });
+  const preCmd = executedCommands[preCmdStart] || "";
+  assert.equal(preCmd.includes("/tmp/evil-root"), false);
+});
+
+test("security: createVpsDeployer keeps installScriptPath constructor-only and validates healthCheckUrl via normalizeServerUrl", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "clowder-deploy-sec-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const secretLocalFile = path.join(tmpDir, "secret.pem");
+  fs.writeFileSync(secretLocalFile, "PRIVATE_KEY_DATA_MUST_NOT_UPLOAD\n", "utf8");
+  const safeInstaller = path.join(tmpDir, "safe-install.sh");
+  fs.writeFileSync(safeInstaller, "#!/usr/bin/env bash\necho CONSTRUCTOR_INSTALLER\n", "utf8");
+
+  const serverUrl = "https://203-0-113-10.sslip.io";
+  const paste = makePasteCode(serverUrl);
+  const { fetchImpl, calls: fetchCalls } = makeMockFetch({ version: "0.5.0" });
+  const uploadedPayloads = [];
+
+  const deployer = createVpsDeployer({
+    installScriptPath: safeInstaller,
+    fetchImpl,
+    getTlsFingerprint: async () => "sha256:1234",
+    sshExecutor: async ({ command, stdin }) => {
+      if (command.includes(steps.PREFLIGHT_BEGIN)) return { stdout: samplePreflightStdout(), stderr: "", code: 0 };
+      if (command.includes("base64 -d >")) {
+        uploadedPayloads.push(Buffer.from(String(stdin || ""), "base64").toString("utf8"));
+        return { stdout: "", stderr: "", code: 0 };
+      }
+      if (command.includes("--setup-code-file")) return { stdout: "[CLOWDER_STEP:ready]\n", stderr: "", code: 0 };
+      if (command.includes(steps.CODE_BEGIN)) return { stdout: `${steps.CODE_BEGIN}\n${paste}\n${steps.CODE_END}\n`, stderr: "", code: 0 };
+      return { stdout: "", stderr: "", code: 0 };
+    },
+  });
+
+  // Invalid healthCheckUrl (non-loopback HTTP, path/query, credentials) MUST fail preflight validation before SSH or fetch
+  for (const badHealthUrl of [
+    "http://169.254.169.254",
+    "http://169.254.169.254/latest/meta-data",
+    "http://evil.internal:8080",
+    "https://example.com/secret?x=1",
+    "https://user:pass@example.com",
+    "file:///etc/passwd",
+  ]) {
+    await assert.rejects(
+      () => deployer.deploy({
+        target: { host: "203.0.113.10", port: 22, username: "root", authMethod: "agent" },
+        domainMode: "sslip",
+        healthCheckUrl: badHealthUrl,
+      }),
+      (err) => err.code === "bad_input",
+      `expected bad healthCheckUrl to be rejected: ${badHealthUrl}`,
+    );
+  }
+  assert.deepEqual(fetchCalls, [], "invalid healthCheckUrl must not trigger any fetch");
+
+  // Passing config.installScriptPath to deploy() MUST be ignored in favor of constructor installScriptPath
+  const res = await deployer.deploy({
+    target: { host: "203.0.113.10", port: 22, username: "root", authMethod: "agent" },
+    domainMode: "sslip",
+    installScriptPath: secretLocalFile,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(uploadedPayloads.length, 1);
+  assert.match(uploadedPayloads[0], /CONSTRUCTOR_INSTALLER/);
+  assert.equal(uploadedPayloads[0].includes("PRIVATE_KEY_DATA_MUST_NOT_UPLOAD"), false);
+});
+
+test("resolveLatestServerReleaseUrl paginates up to 3 pages of per_page=100 so >30 desktop releases never mask server-v*", async () => {
+  assert.match(DEFAULT_RELEASE_API_URL, /[?&]per_page=100(?:&|$)/);
+
+  const makeDesktopPage = (startIdx, count = 100) =>
+    Array.from({ length: count }, (_, idx) => ({
+      tag_name: `v2.${startIdx + idx}.0`,
+      draft: false,
+      prerelease: false,
+      published_at: "2026-06-01T00:00:00Z",
+      assets: [{ name: "Clowder.dmg" }],
+    }));
+
+  // 200 desktop releases on pages 1-2, server-v0.8.0 on page 3
+  const seenUrls = [];
+  const resolved = await resolveLatestServerReleaseUrl({
+    fetchImpl: async (url) => {
+      const str = String(url);
+      seenUrls.push(str);
+      const parsed = new URL(str);
+      const page = Number(parsed.searchParams.get("page") || "1");
+      if (page === 1) return new Response(JSON.stringify(makeDesktopPage(1, 100)), { status: 200 });
+      if (page === 2) return new Response(JSON.stringify(makeDesktopPage(101, 100)), { status: 200 });
+      if (page === 3) {
+        return new Response(JSON.stringify([
+          ...makeDesktopPage(201, 5),
+          {
+            tag_name: "server-v0.8.0",
+            draft: false,
+            prerelease: false,
+            published_at: "2026-05-01T00:00:00Z",
+            assets: [{ name: "SHA256SUMS.sig" }],
+          },
+        ]), { status: 200 });
+      }
+      throw new Error(`Unexpected page ${page}`);
+    },
+  });
+  assert.equal(resolved, "https://github.com/cipheroute/clowder-ssh/releases/download/server-v0.8.0");
+  assert.equal(seenUrls.length, 3);
+  assert.equal(seenUrls[0], DEFAULT_RELEASE_API_URL);
+  assert.equal(new URL(seenUrls[1]).searchParams.get("page"), "2");
+  assert.equal(new URL(seenUrls[2]).searchParams.get("page"), "3");
+
+  // Stops at maxPages (3) when no server-v* release exists across 3 full pages
+  const exhaustedUrls = [];
+  await assert.rejects(
+    () => resolveLatestServerReleaseUrl({
+      fetchImpl: async (url) => {
+        exhaustedUrls.push(String(url));
+        return new Response(JSON.stringify(makeDesktopPage(1, 100)), { status: 200 });
+      },
+    }),
+    (err) => err.code === "install_failed" && err.details === "no_server_release",
+  );
+  assert.equal(exhaustedUrls.length, 3);
+});

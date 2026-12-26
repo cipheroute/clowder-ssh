@@ -95,7 +95,8 @@ async function runElectronWorker() {
 
   const distDir = path.resolve(process.env.CLOWDER_E2E_DIST_DIR || path.join(REPO_ROOT, "dist"));
   const electronDir = path.join(REPO_ROOT, "electron");
-  const preloadPath = path.join(electronDir, "preload.cjs");
+  const { resolvePreloadPath, resolvePreloadWebPreferences } = require(path.join(electronDir, "preloadPath.cjs"));
+  const preloadPath = resolvePreloadPath(electronDir);
   const profileName = process.env.CLOWDER_E2E_PROFILE || "worker";
 
   app.on("window-all-closed", () => {});
@@ -349,7 +350,7 @@ async function runElectronWorker() {
         preload: preloadPath,
         contextIsolation: true,
         nodeIntegration: false,
-        sandbox: false,
+        ...resolvePreloadWebPreferences(preloadPath),
       },
     });
     windows.set(name, win);
@@ -357,15 +358,7 @@ async function runElectronWorker() {
 
     if (!bridgesInitialized) {
       bridgesInitialized = true;
-      getWindowManager().registerWindowHandlers(ipcMain, electronModule, {
-        app,
-        preload: preloadPath,
-        devServerUrl: undefined,
-        isDev: false,
-        isMac: false,
-        electronDir,
-        appIcon: appIconManager.getAppIconPath(REPO_ROOT),
-      });
+      getWindowManager().registerWindowHandlers(ipcMain, electronModule.nativeTheme);
       registerBridges(win);
       // Avoid popping a real Settings BrowserWindow when UI smoke clicks TeamSyncButton
       ipcMain.removeHandler("netcatty:settings:open");

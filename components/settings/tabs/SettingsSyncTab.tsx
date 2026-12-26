@@ -7,7 +7,7 @@ import type { ProjectAIRules, ProjectSftpBookmark } from "../../../domain/projec
 import type { SyncPayload } from "../../../domain/sync";
 import {
   buildCloudSyncPayload,
-  applySyncPayload,
+  prepareSyncPayloadApply,
   getEffectivePortForwardingRulesForSync,
   prepareLocalVaultPayloadApply,
 } from "../../../application/syncPayload";
@@ -17,7 +17,7 @@ import {
 } from "../../../application/localVaultBackups";
 import { buildTeamSyncLocalData } from "../../../application/state/teamSyncApply";
 import { usePersonalApplyVault, withPersonalApplyMarks } from "../../../application/state/projects/projectOtherDevice"; // Fork (clowder projects, 3.22, 3.23)
-import type { SyncableVaultData } from "../../../application/syncPayload";
+import type { AiSessionSyncBaseline, SyncableVaultData } from "../../../application/syncPayload";
 import { useI18n } from "../../../application/i18n/I18nProvider";
 import { getEffectiveKnownHosts } from "../../../infrastructure/syncHelpers";
 import { CloudSyncSettings } from "../../CloudSyncSettings";
@@ -99,36 +99,49 @@ export default function SettingsSyncTab(props: SettingsSyncTabProps) {
   // The vault the marks compare with: none until this window's vault loaded,
   // and only once this window shows the last vault writes.
   const readPersonalApplyVault = usePersonalApplyVault(vaultReady ? vault : null);
+
+  const onPrepareMigrationPayload = useCallback(
+    async (payload: SyncPayload, aiSessionBaseline?: AiSessionSyncBaseline) => {
+      const applyPreparedPayload = await prepareSyncPayloadApply(payload, {
+        importVaultData: importDataFromString,
+        importPortForwardingRules,
+        onSettingsApplied,
+      }, { currentHosts: vault.hosts, aiSessionBaseline });
+      return () => withPersonalApplyMarks({ payload, readVault: readPersonalApplyVault }, applyPreparedPayload);
+    },
+    [importDataFromString, importPortForwardingRules, onSettingsApplied, readPersonalApplyVault, vault.hosts],
+  );
+
   const applyPersonalPayload = useCallback(
-    (payload: SyncPayload, protect?: { commitReplica?: () => Promise<void> }) =>
-      withPersonalApplyMarks({ payload, readVault: readPersonalApplyVault }, () => {
-        const apply = async () => {
-          await applySyncPayload(payload, {
-            importVaultData: importDataFromString,
-            importPortForwardingRules,
-            onSettingsApplied,
-          }, { currentHosts: vault.hosts });
-          await protect?.commitReplica?.();
-        };
-        return protect
-          ? applyProtectedSyncPayload({
-            buildPreApplyPayload: onBuildLocalPayload,
-            applyPayload: apply,
-            translateProtectiveBackupFailure: (message) =>
-              formatProtectiveBackupFailureMessage(t, message),
-          })
-          : apply();
-      }),
+    (
+      payload: SyncPayload,
+      aiSessionBaseline?: AiSessionSyncBaseline,
+      commitReplica?: () => Promise<void>,
+    ) =>
+      withPersonalApplyMarks({ payload, readVault: readPersonalApplyVault }, () =>
+        applyProtectedSyncPayload({
+          buildPreApplyPayload: onBuildLocalPayload,
+          prepareApply: async () => {
+            const applyPreparedPayload = await prepareSyncPayloadApply(payload, {
+              importVaultData: importDataFromString,
+              importPortForwardingRules,
+              onSettingsApplied,
+            }, { currentHosts: vault.hosts, aiSessionBaseline });
+            return async () => {
+              await applyPreparedPayload();
+              await commitReplica?.();
+            };
+          },
+          translateProtectiveBackupFailure: (message) =>
+            formatProtectiveBackupFailureMessage(t, message),
+        }),
+      ),
     [importDataFromString, importPortForwardingRules, onBuildLocalPayload, onSettingsApplied, readPersonalApplyVault, t, vault.hosts],
   );
 
-  const onApplyMigrationPayload = useCallback(
-    (payload: SyncPayload) => applyPersonalPayload(payload),
-    [applyPersonalPayload],
-  );
-
   const onApplyPayload = useCallback(
-    (payload: SyncPayload) => applyPersonalPayload(payload, {}),
+    (payload: SyncPayload, aiSessionBaseline?: AiSessionSyncBaseline) =>
+      applyPersonalPayload(payload, aiSessionBaseline),
     [applyPersonalPayload],
   );
 
@@ -136,7 +149,8 @@ export default function SettingsSyncTab(props: SettingsSyncTabProps) {
     (
       payload: SyncPayload,
       commitReplica: () => Promise<void>,
-    ) => applyPersonalPayload(payload, { commitReplica }),
+      aiSessionBaseline?: AiSessionSyncBaseline,
+    ) => applyPersonalPayload(payload, aiSessionBaseline, commitReplica),
     [applyPersonalPayload],
   );
 
@@ -182,7 +196,7 @@ export default function SettingsSyncTab(props: SettingsSyncTabProps) {
           <CloudSyncSettings
             onBuildPayload={onBuildPayload}
             onBuildLocalPayload={onBuildLocalPayload as unknown as () => SyncPayload}
-            onApplyMigrationPayload={onApplyMigrationPayload}
+            onPrepareMigrationPayload={onPrepareMigrationPayload}
             onApplyPayload={onApplyPayload}
             onApplyConvergentPayload={onApplyConvergentPayload}
             onApplyLocalPayload={onApplyLocalPayload}

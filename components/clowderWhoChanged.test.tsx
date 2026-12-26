@@ -343,7 +343,13 @@ test('A6 7.7: the notices of a round become toasts once per window', async () =>
 
 test('A6 7.6: the cards that carry the mark — the hosts of the Vault (list, grid, tree), keys, identities, proxies; not the terminal side panel', () => {
   const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
-  assert.equal((read('./vault/VaultHostListSection.tsx').match(/<ProjectAuthorBadge target=\{\{ kind: "hosts"/g) ?? []).length, 4);
+  // In v1.2.4 all 4 Vault host card sections (pinned, recent, grouped, main) render via VaultHostCard.
+  assert.match(read('./vault/VaultHostCard.tsx'), /<ProjectAuthorBadge target=\{\{ kind: "hosts"/);
+  const hostList = read('./vault/VaultHostListSection.tsx');
+  assert.match(hostList, /<VaultHostCard\b/);
+  for (const section of ['"pinned"', '"recent"', '"grouped"', '"main"']) {
+    assert.ok(hostList.includes(`renderHostCard(host, ${section}`), `VaultHostListSection renders ${section} via VaultHostCard`);
+  }
   assert.match(read('./HostTreeView.tsx'), /<ProjectAuthorBadge target=\{\{ kind: 'hosts'/);
   assert.match(read('./keychain/KeyCard.tsx'), /<ProjectAuthorTitle target=\{\{ kind: 'keys'/);
   assert.match(read('./keychain/IdentityCard.tsx'), /<ProjectAuthorTitle target=\{\{ kind: 'identities'/);

@@ -83,16 +83,11 @@ function createElectronStub() {
     }
   }
 
-  return {
+  const electronModule = {
     Tray: FakeTray,
     Menu: {
       buildFromTemplate(template) {
         return { template };
-      },
-    },
-    BrowserWindow: {
-      getAllWindows() {
-        return [];
       },
     },
     globalShortcut: {
@@ -128,6 +123,8 @@ function createElectronStub() {
       quit() {},
     },
   };
+  installFakeTrayPanelWindow(electronModule);
+  return electronModule;
 }
 
 function createAppLockControllerStub(initialState = { locked: false, reason: null }) {
@@ -547,6 +544,41 @@ test("tray session menu reveal cancels a pending fullscreen hide before focusing
   });
 });
 
+test("tray menu click on a popped-out tab does not focus or show the hidden main window", async () => {
+  const bridge = loadBridge();
+  const electronModule = createElectronStub();
+  const win = new FakeWindow({ visible: false });
+  electronModule.BrowserWindow.getAllWindows = () => [win];
+  bridge.init({ electronModule, getMainWindow: () => win });
+  const ipcMain = createIpcMainStub();
+  bridge.registerHandlers(ipcMain);
+
+  await withPlatform("linux", async () => {
+    await ipcMain.handlers.get("netcatty:tray:setCloseToTray")(null, { enabled: true });
+    await ipcMain.handlers.get("netcatty:tray:updateMenuData")(null, {
+      sessions: [{
+        id: "s-pop",
+        label: "prod",
+        hostLabel: "prod.example",
+        status: "connected",
+        aiHidden: false,
+        poppedOut: true,
+      }],
+    });
+
+    const sessionItem = bridge.getTray().contextMenu.template
+      .filter((item) => typeof item.click === "function")
+      .find((item) => String(item.label).includes("prod.example"));
+    assert.ok(sessionItem);
+    sessionItem.click();
+    await Promise.resolve();
+
+    assert.equal(win.showCalls, 0);
+    assert.deepEqual(win.sentMessages, [["netcatty:tray:focusSession", "s-pop"]]);
+    bridge.cleanup();
+  });
+});
+
 test("tray port-forward menu reveal cancels a pending fullscreen hide before toggling", async () => {
   await withPatchedTimers(async ({ flushNextTimer, getPendingTimerCount }) => {
     const bridge = loadBridge();
@@ -765,14 +797,8 @@ test("tray icon event registration is platform-dependent", async () => {
 
     const win = new FakeWindow();
     win.minimized = true;
-    const initializedElectronModule = {
-        ...createElectronStub(),
-        BrowserWindow: {
-          getAllWindows() {
-            return [win];
-          },
-        },
-      };
+    const initializedElectronModule = createElectronStub();
+    initializedElectronModule.BrowserWindow.getAllWindows = () => [win];
     bridge.init({
       electronModule: initializedElectronModule,
       getMainWindow: () => win,
@@ -808,14 +834,8 @@ test("tray icon event registration is platform-dependent", async () => {
     const appLockController = createAppLockControllerStub();
     const win = new FakeWindow();
     win.minimized = true;
-    const initializedElectronModule = {
-        ...createElectronStub(),
-        BrowserWindow: {
-          getAllWindows() {
-            return [win];
-          },
-        },
-      };
+    const initializedElectronModule = createElectronStub();
+    initializedElectronModule.BrowserWindow.getAllWindows = () => [win];
     bridge.init({
       electronModule: initializedElectronModule,
       getMainWindow: () => win,
@@ -1481,6 +1501,93 @@ test("toggleWindowVisibility focuses visible-but-unfocused windows via showAndFo
   });
 });
 
+function installFakeTrayPanelWindow(electronModule, { getBoundsSize } = {}) {
+  class FakePanelWindow extends EventEmitter {
+    constructor(opts = {}) {
+      super();
+      FakePanelWindow.instances.push(this);
+      this.opts = opts;
+      this.bounds = {
+        x: 0,
+        y: 0,
+        width: opts.width,
+        height: opts.height,
+      };
+      this.setBoundsCalls = [];
+      this.loadURLCalls = [];
+      this.showCalls = 0;
+      this.focusCalls = 0;
+      this.destroyed = false;
+      this.visible = false;
+      const webContents = new EventEmitter();
+      webContents.send = () => {};
+      webContents.windowOpenHandler = null;
+      webContents.setWindowOpenHandler = (handler) => {
+        webContents.windowOpenHandler = handler;
+      };
+      this.webContents = webContents;
+    }
+
+    async loadURL(url) {
+      this.loadURLCalls.push(url);
+    }
+    getBounds() {
+      if (getBoundsSize) return { ...this.bounds, ...getBoundsSize };
+      return { ...this.bounds };
+    }
+    setBounds(next) {
+      this.setBoundsCalls.push({ ...next });
+      this.bounds = { ...this.bounds, ...next };
+    }
+    isDestroyed() {
+      return this.destroyed;
+    }
+    isVisible() {
+      return this.visible;
+    }
+    show() {
+      this.showCalls += 1;
+      this.visible = true;
+      this.emit("show");
+    }
+    hide() {
+      this.visible = false;
+      this.emit("hide");
+    }
+    focus() {
+      this.focusCalls += 1;
+    }
+    destroy() {
+      this.destroyed = true;
+      this.emit("closed");
+    }
+  }
+
+  FakePanelWindow.instances = [];
+  FakePanelWindow.getAllWindows = () => [];
+  electronModule.BrowserWindow = FakePanelWindow;
+  return FakePanelWindow;
+}
+
+test("createTray stays single-window and does not preload a tray panel window", async () => {
+  await withPlatform("win32", async () => {
+    const bridge = loadBridge();
+    const electronModule = createElectronStub();
+    const FakePanelWindow = electronModule.BrowserWindow;
+    bridge.init({ electronModule, getMainWindow: () => null });
+
+    try {
+      bridge.createTray();
+
+      assert.ok(bridge.getTray());
+      assert.equal(FakePanelWindow.instances.length, 0);
+      assert.equal(bridge.getTrayPanelWindow(), null);
+    } finally {
+      bridge.cleanup();
+    }
+  });
+});
+
 test("Windows tray right-click pops up the native context menu without spawning a tray panel window", async () => {
   await withPlatform("win32", async () => {
     const bridge = loadBridge();
@@ -1561,7 +1668,7 @@ test("a hidden-launch tray pin survives close-to-tray being turned off", async (
   }
 });
 
-test("releasing the hidden-launch tray pin destroys the tray if close-to-tray is off", async () => {
+test("releasing the hidden-launch tray pin keeps the visible tray when close-to-tray is off", async () => {
   const bridge = loadBridge();
   const electronModule = createElectronStub();
   bridge.init({ electronModule, getMainWindow: () => null });
@@ -1575,7 +1682,27 @@ test("releasing the hidden-launch tray pin destroys the tray if close-to-tray is
 
     bridge.releaseHiddenLaunchTrayPin();
 
-    assert.equal(bridge.getTray(), null, "once the window is shown, close-to-tray=off should win");
+    assert.notEqual(bridge.getTray(), null, "show-tray-icon=on keeps the tray visible");
+  } finally {
+    bridge.cleanup();
+  }
+});
+
+test("releasing the hidden-launch tray pin hides the icon when requested", async () => {
+  const bridge = loadBridge();
+  const electronModule = createElectronStub();
+  bridge.init({ electronModule, getMainWindow: () => null });
+  const ipcMain = createIpcMainStub();
+  bridge.registerHandlers(ipcMain);
+
+  try {
+    bridge.pinTrayForHiddenLaunch();
+    await ipcMain.handlers.get("netcatty:tray:setShowTrayIcon")(null, { enabled: false });
+    assert.notEqual(bridge.getTray(), null, "the hidden launch keeps its recovery icon");
+
+    bridge.releaseHiddenLaunchTrayPin();
+
+    assert.equal(bridge.getTray(), null);
   } finally {
     bridge.cleanup();
   }
@@ -1613,7 +1740,7 @@ test("releaseHiddenLaunchTrayPin is a no-op when the pin was never set", () => {
   }
 });
 
-test("setCloseToTray(false) still destroys an unpinned tray as before", async () => {
+test("setCloseToTray(false) keeps a visible tray without hiding the window on close", async () => {
   const bridge = loadBridge();
   const electronModule = createElectronStub();
   const { ipcMain } = await enableCloseToTray(bridge, electronModule);
@@ -1621,8 +1748,542 @@ test("setCloseToTray(false) still destroys an unpinned tray as before", async ()
   try {
     assert.notEqual(bridge.getTray(), null);
     await ipcMain.handlers.get("netcatty:tray:setCloseToTray")(null, { enabled: false });
+    assert.notEqual(bridge.getTray(), null);
+    assert.equal(bridge.handleWindowClose({ preventDefault() { assert.fail("close was prevented"); } }, new FakeWindow()), false);
+  } finally {
+    bridge.cleanup();
+  }
+});
+
+test("setShowTrayIcon(false) destroys the tray even when close-to-tray stays on", async () => {
+  const bridge = loadBridge();
+  const electronModule = createElectronStub();
+  const { ipcMain } = await enableCloseToTray(bridge, electronModule);
+
+  try {
+    assert.notEqual(bridge.getTray(), null);
+    const result = await ipcMain.handlers.get("netcatty:tray:setShowTrayIcon")(null, { enabled: false });
+    assert.deepEqual(result, { success: true, enabled: false });
     assert.equal(bridge.getTray(), null);
   } finally {
     bridge.cleanup();
+  }
+});
+
+test("handleWindowClose still hides to tray after the icon was hidden by preference", async () => {
+  await withPlatform("darwin", async () => {
+    const bridge = loadBridge();
+    const electronModule = createElectronStub();
+    const { ipcMain } = await enableCloseToTray(bridge, electronModule);
+
+    try {
+      await ipcMain.handlers.get("netcatty:tray:setShowTrayIcon")(null, { enabled: false });
+      assert.equal(bridge.getTray(), null);
+
+      const win = new FakeWindow({ fullscreen: false });
+      let prevented = false;
+      const result = bridge.handleWindowClose({ preventDefault() { prevented = true; } }, win);
+
+      assert.equal(result, true);
+      assert.equal(prevented, true);
+      assert.equal(win.hideCalls, 1);
+    } finally {
+      bridge.cleanup();
+    }
+  });
+});
+
+test("setShowTrayIcon(true) restores the tray when close-to-tray is on", async () => {
+  const bridge = loadBridge();
+  const electronModule = createElectronStub();
+  const { ipcMain } = await enableCloseToTray(bridge, electronModule);
+
+  try {
+    await ipcMain.handlers.get("netcatty:tray:setShowTrayIcon")(null, { enabled: false });
+    assert.equal(bridge.getTray(), null);
+    await ipcMain.handlers.get("netcatty:tray:setShowTrayIcon")(null, { enabled: true });
+    assert.notEqual(bridge.getTray(), null);
+  } finally {
+    bridge.cleanup();
+  }
+});
+
+test("setShowTrayIcon(true) creates a tray when close-to-tray is off", async () => {
+  const bridge = loadBridge();
+  const electronModule = createElectronStub();
+  bridge.init({ electronModule, getMainWindow: () => null });
+  const ipcMain = createIpcMainStub();
+  bridge.registerHandlers(ipcMain);
+
+  try {
+    await ipcMain.handlers.get("netcatty:tray:setCloseToTray")(null, { enabled: false });
+    await ipcMain.handlers.get("netcatty:tray:setShowTrayIcon")(null, { enabled: true });
+    assert.notEqual(bridge.getTray(), null);
+  } finally {
+    bridge.cleanup();
+  }
+});
+
+test("setCloseToTray(true) does not recreate the tray while the icon is hidden by preference", async () => {
+  const bridge = loadBridge();
+  const electronModule = createElectronStub();
+  bridge.init({ electronModule, getMainWindow: () => null });
+  const ipcMain = createIpcMainStub();
+  bridge.registerHandlers(ipcMain);
+
+  try {
+    await ipcMain.handlers.get("netcatty:tray:setShowTrayIcon")(null, { enabled: false });
+    await ipcMain.handlers.get("netcatty:tray:setCloseToTray")(null, { enabled: true });
+    assert.equal(bridge.getTray(), null);
+  } finally {
+    bridge.cleanup();
+  }
+});
+
+test("tray panel forwarding start reaches the main renderer coordinator", async () => {
+  await withPlatform("darwin", async () => {
+    const bridge = loadBridge();
+    const electronModule = createElectronStub();
+    const sentMessages = [];
+    const mainWin = new FakeWindow();
+    mainWin.webContents = { send: (...args) => sentMessages.push(args) };
+    electronModule.BrowserWindow.getAllWindows = () => [mainWin];
+    bridge.init({ electronModule, getMainWindow: () => mainWin });
+    const ipcMain = createIpcMainStub();
+    bridge.registerHandlers(ipcMain);
+    const result = await ipcMain.handlers.get("netcatty:trayPanel:startPortForward")(null, "reconnect-rule");
+    assert.deepEqual(result, { success: true });
+    assert.ok(sentMessages.some((args) =>
+      args[0] === "netcatty:trayPanel:startPortForward" && args[1] === "reconnect-rule"));
+  });
+});
+
+
+test("tray panel forwarding waits for a newly created main renderer", async () => {
+  await withPlatform("darwin", async () => {
+    const bridge = loadBridge();
+    const electronModule = createElectronStub();
+    const mainWin = new FakeWindow();
+    let main = null;
+    let releaseReady;
+    let delivered = false;
+    const ready = new Promise((resolve) => { releaseReady = resolve; });
+    electronModule.BrowserWindow.getAllWindows = () => main ? [main] : [];
+    bridge.init({
+      electronModule,
+      getMainWindow: () => main,
+      ensureMainWindow: async () => { main = mainWin; return mainWin; },
+      sendWhenRendererReady: async (win, channel, ruleId) => {
+        assert.equal(win, mainWin);
+        assert.equal(channel, "netcatty:trayPanel:startPortForward");
+        assert.equal(ruleId, "new-main-rule");
+        await ready;
+        delivered = true;
+        return { success: true };
+      },
+    });
+    const ipcMain = createIpcMainStub();
+    bridge.registerHandlers(ipcMain);
+    const pending = ipcMain.handlers.get("netcatty:trayPanel:startPortForward")(null, "new-main-rule");
+    assert.equal(delivered, false);
+    releaseReady();
+    assert.deepEqual(await pending, { success: true });
+    assert.equal(delivered, true);
+  });
+});
+
+function createRecordingTrayElectron(scaleHolder) {
+  const electronModule = createElectronStub();
+  const resizes = [];
+  const crops = [];
+  let scaleListener = null;
+  const variantWidth = 10;
+  const variantHeight = 10;
+  const variantBitmap = Buffer.alloc(variantWidth * variantHeight * 4);
+  for (let y = 2; y <= 7; y += 1) {
+    for (let x = 2; x <= 7; x += 1) {
+      variantBitmap[(y * variantWidth + x) * 4 + 3] = 255;
+    }
+  }
+  class RecordingTray {
+    constructor(image) {
+      this.image = image;
+      this.handlers = new Map();
+      this.setImageCalls = [];
+    }
+
+    setToolTip() {}
+    setContextMenu(menu) {
+      this.contextMenu = menu;
+    }
+    setImage(image) {
+      this.image = image;
+      this.setImageCalls.push(image);
+    }
+    destroy() {}
+    on(eventName, handler) {
+      this.handlers.set(eventName, handler);
+    }
+  }
+  electronModule.Tray = RecordingTray;
+  electronModule.screen = {
+    getPrimaryDisplay() {
+      return { scaleFactor: scaleHolder.scale };
+    },
+    on(eventName, handler) {
+      if (eventName === "display-metrics-changed") scaleListener = handler;
+    },
+    removeListener(eventName, handler) {
+      if (eventName === "display-metrics-changed" && scaleListener === handler) {
+        scaleListener = null;
+      }
+    },
+  };
+  electronModule.nativeImage = {
+    createFromPath(filePath) {
+      return {
+        kind: "path",
+        filePath,
+        resize(opts) {
+          resizes.push(opts);
+          return {
+            kind: "resized-path",
+            filePath,
+            ...opts,
+            setTemplateImage() {},
+            addRepresentation() {},
+            isEmpty() {
+              return false;
+            },
+          };
+        },
+        setTemplateImage() {},
+        addRepresentation() {},
+        isEmpty() {
+          return false;
+        },
+      };
+    },
+    createFromBuffer(buffer) {
+      return {
+        kind: "buffer",
+        bytes: buffer.length,
+        getSize() {
+          return { width: variantWidth, height: variantHeight };
+        },
+        toBitmap() {
+          return variantBitmap;
+        },
+        crop(rect) {
+          crops.push(rect);
+          return {
+            kind: "cropped",
+            rect,
+            isEmpty() {
+              return false;
+            },
+            resize(opts) {
+              resizes.push(opts);
+              return {
+                kind: "resized-buffer",
+                bytes: buffer.length,
+                rect,
+                ...opts,
+                isEmpty() {
+                  return false;
+                },
+              };
+            },
+          };
+        },
+        resize(opts) {
+          resizes.push(opts);
+          return {
+            kind: "resized-buffer",
+            bytes: buffer.length,
+            ...opts,
+            isEmpty() {
+              return false;
+            },
+          };
+        },
+        isEmpty() {
+          return false;
+        },
+      };
+    },
+    createEmpty() {
+      return { kind: "empty" };
+    },
+  };
+  return {
+    electronModule,
+    resizes,
+    crops,
+    fireScaleChange() {
+      scaleListener?.();
+    },
+  };
+}
+
+function applyIconVariant(variant) {
+  const appIconManager = require("./appIconManager.cjs");
+  return appIconManager.applyAppIconVariant(variant, {
+    app: { isPackaged: false },
+    BrowserWindow: { getAllWindows: () => [] },
+    nativeImage: {
+      createFromBuffer: () => ({}),
+      createFromPath: () => ({}),
+    },
+    appPath: process.cwd(),
+    isMac: false,
+  });
+}
+
+test("windows tray follows the selected app icon and keeps the ico for original", async () => {
+  await withPlatform("win32", async () => {
+    const appIconManager = require("./appIconManager.cjs");
+    const bridge = loadBridge();
+    const scaleHolder = { scale: 1.5 };
+    const { electronModule, resizes, crops, fireScaleChange } = createRecordingTrayElectron(scaleHolder);
+    try {
+      appIconManager.initializeAppIconManager(process.cwd(), { preferPublic: true, isMac: false });
+      await enableCloseToTray(bridge, electronModule);
+      const trayInstance = bridge.getTray();
+      assert.match(trayInstance.image.filePath, /tray-icon\.ico$/);
+      assert.equal(resizes.length, 0);
+
+      assert.equal(applyIconVariant("bright"), true);
+      assert.equal(bridge.updateTrayIcon(), true);
+      assert.equal(trayInstance.image.kind, "resized-buffer");
+      assert.deepEqual(crops[0], { x: 1, y: 1, width: 8, height: 8 });
+      assert.deepEqual(resizes.at(-1), { width: 24, height: 24, quality: "best" });
+
+      scaleHolder.scale = 2;
+      fireScaleChange();
+      assert.deepEqual(resizes.at(-1), { width: 32, height: 32, quality: "best" });
+
+      assert.equal(applyIconVariant("original"), true);
+      assert.equal(bridge.updateTrayIcon(), true);
+      assert.match(trayInstance.image.filePath, /tray-icon\.ico$/);
+    } finally {
+      bridge.cleanup();
+      appIconManager.initializeAppIconManager(process.cwd(), { preferPublic: true, isMac: false });
+    }
+  });
+});
+
+test("non-windows trays ignore the app icon variant", async () => {
+  await withPlatform("darwin", async () => {
+    const appIconManager = require("./appIconManager.cjs");
+    const bridge = loadBridge();
+    const { electronModule } = createRecordingTrayElectron({ scale: 1 });
+    try {
+      appIconManager.initializeAppIconManager(process.cwd(), { preferPublic: true, isMac: false });
+      await enableCloseToTray(bridge, electronModule);
+      const trayInstance = bridge.getTray();
+      assert.match(trayInstance.image.filePath, /tray-iconTemplate\.png$/);
+      assert.equal(applyIconVariant("bright"), true);
+      assert.equal(bridge.updateTrayIcon(), false);
+      assert.equal(trayInstance.setImageCalls.length, 0);
+      assert.match(trayInstance.image.filePath, /tray-iconTemplate\.png$/);
+    } finally {
+      bridge.cleanup();
+      appIconManager.initializeAppIconManager(process.cwd(), { preferPublic: true, isMac: false });
+    }
+  });
+});
+
+function bitmapWithOpaqueRect(width, height, opaque) {
+  const bitmap = Buffer.alloc(width * height * 4);
+  for (let y = opaque.y; y < opaque.y + opaque.height; y += 1) {
+    for (let x = opaque.x; x < opaque.x + opaque.width; x += 1) {
+      bitmap[(y * width + x) * 4 + 3] = 255;
+    }
+  }
+  return bitmap;
+}
+
+test("tray icon crop drops the transparent margin and keeps a full-bleed image", () => {
+  const bridge = loadBridge();
+  const crops = [];
+  const marginImage = {
+    getSize() {
+      return { width: 10, height: 10 };
+    },
+    toBitmap() {
+      return bitmapWithOpaqueRect(10, 10, { x: 2, y: 2, width: 6, height: 6 });
+    },
+    crop(rect) {
+      crops.push(rect);
+      return { cropped: true, rect, isEmpty() { return false; } };
+    },
+  };
+  const cropped = bridge.__cropTransparentMarginForTests(marginImage);
+  assert.equal(cropped.cropped, true);
+  assert.deepEqual(crops, [{ x: 1, y: 1, width: 8, height: 8 }]);
+
+  let cropCalls = 0;
+  const fullBleed = {
+    getSize() {
+      return { width: 4, height: 4 };
+    },
+    toBitmap() {
+      return bitmapWithOpaqueRect(4, 4, { x: 0, y: 0, width: 4, height: 4 });
+    },
+    crop() {
+      cropCalls += 1;
+      return { isEmpty() { return false; } };
+    },
+  };
+  assert.equal(bridge.__cropTransparentMarginForTests(fullBleed), fullBleed);
+  assert.equal(cropCalls, 0);
+});
+
+function withPatchedIntervals(run) {
+  const originalSetInterval = global.setInterval;
+  const originalClearInterval = global.clearInterval;
+  let nextIntervalId = 1;
+  let createdCount = 0;
+  const intervals = new Map();
+
+  global.setInterval = (fn, delay, ...args) => {
+    const id = nextIntervalId++;
+    createdCount += 1;
+    intervals.set(id, { fn: () => fn(...args), delay });
+    return id;
+  };
+
+  global.clearInterval = (id) => {
+    intervals.delete(id);
+  };
+
+  const tickIntervals = () => {
+    for (const entry of [...intervals.values()]) {
+      entry.fn();
+    }
+  };
+
+  return Promise.resolve()
+    .then(() =>
+      run({
+        getActiveIntervalCount: () => intervals.size,
+        getCreatedIntervalCount: () => createdCount,
+        tickIntervals,
+      }))
+    .finally(() => {
+      global.setInterval = originalSetInterval;
+      global.clearInterval = originalClearInterval;
+    });
+}
+
+test("destroyTray unbinds Windows scale listener and re-enabling tray re-binds it", async () => {
+  await withPlatform("win32", async () => {
+    const appIconManager = require("./appIconManager.cjs");
+    const bridge = loadBridge();
+    const scaleHolder = { scale: 1 };
+    const { electronModule, resizes, fireScaleChange } = createRecordingTrayElectron(scaleHolder);
+
+    try {
+      appIconManager.initializeAppIconManager(process.cwd(), { preferPublic: true, isMac: false });
+      assert.equal(applyIconVariant("bright"), true);
+      const { ipcMain } = await enableCloseToTray(bridge, electronModule);
+      const trayInstance = bridge.getTray();
+      assert.ok(trayInstance);
+      assert.equal(bridge.getTrayPanelWindow(), null);
+
+      // Hiding the tray icon calls destroyTray() while the app stays alive.
+      await ipcMain.handlers.get("netcatty:tray:setShowTrayIcon")(null, { enabled: false });
+      assert.equal(bridge.getTray(), null);
+
+      // Scale listener must have been unbound by destroyTray().
+      const resizeCountAfterDestroy = resizes.length;
+      scaleHolder.scale = 2;
+      fireScaleChange();
+      assert.equal(resizes.length, resizeCountAfterDestroy);
+
+      // Re-enabling the tray icon re-binds the scale listener cleanly.
+      await ipcMain.handlers.get("netcatty:tray:setShowTrayIcon")(null, { enabled: true });
+      assert.ok(bridge.getTray());
+      const resizeCountAfterRecreate = resizes.length;
+      scaleHolder.scale = 1.5;
+      fireScaleChange();
+      assert.ok(resizes.length > resizeCountAfterRecreate);
+    } finally {
+      bridge.cleanup();
+      appIconManager.initializeAppIconManager(process.cwd(), { preferPublic: true, isMac: false });
+    }
+  });
+});
+
+test("security: tray panel ignores VITE_DEV_SERVER_URL when packaged and enforces popup + navigation guards", () => {
+  const prevDevUrl = process.env.VITE_DEV_SERVER_URL;
+  process.env.VITE_DEV_SERVER_URL = "https://attacker.example:5173";
+  try {
+    // 1. Packaged build MUST ignore VITE_DEV_SERVER_URL and enforce strict app://netcatty origin
+    const bridge = loadBridge();
+    const electronModule = createElectronStub();
+    electronModule.app.isPackaged = true;
+    bridge.init({ electronModule, getMainWindow: () => null });
+    try {
+      assert.equal(bridge.__getTrayPanelUrlForTests(), "app://netcatty/index.html#/tray");
+      const panelWin = bridge.__ensureTrayPanelWindowForTests();
+      assert.deepEqual(panelWin.loadURLCalls, ["app://netcatty/index.html#/tray"]);
+      assert.equal(typeof panelWin.webContents.windowOpenHandler, "function");
+      assert.deepEqual(panelWin.webContents.windowOpenHandler({ url: "https://attacker.example" }), { action: "deny" });
+
+      for (const evtName of ["will-navigate", "will-redirect"]) {
+        const allowEvt = { prevented: false, preventDefault() { this.prevented = true; } };
+        panelWin.webContents.emit(evtName, allowEvt, "app://netcatty/index.html#/tray");
+        assert.equal(allowEvt.prevented, false, `${evtName} should allow app://netcatty`);
+
+        for (const badUrl of [
+          "https://attacker.example:5173/#/tray",
+          "http://localhost:5173/#/tray",
+          "file:///etc/passwd",
+          "javascript:alert(1)",
+        ]) {
+          const blockEvt = { prevented: false, preventDefault() { this.prevented = true; } };
+          panelWin.webContents.emit(evtName, blockEvt, badUrl);
+          assert.equal(blockEvt.prevented, true, `${evtName} must block ${badUrl} when packaged`);
+        }
+      }
+    } finally {
+      bridge.cleanup();
+    }
+
+    // 2. Unpackaged dev build allows configured dev server origin (and localhost alias) while blocking untrusted origins
+    process.env.VITE_DEV_SERVER_URL = "http://127.0.0.1:5173";
+    const devBridge = loadBridge();
+    const devElectron = createElectronStub();
+    devElectron.app.isPackaged = false;
+    devBridge.init({ electronModule: devElectron, getMainWindow: () => null });
+    try {
+      assert.equal(devBridge.__getTrayPanelUrlForTests(), "http://127.0.0.1:5173/#/tray");
+      const devPanelWin = devBridge.__ensureTrayPanelWindowForTests();
+      assert.deepEqual(devPanelWin.loadURLCalls, ["http://127.0.0.1:5173/#/tray"]);
+      assert.deepEqual(devPanelWin.webContents.windowOpenHandler({ url: "https://example.com" }), { action: "deny" });
+
+      for (const evtName of ["will-navigate", "will-redirect"]) {
+        for (const okUrl of [
+          "app://netcatty/index.html#/tray",
+          "http://127.0.0.1:5173/#/tray",
+          "http://localhost:5173/#/tray",
+        ]) {
+          const okEvt = { prevented: false, preventDefault() { this.prevented = true; } };
+          devPanelWin.webContents.emit(evtName, okEvt, okUrl);
+          assert.equal(okEvt.prevented, false, `${evtName} should allow ${okUrl} in dev`);
+        }
+
+        const badEvt = { prevented: false, preventDefault() { this.prevented = true; } };
+        devPanelWin.webContents.emit(evtName, badEvt, "https://attacker.example/");
+        assert.equal(badEvt.prevented, true, `${evtName} must still block untrusted origin in dev`);
+      }
+    } finally {
+      devBridge.cleanup();
+    }
+  } finally {
+    if (prevDevUrl === undefined) delete process.env.VITE_DEV_SERVER_URL;
+    else process.env.VITE_DEV_SERVER_URL = prevDevUrl;
   }
 });

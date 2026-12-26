@@ -896,6 +896,7 @@ test("fork build never reports upstream auto-update support and configures ciphe
     quitAndInstall() {},
   };
   await withMocks({ forkInfo: null, autoUpdater }, async ({ bridge }) => {
+    bridge.registerHandlers({ handle() {} });
     assert.equal(bridge.isAutoUpdateSupported(), false);
     assert.deepEqual(feedCalls, [
       {

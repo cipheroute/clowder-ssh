@@ -1053,10 +1053,14 @@ test("PS-REF-4 every reference field of 3.6 is covered", () => {
     Object.fromEntries(Object.entries(PROJECT_REFERENCE_FIELDS).map(([kind, fields]) => [kind, fields.map((entry) => entry.field)])),
     {
       hosts: [
-        "identityId", "identityFileId", "telnetIdentityId", "proxyProfileId", "proxyConfig.identityId",
+        "identityId", "identityFileId", "telnetIdentityId", "rdpConfig.identityId", "vncConfig.identityId",
+        "proxyProfileId", "proxyConfig.identityId",
         "pluginConnection.credentialId", "loginScriptId", "connectScriptIds", "outputTriggers.scriptId",
       ],
-      groupConfigs: ["identityId", "identityFileId", "telnetIdentityId", "proxyProfileId", "proxyConfig.identityId", "loginScriptId"],
+      groupConfigs: [
+        "identityId", "identityFileId", "telnetIdentityId", "rdpConfig.identityId", "vncConfig.identityId",
+        "proxyProfileId", "proxyConfig.identityId", "loginScriptId",
+      ],
       identities: ["keyId"],
       proxyProfiles: ["config.identityId"],
     },
@@ -1067,6 +1071,8 @@ test("PS-REF-4 every reference field of 3.6 is covered", () => {
         identityId: "i-a",
         identityFileId: "k-a",
         telnetIdentityId: "i-b",
+        rdpConfig: { enabled: true, identityId: "i-rdp" },
+        vncConfig: { enabled: true, identityId: "i-vnc" },
         proxyProfileId: "p-a",
         proxyConfig: { type: "socks5", host: "x", port: 1, identityId: "i-c" },
         pluginConnection: { providerId: "x.p", configuration: null, credentialId: "i-d" },
@@ -1080,11 +1086,21 @@ test("PS-REF-4 every reference field of 3.6 is covered", () => {
       identityId: "i-a",
       identityFileId: "k-a",
       telnetIdentityId: "i-b",
+      rdpConfig: { enabled: true, identityId: "i-rdp" },
+      vncConfig: { enabled: true, identityId: "i-vnc" },
       proxyProfileId: "p-a",
       proxyConfig: { type: "http", host: "x", port: 1, identityId: "i-c" },
       loginScriptId: "s-a",
     })],
-    identities: [identity("i-in", { keyId: "k-a" }), identity("i-a"), identity("i-b"), identity("i-c"), identity("i-d")],
+    identities: [
+      identity("i-in", { keyId: "k-a" }),
+      identity("i-a"),
+      identity("i-b"),
+      identity("i-rdp"),
+      identity("i-vnc"),
+      identity("i-c"),
+      identity("i-d"),
+    ],
     proxyProfiles: [proxy("p-in", { config: { type: "socks5", host: "x", port: 1, identityId: "i-a" } }), proxy("p-a")],
     keys: [key("k-a"), key("k-b")],
     snippets: ["s-a", "s-b", "s-c", "s-d"].map((id) => snippet(id, { package: "Mine" })),
@@ -1095,6 +1111,8 @@ test("PS-REF-4 every reference field of 3.6 is covered", () => {
     "hosts.identityId->i-a:identities",
     "hosts.identityFileId->k-a:keys",
     "hosts.telnetIdentityId->i-b:identities",
+    "hosts.rdpConfig.identityId->i-rdp:identities",
+    "hosts.vncConfig.identityId->i-vnc:identities",
     "hosts.proxyProfileId->p-a:proxyProfiles",
     "hosts.proxyConfig.identityId->i-c:identities",
     "hosts.pluginConnection.credentialId->i-d:identities",
@@ -1106,6 +1124,8 @@ test("PS-REF-4 every reference field of 3.6 is covered", () => {
     "groupConfigs.identityId->i-a:identities",
     "groupConfigs.identityFileId->k-a:keys",
     "groupConfigs.telnetIdentityId->i-b:identities",
+    "groupConfigs.rdpConfig.identityId->i-rdp:identities",
+    "groupConfigs.vncConfig.identityId->i-vnc:identities",
     "groupConfigs.proxyProfileId->p-a:proxyProfiles",
     "groupConfigs.proxyConfig.identityId->i-c:identities",
     "groupConfigs.loginScriptId->s-a:snippets",
@@ -2218,4 +2238,106 @@ test("A3b fix r3 resolveForeignReferences (3.13, 3.6 п. 6): even with reference
   const before = resolveForeignReferences(data, A3B_FREEDOM, stale, { action: "addToProject" }, { projects: [A3B_FREEDOM] });
   assert.equal(before.status, "ok");
   assert.ok((before as Extract<typeof before, { status: "ok" }>).addMembers.keys.includes(A3B_R3_KEY_COPY));
+});
+
+test("RDP/VNC identityId links on hosts and groupConfigs participate in cross-space guards, splitPersonalUses, unlinkItemReferences, and removal cascade", () => {
+  const freedom = space("team", "Freedom", { identities: ["i-proj-rdp", "i-proj-vnc"] });
+  const data = vault({
+    hosts: [
+      host("h-proj", {
+        group: "Freedom",
+        rdpConfig: { enabled: true, port: 3389, identityId: "i-pers-rdp" },
+        vncConfig: { enabled: true, port: 5901, identityId: "i-pers-vnc" },
+      }),
+      host("h-pers", {
+        group: "Private",
+        rdpConfig: { enabled: true, port: 3390, identityId: "i-proj-rdp" },
+        vncConfig: { enabled: true, port: 5902, identityId: "i-proj-vnc" },
+      }),
+    ],
+    groupConfigs: [
+      groupConfig("Freedom/win", {
+        rdpConfig: { enabled: true, port: 3389, identityId: "i-pers-rdp" },
+        vncConfig: { enabled: true, port: 5900, identityId: "i-pers-vnc" },
+      }),
+      groupConfig("Private/win", {
+        rdpConfig: { enabled: true, port: 3391, identityId: "i-proj-rdp" },
+        vncConfig: { enabled: true, port: 5903, identityId: "i-proj-vnc" },
+      }),
+    ],
+    identities: [
+      identity("i-proj-rdp", { label: "Proj RDP", password: "p1" }),
+      identity("i-proj-vnc", { label: "Proj VNC", password: "p2" }),
+      identity("i-pers-rdp", { label: "Pers RDP", password: "p3" }),
+      identity("i-pers-vnc", { label: "Pers VNC", password: "p4" }),
+    ],
+  });
+
+  // 1. Assigned foreign references & agent check catch personal RDP/VNC identities on project host & groupConfig.
+  const hostForeign = findAssignedForeignReferences(data.hosts[0], "hosts", "team", data, [freedom]);
+  assert.deepEqual(hostForeign.map((r) => `${r.field}:${r.targetId}`), [
+    "rdpConfig.identityId:i-pers-rdp",
+    "vncConfig.identityId:i-pers-vnc",
+  ]);
+  const groupForeign = findAssignedForeignReferences(data.groupConfigs![0], "groupConfigs", "team", data, [freedom]);
+  assert.deepEqual(groupForeign.map((r) => `${r.field}:${r.targetId}`), [
+    "rdpConfig.identityId:i-pers-rdp",
+    "vncConfig.identityId:i-pers-vnc",
+  ]);
+  assert.equal(checkAgentCrossSpaceReferences(data.hosts[0], "hosts", data, [freedom]).ok, false);
+  assert.equal(checkAgentCrossSpaceReferences(data.groupConfigs![0], "groupConfigs", data, [freedom]).ok, false);
+
+  // 2. splitPersonalUses rewrites personal host & groupConfig RDP/VNC identityId to personal copies.
+  const split = splitPersonalUses(data, [freedom]);
+  assert.equal(split.changed, true);
+  assert.equal(split.switched, 4);
+  const persHost = split.data.hosts.find((h) => h.id === "h-pers")!;
+  assert.equal(persHost.rdpConfig?.identityId, copyId("personal", "i-proj-rdp"));
+  assert.equal(persHost.rdpConfig?.port, 3390);
+  assert.equal(persHost.vncConfig?.identityId, copyId("personal", "i-proj-vnc"));
+  assert.equal(persHost.vncConfig?.port, 5902);
+  const persGroup = split.data.groupConfigs!.find((g) => g.path === "Private/win")!;
+  assert.equal(persGroup.rdpConfig?.identityId, copyId("personal", "i-proj-rdp"));
+  assert.equal(persGroup.vncConfig?.identityId, copyId("personal", "i-proj-vnc"));
+
+  // 3. unlinkItemReferences removes rdpConfig.identityId / vncConfig.identityId while preserving sibling fields.
+  const unlinkedHost = unlinkItemReferences(data.hosts[0], "hosts", [
+    { kind: "identities", id: "i-pers-rdp" },
+    { kind: "identities", id: "i-pers-vnc" },
+  ]);
+  assert.equal(unlinkedHost.rdpConfig?.identityId, undefined);
+  assert.equal(unlinkedHost.rdpConfig?.port, 3389);
+  assert.equal(unlinkedHost.vncConfig?.identityId, undefined);
+  assert.equal(unlinkedHost.vncConfig?.port, 5901);
+
+  // 4. removeProjectItems cascades removal of project RDP/VNC identities out of project hosts & groupConfigs.
+  const projectOnlyData = vault({
+    hosts: [
+      host("h-proj-rdp", {
+        group: "Freedom",
+        rdpConfig: { enabled: true, port: 3389, identityId: "i-proj-rdp" },
+        vncConfig: { enabled: true, port: 5901, identityId: "i-proj-vnc" },
+      }),
+    ],
+    groupConfigs: [
+      groupConfig("Freedom/win", {
+        rdpConfig: { enabled: true, port: 3389, identityId: "i-proj-rdp" },
+        vncConfig: { enabled: true, port: 5900, identityId: "i-proj-vnc" },
+      }),
+    ],
+    identities: [
+      identity("i-proj-rdp", { label: "Proj RDP", password: "p1" }),
+      identity("i-proj-vnc", { label: "Proj VNC", password: "p2" }),
+    ],
+  });
+  const removed = removeProjectItems(projectOnlyData, freedom, [freedom], [
+    { kind: "identities", id: "i-proj-rdp" },
+    { kind: "identities", id: "i-proj-vnc" },
+  ]);
+  assert.deepEqual(removed.unlinked.hosts.map((u) => u.id), ["h-proj-rdp"]);
+  assert.deepEqual(removed.unlinked.groupConfigs, ["Freedom/win"]);
+  assert.equal(removed.data.hosts[0].rdpConfig?.identityId, undefined);
+  assert.equal(removed.data.hosts[0].vncConfig?.identityId, undefined);
+  assert.equal(removed.data.groupConfigs![0].rdpConfig?.identityId, undefined);
+  assert.equal(removed.data.groupConfigs![0].vncConfig?.identityId, undefined);
 });

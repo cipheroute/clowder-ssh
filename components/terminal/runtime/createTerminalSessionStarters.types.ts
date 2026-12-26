@@ -95,13 +95,15 @@ export type TerminalBackendApi = {
     error?: string;
   }>;
   onChainProgress: (
-    cb: (sessionId: string, hop: number, total: number, label: string, status: string, error?: string) => void,
+    cb: (sessionId: string, hop: number, total: number, label: string, status: string, error?: string, address?: string) => void,
   ) => (() => void) | undefined;
   onConnectionReuseFallback?: (
     cb: (sessionId: string, sourceSessionId?: string) => void,
   ) => (() => void) | undefined;
   writeToSession: (sessionId: string, data: string, options?: { automated?: boolean; sensitive?: boolean; lineDelayMs?: number; logRewrite?: ProgrammaticCommandLogRewrite }) => void;
-  interruptSession?: (sessionId: string, trace?: NetcattyTerminalInterruptTrace) => void;
+  /** Signal buffered user input so main-process auto-login cancels. */
+  notifyUserInput?: (sessionId: string) => void;
+  interruptSession?: NetcattyBridge["interruptSession"];
   resizeSession: (sessionId: string, cols: number, rows: number) => void;
   closeSession: (sessionId: string, options?: { bootEpoch?: number }) => void | Promise<void>;
   /** Pause/resume the source stream for output back-pressure (optional). */
@@ -124,6 +126,8 @@ type ChainProgressState = {
   currentHop: number;
   totalHops: number;
   currentHostLabel: string;
+  /** host:port of the hop being connected; absent from older progress events. */
+  currentHostAddress?: string;
   connectionPhase: string;
 } | null;
 
@@ -176,6 +180,7 @@ export type TerminalSessionStartersContext = {
   isNetworkDevice?: boolean;
   startupCommand?: string;
   noAutoRun?: boolean;
+  recordSerialSnippetInput?: (data: string) => void;
   multiLineRunMode?: TerminalSession["multiLineRunMode"];
   shellType?: TerminalSession["shellType"];
   suppressHostStartupCommandRef?: RefObject<boolean>;
@@ -242,7 +247,7 @@ export type TerminalSessionStartersContext = {
   onSessionAttached?: (sessionId: string) => void;
   onRestoreCwdIntentConsumed?: (cwd: string) => void;
   onSessionExit?: (sessionId: string, evt: TerminalSessionExitEvent) => void;
-  onTerminalDataCapture?: (sessionId: string, data: string) => void;
+  onTerminalDataCapture?: (sessionId: string, data: string) => void | Promise<void>;
   onTerminalLogData?: (data: string) => void;
   onProgrammaticCommandLogRewrite?: (rewrite: ProgrammaticCommandLogRewrite) => void;
   onTerminalOutput?: (chunk: string, meta?: TerminalSessionDataMeta) => void;

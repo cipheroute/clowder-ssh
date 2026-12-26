@@ -354,4 +354,4 @@ cd server && go test -race -count=1 ./...
 
 Clowder распространяется как свободное ПО под лицензией **GNU General Public License v3.0 или более поздней версии** (`GPL-3.0-or-later`). Полный текст находится в файле [LICENSE](LICENSE).
 
-В основе Clowder лежит [binaricat/Netcatty](https://github.com/binaricat/Netcatty) (версия 1.1.83). Спасибо авторам и контрибьюторам Netcatty за открытую базу на Electron, React и xterm.js, поверх которой в Clowder построены сквозная командная синхронизация через GitHub и собственный Go-сервер, выбираемые категории проектов и нативная поддержка тайлинговых оконных менеджеров Linux.
+В основе Clowder лежит [binaricat/Netcatty](https://github.com/binaricat/Netcatty) (версия 1.2.4). Спасибо авторам и контрибьюторам Netcatty за открытую базу на Electron, React и xterm.js, поверх которой в Clowder построены сквозная командная синхронизация через GitHub и собственный Go-сервер, выбираемые категории проектов и нативная поддержка тайлинговых оконных менеджеров Linux.

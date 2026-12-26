@@ -350,7 +350,7 @@ test('fix6 R2/R4/R6: the Team tab wires "Take the team version" (also into a fol
   // A8: the note names every project the restore resets (components/clowderProjectWording.test.tsx), Freedom among them.
   assert.match(panel, /\{t\('cloudSync\.localBackups\.restoreConfirmDesc'\)\}[\s\S]{0,300}<ProjectsRestoreNote \/>/);
   const settings = readFileSync(new URL('../CloudSyncSettings.tsx', import.meta.url), 'utf8');
-  assert.match(settings, /await withTeamSyncRestoreGuard\(\(\) => Promise\.resolve\(onApplyPayload\(historyPreview\.payload\)\)\);/);
+  assert.match(settings, /await withTeamSyncRestoreGuard\(\(\) => Promise\.resolve\(onApplyPayload\(historyPreview\.payload,\s*collectAiSessionsForSync\(\) \?\? \[\]\)\)\);/);
 });
 
 test('fix7 R6-DEADEND / R5B: an empty picked group gets the share / keep answers; "Change the team group?" is asked whenever the team file\'s group is known and names what happens; never-in-base changes keep the rename hint', () => {

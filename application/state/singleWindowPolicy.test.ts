@@ -54,8 +54,9 @@ test('single-window policy keeps settings, system manager terminals, tabs, and t
   assert.match(settingsOpenBlock, /ensureMainWindow\(/);
   // System Manager interactive terminals open as tabs in the main window
   assert.match(sysBackend, /sessionRuntime\?\.createSessionFromCloneSource/);
-  // Session tab context menu does not offer Copy Tab to New Window
+  // Session tab context menu does not offer Copy/Move Tab to New Window
   assert.doesNotMatch(tabMenu, /tabs\.copyTabToNewWindow/);
+  assert.doesNotMatch(tabMenu, /tabs\.moveTabToNewWindow/);
   // Tray icon click opens/focuses main window instead of toggling floating trayPanelWindow
   const trayClickBlock = trayBridge.slice(
     trayBridge.indexOf('tray = new Tray('),
@@ -89,12 +90,85 @@ test('in-window settings isolates focus, underlying inert surfaces, SFTP, plugin
   assert.match(appView, /inert=\{isInWindowSettingsOpen \? true : undefined\}/);
   assert.match(appView, /aria-hidden=\{isInWindowSettingsOpen \|\| undefined\}/);
   assert.match(sftpShortcuts, /isInWindowSettingsOpen\(\)/);
-  assert.match(pluginLifecycle, /useInWindowSettingsOpen\(\)/);
-  assert.match(pluginLifecycle, /setViewVisibility\(instance\.id, false\)/);
+  assert.match(pluginLifecycle, /isInWindowSettingsOpen\(\)/);
   assert.doesNotMatch(settingsPage, /<div className="hidden sm:block">\s*<SettingsSearchControl/);
   assert.match(systemTab, /setIsHotkeyRecording/);
   assert.match(syncStatusButton, /queueSettingsFocus\(\{ tab: 'sync', syncSubTab: 'personal'/);
   assert.match(aiSidePanel, /queueSettingsFocus\(\{ tab: 'ai'/);
   assert.doesNotMatch(oauthBridge, /Netcatty/);
   assert.doesNotMatch(trayPanel, />Netcatty</);
+});
+
+test('single-window policy disables EditorWindow and Remote Desktop extra-window pop-outs and uses Clowder branding', () => {
+  const appView = readFileSync(new URL('../app/AppView.tsx', import.meta.url), 'utf8');
+  const topTabItems = readFileSync(new URL('../../components/top-tabs/TopTabItems.tsx', import.meta.url), 'utf8');
+  const textEditorPane = readFileSync(new URL('../../components/editor/TextEditorPane.tsx', import.meta.url), 'utf8');
+  const textEditorTabView = readFileSync(new URL('../../components/editor/TextEditorTabView.tsx', import.meta.url), 'utf8');
+  const textEditorModal = readFileSync(new URL('../../components/TextEditorModal.tsx', import.meta.url), 'utf8');
+  const sftpOverlays = readFileSync(new URL('../../components/sftp/SftpOverlays.tsx', import.meta.url), 'utf8');
+  const sftpPaneCallbacks = readFileSync(new URL('../../components/sftp/hooks/useSftpViewPaneCallbacks.ts', import.meta.url), 'utf8');
+  const sftpFileOps = readFileSync(new URL('../../components/sftp/hooks/useSftpViewFileOps.ts', import.meta.url), 'utf8');
+  const sftpSidePanel = readFileSync(new URL('../../components/SftpSidePanel.tsx', import.meta.url), 'utf8');
+  const terminalLayerSupport = readFileSync(new URL('../../components/terminalLayer/TerminalLayerSupport.tsx', import.meta.url), 'utf8');
+  const remoteDesktopPane = readFileSync(new URL('../../components/remoteDesktop/RemoteDesktopPane.tsx', import.meta.url), 'utf8');
+  const remoteDesktopToolbar = readFileSync(new URL('../../components/remoteDesktop/RemoteDesktopToolbar.tsx', import.meta.url), 'utf8');
+
+  // EditorWindow pop-out controls & wiring are disabled in single-window mode
+  assert.doesNotMatch(appView, /popOutEditorTab/);
+  assert.doesNotMatch(appView, /onPopOutEditorTab=/);
+  assert.doesNotMatch(appView, /<LazyTextEditorTabView[\s\S]*?onPopOut=/);
+  assert.doesNotMatch(topTabItems, /sftp\.editor\.popOut/);
+  assert.doesNotMatch(textEditorPane, /sftp\.editor\.popOut/);
+  assert.doesNotMatch(textEditorTabView, /onPopOut=\{/);
+  assert.doesNotMatch(textEditorModal, /onPopOut=\{/);
+  assert.doesNotMatch(sftpOverlays, /onPopOut=\{/);
+  assert.match(sftpPaneCallbacks, /onPopOut:\s*undefined/);
+  assert.doesNotMatch(sftpFileOps, /popOutEditorTab/);
+  assert.doesNotMatch(sftpSidePanel, /onPopOut=\{/);
+
+  // Remote Desktop extra-window pop-out controls & wiring are disabled
+  assert.doesNotMatch(appView, /<TerminalLayerMount[\s\S]*?onCopySessionToNewWindow=/);
+  assert.doesNotMatch(terminalLayerSupport, /<LazyRemoteDesktopPane[\s\S]*?onPopOut=/);
+  assert.doesNotMatch(remoteDesktopPane, /<RemoteDesktopToolbar[\s\S]*?onPopOut=/);
+  assert.doesNotMatch(remoteDesktopToolbar, /remoteDesktop\.toolbar\.popOut/);
+
+  // Remote Desktop user-visible strings use Clowder branding
+  assert.doesNotMatch(remoteDesktopPane, /Netcatty runs full desktop mode/);
+  assert.match(remoteDesktopPane, /Clowder runs full desktop mode/);
+  assert.doesNotMatch(remoteDesktopToolbar, /on Netcatty/);
+  assert.match(remoteDesktopToolbar, /on Clowder/);
+});
+
+test('Remote Desktop keyboard grab, PluginViewPopover, and background window keydown handlers yield to InWindowSettingsLayer and AppLockOverlay', () => {
+  const remoteDesktopPane = readFileSync(new URL('../../components/remoteDesktop/RemoteDesktopPane.tsx', import.meta.url), 'utf8');
+  const snipOverlay = readFileSync(new URL('../../components/remoteDesktop/RemoteDesktopSnipOverlay.tsx', import.meta.url), 'utf8');
+  const aiOverlay = readFileSync(new URL('../../components/remoteDesktop/RemoteDesktopAiOverlay.tsx', import.meta.url), 'utf8');
+  const pluginPopover = readFileSync(new URL('../../components/plugins/PluginViewPopover.tsx', import.meta.url), 'utf8');
+  const pluginRemoteSurface = readFileSync(new URL('../../components/plugins/PluginRemoteSurface.tsx', import.meta.url), 'utf8');
+  const snippetsManager = readFileSync(new URL('../../components/SnippetsManager.tsx', import.meta.url), 'utf8');
+  const globalAiManager = readFileSync(new URL('../../components/ai/GlobalAIChatSessionManager.tsx', import.meta.url), 'utf8');
+
+  // Remote Desktop releases keyboard grab when Settings or AppLock opens
+  assert.match(remoteDesktopPane, /useInWindowSettingsOpen\(\)/);
+  assert.match(remoteDesktopPane, /useAppLockChrome\(\)/);
+  assert.match(remoteDesktopPane, /isInWindowSettingsOpen\(\)/);
+  assert.match(remoteDesktopPane, /isAppLockOverlayActive\(\)/);
+
+  // PluginViewPopover stays below Settings, auto-dismisses when Settings opens, and never swallows Escape behind Settings
+  assert.match(pluginPopover, /useInWindowSettingsOpen\(\)/);
+  assert.match(pluginPopover, /isInWindowSettingsOpen\(\)/);
+  assert.match(pluginPopover, /data-in-window-settings-layer="true"/);
+  assert.match(pluginPopover, /!inWindowSettingsOpen/);
+  assert.doesNotMatch(pluginPopover, /z-\[45\]/);
+
+  // Background window keydown handlers guard against InWindowSettingsLayer (and inert subtrees)
+  assert.match(snipOverlay, /isInWindowSettingsOpen\(\)/);
+  assert.match(snipOverlay, /closest\('\[inert\]'\)/);
+  assert.match(aiOverlay, /isInWindowSettingsOpen\(\)/);
+  assert.match(aiOverlay, /closest\('\[inert\]'\)/);
+  assert.match(pluginRemoteSurface, /isInWindowSettingsOpen\(\)/);
+  assert.match(pluginRemoteSurface, /closest\('\[inert\]'\)/);
+  assert.match(snippetsManager, /isInWindowSettingsOpen\(\)/);
+  assert.match(globalAiManager, /isInWindowSettingsOpen\(\)/);
+  assert.match(globalAiManager, /closest\('\[inert\]'\)/);
 });

@@ -27,6 +27,10 @@ import {
   removeProxyProfileReferences,
   updateProxyConfigField,
 } from "../domain/proxyProfiles";
+import {
+  clearActiveGlobalDefaultProxyProfile,
+  getActiveGlobalDefaultProxyProfileId,
+} from "../domain/globalDefaultProxy";
 import { reorderVaultItems, sortByVaultOrder } from "../domain/vaultOrder";
 import {
   STORAGE_KEY_VAULT_PROXY_PROFILES_VIEW_MODE,
@@ -430,12 +434,20 @@ export const ProxyProfilesManager: React.FC<ProxyProfilesManagerProps> = ({
     }
     void spaceGuard.deleteFromProject("proxyProfiles", profile.id).then((outcome) => {
       if (outcome === "notProject") setDeleteTarget(profile);
-      else if (outcome === "deleted" && draft?.id === profile.id) setDraft(null);
+      else if (outcome === "deleted") {
+        if (getActiveGlobalDefaultProxyProfileId() === profile.id) {
+          clearActiveGlobalDefaultProxyProfile();
+        }
+        if (draft?.id === profile.id) setDraft(null);
+      }
     });
   };
 
   const confirmDelete = () => {
     if (!deleteTarget) return;
+    if (getActiveGlobalDefaultProxyProfileId() === deleteTarget.id) {
+      clearActiveGlobalDefaultProxyProfile();
+    }
     const cleaned = removeProxyProfileReferences(deleteTarget.id, {
       hosts,
       groupConfigs,

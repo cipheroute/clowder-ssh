@@ -7,7 +7,9 @@ type Listener = () => void;
 const listeners = new Set<Listener>();
 
 let snapshot: SftpBookmark[] =
-  localStorageAdapter.read<SftpBookmark[]>(STORAGE_KEY_SFTP_GLOBAL_BOOKMARKS) ?? [];
+  typeof globalThis.localStorage !== "undefined"
+    ? (localStorageAdapter.read<SftpBookmark[]>(STORAGE_KEY_SFTP_GLOBAL_BOOKMARKS) ?? [])
+    : [];
 
 export function subscribeGlobalSftpBookmarks(listener: Listener) {
   listeners.add(listener);

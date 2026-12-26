@@ -354,4 +354,4 @@ cd server && go test -race -count=1 ./...
 
 Clowder is free software licensed under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`). See [LICENSE](LICENSE) for full terms.
 
-Clowder is a fork of [binaricat/Netcatty](https://github.com/binaricat/Netcatty) (upstream v1.1.83). Sincere thanks to the Netcatty authors and contributors for building the open-source Electron, React, and xterm.js SSH/SFTP foundation that Clowder extends with end-to-end encrypted GitHub & VPS team sync, selectable sync categories, and first-class Linux tiling WM support.
+Clowder is a fork of [binaricat/Netcatty](https://github.com/binaricat/Netcatty) (upstream v1.2.4). Sincere thanks to the Netcatty authors and contributors for building the open-source Electron, React, and xterm.js SSH/SFTP foundation that Clowder extends with end-to-end encrypted GitHub & VPS team sync, selectable sync categories, and first-class Linux tiling WM support.

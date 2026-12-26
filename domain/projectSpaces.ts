@@ -1238,6 +1238,8 @@ export type ReferenceField =
   | 'identityId'
   | 'identityFileId'
   | 'telnetIdentityId'
+  | 'rdpConfig.identityId'
+  | 'vncConfig.identityId'
   | 'proxyProfileId'
   | 'proxyConfig.identityId'
   | 'pluginConnection.credentialId'
@@ -1263,6 +1265,8 @@ export const PROJECT_REFERENCE_FIELDS: Readonly<Record<ReferenceSourceKind, Read
     { field: 'identityId', target: 'identities' },
     { field: 'identityFileId', target: 'keys' },
     { field: 'telnetIdentityId', target: 'identities' },
+    { field: 'rdpConfig.identityId', target: 'identities' },
+    { field: 'vncConfig.identityId', target: 'identities' },
     { field: 'proxyProfileId', target: 'proxyProfiles' },
     { field: 'proxyConfig.identityId', target: 'identities' },
     { field: 'pluginConnection.credentialId', target: 'credential' },
@@ -1274,6 +1278,8 @@ export const PROJECT_REFERENCE_FIELDS: Readonly<Record<ReferenceSourceKind, Read
     { field: 'identityId', target: 'identities' },
     { field: 'identityFileId', target: 'keys' },
     { field: 'telnetIdentityId', target: 'identities' },
+    { field: 'rdpConfig.identityId', target: 'identities' },
+    { field: 'vncConfig.identityId', target: 'identities' },
     { field: 'proxyProfileId', target: 'proxyProfiles' },
     { field: 'proxyConfig.identityId', target: 'identities' },
     { field: 'loginScriptId', target: 'snippets' },

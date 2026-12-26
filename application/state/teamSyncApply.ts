@@ -214,9 +214,12 @@ export function applyTeamSyncResult(
         // Fork (clowder projects, A2e, 3.22): a personal apply after this one waits until the window shows it.
         noteVaultReplaceStarted();
         const built = buildTeamVaultImport(result, dependencies.currentHosts);
-        await Promise.resolve(dependencies.importVaultData(JSON.stringify(built)));
         if (built.portForwardingRules !== undefined && dependencies.importPortForwardingRules) {
-          dependencies.importPortForwardingRules(built.portForwardingRules);
+          const { portForwardingRules, ...vaultOnly } = built;
+          await Promise.resolve(dependencies.importVaultData(JSON.stringify(vaultOnly)));
+          dependencies.importPortForwardingRules(portForwardingRules);
+        } else {
+          await Promise.resolve(dependencies.importVaultData(JSON.stringify(built)));
         }
         if (built.aiRules !== undefined || built.settings?.ai !== undefined || built.sftpBookmarks !== undefined) {
           dependencies.onSettingsApplied?.();

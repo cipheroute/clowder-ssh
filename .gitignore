@@ -16,6 +16,7 @@
 !.gitattributes
 !.gitignore
 !.npmrc
+!.plumber.yaml
 !AGENTS.md
 !App.tsx
 !CHANGELOG.md
@@ -23,7 +24,6 @@
 !CODE_OF_CONDUCT.md
 !CODE_SIGNING_POLICY.md
 !CONTRIBUTING.md
-!ET_INTEGRATION_CHECKLIST.md
 !LICENSE
 !PRIVACY.md
 !README.md
@@ -37,20 +37,22 @@
 !index.css
 !index.html
 !index.tsx
-!metadata.json
 !package-lock.json
 !package.json
+!tsconfig.codebuddy-sdk-contract.json
 !tsconfig.json
 !types.ts
+!vite.config.test.ts
 !vite.config.ts
 
 # --- Layer 2: allowlist root directories ---
 # Un-ignore the directory entry, then everything under it. Git does not
 # traverse ignored directories, so both steps are required.
+!.agents/
+/.agents/*
+!/.agents/environment.json
 !.github/
 !.github/**
-!.vscode/
-!.vscode/**
 !application/
 !application/**
 !build/
@@ -115,17 +117,18 @@ coverage
 
 # Root / packaging outputs (also blocked by Layer 1; kept for nested paths)
 /build/*
+!/build/icon.icns
 !/build/icons
 !/build/installer.nsh
 /electron/native/**/build
 /electron/bridges/windowsHelloHelper/build/
+/electron/preload.bundle.cjs
 /release
 /out
 /public/monaco
 
 # Editor directories and files
-.vscode/*
-!.vscode/extensions.json
+.vscode/
 .idea
 *.suo
 *.ntvs*
@@ -178,3 +181,6 @@ build_with_vs2022.bat
 /resources/et/*/et.exe
 /resources/et/*/et-*-dlls/
 /resources/et/*/*.dll
+
+# Local plugin example staging and bundles
+/examples/plugins/*/.package/

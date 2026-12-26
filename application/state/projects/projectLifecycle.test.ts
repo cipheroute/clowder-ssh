@@ -879,3 +879,183 @@ test('P1 #8: leaving a github_repo project erases clowder_github_last_sync_v1 an
   // Other GitHub project untouched
   assert.equal(store.get(`clowder_github_last_sync_v1:${GH_OTHER}`), '99999');
 });
+
+test('P1 #2 (v1.2.4): leaveProject and forgetProject delete channel-prefixed IndexedDB sync_blobs; rejoin with K2 succeeds', async () => {
+  const { installFakeIndexedDb } = await import('../testSupport/fakeIndexedDb.ts');
+  const {
+    idbGetSyncBlob,
+    idbPutSyncBlob,
+    resetSyncBlobIdbForTests,
+  } = await import('../../../infrastructure/services/cloudSync/syncBlobIdbStorage.ts');
+  const { getCloudSyncManager, resetCloudSyncManager } = await import('../../../infrastructure/services/CloudSyncManager.ts');
+  const { createWindowProjectLifecycleEnvironment } = await import('./projectLifecycleEnvironment.ts');
+
+  const P_REJOIN = 'prejoinproject22' as const;
+  const P_FAIL = 'pfailedsetup3333' as const;
+  const K1 = 'project-master-key-K1';
+  const K2 = 'project-master-key-K2';
+  const K3 = 'project-master-key-K3';
+
+  const makePayload = (label: string, group: string): SyncPayload => ({
+    hosts: [{
+      id: `h-${label}`,
+      label,
+      hostname: `${label}.example`,
+      port: 22,
+      username: 'root',
+      group,
+      tags: [],
+      os: 'linux',
+    }],
+    keys: [],
+    identities: [],
+    snippets: [],
+    customGroups: [group],
+    syncedAt: Date.now(),
+    teamGroupPath: group,
+  } as unknown as SyncPayload);
+
+  resetCloudSyncManager();
+  resetSyncBlobIdbForTests();
+  const fakeIdb = installFakeIndexedDb();
+
+  try {
+    const registry = {
+      v: 1,
+      projects: [
+        { id: 'team', uid: 'team', type: 'bucket', name: FREEDOM_GROUP, fileName: 'netcatty-team-vault.json', createdAt: 1 },
+        { id: P_REJOIN, uid: P_REJOIN, type: 'bucket', name: 'Infra', fileName: `clowder-project-${P_REJOIN}.json`, createdAt: 2 },
+        { id: P3, uid: P3, type: 'bucket', name: 'P3', fileName: `clowder-project-${P3}.json`, createdAt: 3 },
+      ],
+    };
+    resetStore({
+      clowder_projects_v1: JSON.stringify(registry),
+      netcatty_team_sync_config_v1: JSON.stringify({ groupPath: FREEDOM_GROUP, joinDisabled: false }),
+      [`clowder_project_local_v1:${P_REJOIN}::team_sync_config_v1`]: JSON.stringify({ groupPath: 'Infra', joinDisabled: false }),
+      [`clowder_project_local_v1:${P3}::team_sync_config_v1`]: JSON.stringify({ groupPath: 'P3', joinDisabled: false }),
+    });
+
+    // Populate IndexedDB sync_blobs for personal, Freedom (team), P_REJOIN (under K1, s3 + webdav), and P3.
+    const personalMgr = getCloudSyncManager('personal');
+    const teamMgr = getCloudSyncManager('team');
+    const rejoinMgr = getCloudSyncManager(P_REJOIN);
+    const p3Mgr = getCloudSyncManager(P3);
+    await Promise.all([
+      personalMgr.setupMasterKey('personal-master-key-1'),
+      teamMgr.setupMasterKey('freedom-master-key-1'),
+      rejoinMgr.setupMasterKey(K1),
+      p3Mgr.setupMasterKey('p3-master-key-1'),
+    ]);
+
+    // Saving twice writes BOTH sync_base_payload_v1_<p> AND sync_snapshots_v1_<p> into IndexedDB.
+    await personalMgr.saveSyncBase(makePayload('pers-1', 'Personal'), 's3');
+    await personalMgr.saveSyncBase(makePayload('pers-2', 'Personal'), 's3');
+    await teamMgr.saveSyncBase(makePayload('team-1', FREEDOM_GROUP), 's3');
+    await teamMgr.saveSyncBase(makePayload('team-2', FREEDOM_GROUP), 's3');
+    await rejoinMgr.saveSyncBase(makePayload('infra-k1-1', 'Infra'), 's3');
+    await rejoinMgr.saveSyncBase(makePayload('infra-k1-2', 'Infra'), 's3');
+    await rejoinMgr.saveSyncBase(makePayload('infra-k1-dav', 'Infra'), 'webdav');
+    await p3Mgr.saveSyncBase(makePayload('p3-1', 'P3'), 's3');
+    await p3Mgr.saveSyncBase(makePayload('p3-2', 'P3'), 's3');
+
+    const pRejoinPrefix = `clowder_project_v1:${P_REJOIN}::`;
+    assert.ok(await idbGetSyncBlob(`${pRejoinPrefix}netcatty_sync_base_payload_v1_s3`), 'P_REJOIN s3 base in IDB');
+    assert.ok(await idbGetSyncBlob(`${pRejoinPrefix}netcatty_sync_snapshots_v1_s3`), 'P_REJOIN s3 snapshots in IDB');
+    assert.ok(await idbGetSyncBlob(`${pRejoinPrefix}netcatty_sync_base_payload_v1_webdav`), 'P_REJOIN webdav base in IDB');
+    assert.ok(await idbGetSyncBlob('netcatty_sync_base_payload_v1_s3'), 'personal s3 base in IDB');
+    assert.ok(await idbGetSyncBlob('netcatty_team_v1::netcatty_sync_snapshots_v1_s3'), 'Freedom s3 snapshots in IDB');
+    assert.ok(await idbGetSyncBlob(`clowder_project_v1:${P3}::netcatty_sync_snapshots_v1_s3`), 'P3 s3 snapshots in IDB');
+
+    // Leave P_REJOIN through the real window environment (mocking only IPC password/probe/network).
+    const winEnv: ProjectLifecycleEnvironment = {
+      ...createWindowProjectLifecycleEnvironment(),
+      withRoundLock: undefined,
+      followLastRun: undefined,
+      setSessionPassword: async () => undefined,
+      clearSessionPassword: async () => undefined,
+      probe: async () => ({ status: 'denied' }),
+      personalClouds: () => [],
+      projectClouds: () => [],
+      checkGroup: () => null,
+      fetchProjectFile: async () => ({ meta: { version: 2 }, payload: 'cipher-k2' } as unknown as SyncedFile),
+      decryptProjectFile: async () => makePayload('infra-k2-remote', 'Infra'),
+    };
+    assert.deepEqual(await lifecycle.leaveProject(winEnv, P_REJOIN), { status: 'ok' });
+
+    // Every channel-prefixed IDB key of P_REJOIN must be deleted; personal, Freedom and P3 untouched.
+    for (const idbKey of lifecycle.projectSyncBlobIdbKeysToErase(P_REJOIN)) {
+      assert.equal(await idbGetSyncBlob(idbKey), null, `${idbKey} must be deleted on leave`);
+    }
+    assert.ok(await idbGetSyncBlob('netcatty_sync_base_payload_v1_s3'), 'personal s3 base untouched');
+    assert.ok(await idbGetSyncBlob('netcatty_sync_snapshots_v1_s3'), 'personal s3 snapshots untouched');
+    assert.ok(await idbGetSyncBlob('netcatty_team_v1::netcatty_sync_snapshots_v1_s3'), 'Freedom snapshots untouched');
+    assert.ok(await idbGetSyncBlob(`clowder_project_v1:${P3}::netcatty_sync_snapshots_v1_s3`), 'P3 snapshots untouched');
+
+    // Rejoin the SAME project id (`P_REJOIN`) with a NEW master key K2.
+    const rejoinResult = await lifecycle.joinProject({
+      ...winEnv,
+      manager: (projectId) => {
+        const real = getCloudSyncManager(projectId);
+        return {
+          setupMasterKey: (password) => real.setupMasterKey(password),
+          connectConfigProvider: async () => undefined,
+        };
+      },
+    }, {
+      uid: P_REJOIN,
+      fileName: `clowder-project-${P_REJOIN}.json`,
+      cloud: { provider: 's3', config: s3() },
+      masterKey: K2,
+      name: 'Infra',
+    });
+    assert.equal(rejoinResult.status, 'ok');
+    assert.equal((rejoinResult as { projectId: string }).projectId, P_REJOIN);
+
+    // 1st and 2nd saveSyncBase under K2 MUST succeed (previously 2nd failed decrypting stale K1 snapshots).
+    const rejoinedMgr = getCloudSyncManager(P_REJOIN);
+    await rejoinedMgr.saveSyncBase(makePayload('infra-k2-1', 'Infra'), 's3');
+    await rejoinedMgr.saveSyncBase(makePayload('infra-k2-2', 'Infra'), 's3');
+    const snapshots = await rejoinedMgr.loadSyncSnapshots('s3');
+    assert.equal(snapshots.length, 1);
+    assert.equal(snapshots[0].payload.hosts[0].id, 'h-infra-k2-1');
+
+    // Key rotation K2 -> K3 (`reencryptProjectSyncStorageImpl`) MUST succeed with no leftover K1 provider blobs.
+    await rejoinedMgr.changeMasterKey(K2, K3);
+    assert.equal((await rejoinedMgr.loadSyncBase('s3'))?.hosts[0].id, 'h-infra-k2-2');
+
+    // Leaving Freedom (`team`) deletes all `netcatty_team_v1::*` IDB blobs without touching personal blobs.
+    assert.deepEqual(await lifecycle.leaveProject(winEnv, 'team'), { status: 'ok' });
+    for (const idbKey of lifecycle.projectSyncBlobIdbKeysToErase('team')) {
+      assert.equal(await idbGetSyncBlob(idbKey), null, `${idbKey} must be deleted when leaving Freedom`);
+    }
+    assert.ok(await idbGetSyncBlob('netcatty_sync_base_payload_v1_s3'), 'personal s3 base still intact after leaving Freedom');
+    assert.ok(await idbGetSyncBlob('netcatty_sync_snapshots_v1_s3'), 'personal s3 snapshots still intact after leaving Freedom');
+
+    // `forgetProject` (failed setup rollback) also deletes channel-prefixed IDB blobs.
+    const failPrefix = `clowder_project_v1:${P_FAIL}::`;
+    const staleFailKey = `${failPrefix}netcatty_sync_snapshots_v1_s3`;
+    await idbPutSyncBlob(staleFailKey, 'stale-k1-ciphertext');
+    assert.equal(await idbGetSyncBlob(staleFailKey), 'stale-k1-ciphertext');
+    const failedJoin = await lifecycle.joinProject({
+      ...winEnv,
+      manager: () => ({
+        setupMasterKey: async () => undefined,
+        connectConfigProvider: async () => {
+          throw new Error('simulated setup failure');
+        },
+      }),
+    }, {
+      uid: P_FAIL,
+      fileName: `clowder-project-${P_FAIL}.json`,
+      cloud: { provider: 's3', config: s3({ bucket: 'fail-bucket' }) },
+      masterKey: K2,
+    });
+    assert.deepEqual(failedJoin, { status: 'refused', refusal: { reason: 'storageFailed', message: 'simulated setup failure' } });
+    assert.equal(await idbGetSyncBlob(staleFailKey), null, 'forgetProject must erase channel-prefixed IDB blobs');
+  } finally {
+    resetCloudSyncManager();
+    resetSyncBlobIdbForTests();
+    fakeIdb.restore();
+    resetStore();
+  }
+});

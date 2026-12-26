@@ -61,6 +61,7 @@ function listCandidateUserDataDirs(options = {}) {
   const names = Array.from(new Set([
     getDefaultAppDataDirName(options),
     "Clowder",
+    "Clowder Dev",
     "Netcatty",
     "netcatty",
     "Netcatty Dev",

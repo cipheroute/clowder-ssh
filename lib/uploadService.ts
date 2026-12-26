@@ -54,6 +54,24 @@ const getRootDropLocalPath = (rootName: string, entries: DropEntry[]): string | 
 const isUploadableFileEntry = (entry: DropEntry): boolean =>
   !entry.isDirectory && (!!entry.file || !!getDropEntryLocalPath(entry));
 
+/**
+ * Check that a File without a local path can be read before staging it, so an
+ * unreadable one never becomes an empty upload. Reads one byte, or an empty
+ * file as a whole: empty files that can be read still upload.
+ */
+const canReadFileContent = async (file: File): Promise<boolean> => {
+  try {
+    await (file.size > 0 ? file.slice(0, 1) : file).arrayBuffer();
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const unreadableFileError = (fileName: string): string => (
+  `Cannot read "${fileName}". If it was dragged directly out of an archive, extract it first and upload the extracted file.`
+);
+
 export interface UploadScanningTask {
   taskId: string;
   complete: () => void;
@@ -768,9 +786,17 @@ async function uploadEntries(
     entryTargetPath: string,
     standaloneTransferId: string,
     fileTotalBytes: number,
-  ): Promise<{ cancelled?: boolean; error?: string }> => {
+  ): Promise<{ cancelled?: boolean; error?: string; warning?: string }> => {
+    if (controller?.isCancelled(standaloneTransferId)) return { cancelled: true };
     let localFilePath = getDropEntryLocalPath(entry);
     let ownedTempPath: string | undefined;
+
+    if (!localFilePath && entry.file) {
+      const readable = await canReadFileContent(entry.file);
+      // Nothing is registered for cancellation during the check, so look again before staging.
+      if (controller?.isCancelled(standaloneTransferId)) return { cancelled: true };
+      if (!readable) return { error: unreadableFileError(entry.file.name) };
+    }
 
     if (
       !localFilePath
@@ -784,13 +810,13 @@ async function uploadEntries(
         ownedTempPath = await bridge.stageUploadFile(entry.file, standaloneTransferId);
       } catch (error) {
         controller?.removeActiveTransfer(standaloneTransferId);
-        if (controller?.isCancelled() || /cancel/i.test(error instanceof Error ? error.message : String(error))) {
+        if (controller?.isCancelled(standaloneTransferId) || /cancel/i.test(error instanceof Error ? error.message : String(error))) {
           return { cancelled: true };
         }
         throw error;
       }
       localFilePath = ownedTempPath;
-      if (controller?.isCancelled()) {
+      if (controller?.isCancelled(standaloneTransferId)) {
         await bridge.deleteTempFile(ownedTempPath).catch(() => {});
         return { cancelled: true };
       }
@@ -801,7 +827,7 @@ async function uploadEntries(
         const fileTransferId = standaloneTransferId;
         controller?.addActiveTransfer(fileTransferId);
 
-        let streamResult: { transferId: string; totalBytes?: number; error?: string; cancelled?: boolean } | undefined;
+        let streamResult: { transferId: string; totalBytes?: number; error?: string; cancelled?: boolean; warning?: string } | undefined;
         try {
           streamResult = await bridge.startStreamTransfer({
               transferId: fileTransferId,
@@ -825,6 +851,7 @@ async function uploadEntries(
         if (streamResult?.error) {
           return { error: streamResult.error };
         }
+        return streamResult?.warning ? { warning: streamResult.warning } : {};
       } else {
         if (!entry.file) {
           return { error: "No local file data available" };
@@ -956,6 +983,11 @@ async function uploadEntries(
           );
 
           if (uploadResult.cancelled) {
+            if (!bundleTaskId && !controller?.isCancelled()) {
+              settleFileTask(standaloneTransferId, lifecycleManaged, (taskId) => callbacks?.onTaskCancelled?.(taskId));
+              results.push({ fileName: entry.relativePath, success: false, cancelled: true });
+              continue;
+            }
             wasCancelled = true;
             settleFileTask(bundledChildTaskId, lifecycleManaged, (taskId) => callbacks?.onTaskCancelled?.(taskId));
             settleTask(bundleTaskId ?? "", (taskId) => callbacks?.onTaskCancelled?.(taskId));
@@ -967,7 +999,10 @@ async function uploadEntries(
             throw new Error(uploadResult.error);
           }
 
-          results.push({ fileName: entry.relativePath, success: true });
+          if (uploadResult.warning) {
+            callbacks?.onTaskWarning?.(bundledChildTaskId || standaloneTransferId, uploadResult.warning);
+          }
+          results.push({ fileName: entry.relativePath, success: true, ...(uploadResult.warning ? { warning: uploadResult.warning } : {}) });
 
           // Update progress tracking
           if (bundleTaskId) {

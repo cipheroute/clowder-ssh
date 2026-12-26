@@ -332,6 +332,7 @@ function createMockBridge(overrides: Partial<NetcattyGitHubRepoBridge> = {}): Ne
   return {
     startDeviceAuth: notImplemented,
     pollDeviceAuth: notImplemented,
+    cancelDeviceAuth: async () => ({ ok: true, cancelled: true }),
     getAuthStatus: async () => ({ ok: true, authenticated: true, account: { id: 1, login: 'alice' } }),
     signOut: async () => ({ ok: true, signedOut: true }),
     createPrivateRepo: notImplemented,

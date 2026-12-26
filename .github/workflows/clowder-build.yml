@@ -115,6 +115,9 @@ jobs:
       - name: Build plugin runtime packages
         run: npm run build:plugin-runtime-deps
 
+      - name: Build sandboxed preload bundle
+        run: npm run build:preload
+
       # Sync engine, Clowder project/GitHub/VPS sync suites, preload/bridges,
       # disabled auto-update, and property-based invariants.
       - name: Clowder sync and unit tests

@@ -14,11 +14,13 @@ const path = require("node:path");
 const tls = require("node:tls");
 const nodeCrypto = require("node:crypto");
 
-const { checkServerInfo, request } = require("./http.cjs");
+const { checkServerInfo, normalizeServerUrl, request } = require("./http.cjs");
 const steps = require("./sshDeploySteps.cjs");
 
 const DEFAULT_RELEASE_REPO = "cipheroute/clowder-ssh";
-const DEFAULT_RELEASE_API_URL = `https://api.github.com/repos/${DEFAULT_RELEASE_REPO}/releases?per_page=30`;
+const DEFAULT_RELEASE_API_PER_PAGE = 100;
+const DEFAULT_RELEASE_API_MAX_PAGES = 3;
+const DEFAULT_RELEASE_API_URL = `https://api.github.com/repos/${DEFAULT_RELEASE_REPO}/releases?per_page=${DEFAULT_RELEASE_API_PER_PAGE}`;
 const DEFAULT_RELEASE_URL = `https://github.com/${DEFAULT_RELEASE_REPO}/releases/latest/download`;
 const SERVER_RELEASE_TAG_RE = /^server-v[0-9A-Za-z._-]+$/;
 const SERVER_RELEASE_SEMVER_RE = /^server-v(\d+)\.(\d+)\.(\d+)$/;
@@ -492,6 +494,29 @@ function compareServerReleases(a, b) {
   return tb - ta;
 }
 
+function buildReleasePageUrl(apiUrl, page) {
+  if (page <= 1) return apiUrl;
+  const parsed = new URL(apiUrl);
+  parsed.searchParams.set("page", String(page));
+  return parsed.toString();
+}
+
+function getExpectedPerPage(apiUrl) {
+  try {
+    const parsed = new URL(apiUrl);
+    const val = Number.parseInt(parsed.searchParams.get("per_page") || "", 10);
+    if (Number.isInteger(val) && val > 0) return val;
+  } catch {
+    // ignore malformed URL; fetch will fail below
+  }
+  return DEFAULT_RELEASE_API_PER_PAGE;
+}
+
+function hasNextPageLink(res) {
+  const link = typeof res?.headers?.get === "function" ? res.headers.get("link") : "";
+  return typeof link === "string" && /rel="next"/i.test(link);
+}
+
 /**
  * Resolve the newest published server-v* release download URL via GitHub API,
  * ignoring desktop v* releases, drafts, prereleases, and unsigned releases.
@@ -502,6 +527,7 @@ async function resolveLatestServerReleaseUrl({
   repo = DEFAULT_RELEASE_REPO,
   signal,
   timeoutMs = DEFAULT_RELEASE_API_TIMEOUT_MS,
+  maxPages = DEFAULT_RELEASE_API_MAX_PAGES,
 } = {}) {
   throwIfAborted(signal);
   if (typeof fetchImpl !== "function") {
@@ -511,6 +537,10 @@ async function resolveLatestServerReleaseUrl({
       { step: "install", details: "release_lookup_failed" },
     );
   }
+  const pageLimit = Math.max(1, Math.min(Number.isInteger(maxPages) ? maxPages : DEFAULT_RELEASE_API_MAX_PAGES, 10));
+  const expectedPerPage = getExpectedPerPage(apiUrl);
+  const candidates = [];
+
   const controller = new AbortController();
   const onParentAbort = () => controller.abort(signal.reason);
   if (signal) {
@@ -519,61 +549,74 @@ async function resolveLatestServerReleaseUrl({
   }
   const timer = setTimeout(() => controller.abort(new Error("GitHub releases lookup timed out")), timeoutMs);
   timer.unref?.();
-  let res;
   try {
-    res = await fetchImpl(apiUrl, {
-      method: "GET",
-      headers: {
-        Accept: "application/vnd.github+json",
-        "User-Agent": "clowder-ssh-vps-deployer",
-      },
-      signal: controller.signal,
-    });
-  } catch (err) {
-    if (signal?.aborted) throw createAbortError();
-    throw new steps.DeployError(
-      "install_failed",
-      `Could not query GitHub releases for latest clowder-server: ${err?.message || "network error"}. Set CLOWDER_SERVER_RELEASE_URL or provide a custom release URL.`,
-      { step: "install", details: "release_lookup_failed" },
-    );
+    for (let page = 1; page <= pageLimit; page += 1) {
+      throwIfAborted(signal);
+      const pageUrl = buildReleasePageUrl(apiUrl, page);
+      let res;
+      try {
+        res = await fetchImpl(pageUrl, {
+          method: "GET",
+          headers: {
+            Accept: "application/vnd.github+json",
+            "User-Agent": "clowder-ssh-vps-deployer",
+          },
+          signal: controller.signal,
+        });
+      } catch (err) {
+        if (signal?.aborted) throw createAbortError();
+        throw new steps.DeployError(
+          "install_failed",
+          `Could not query GitHub releases for latest clowder-server: ${err?.message || "network error"}. Set CLOWDER_SERVER_RELEASE_URL or provide a custom release URL.`,
+          { step: "install", details: "release_lookup_failed" },
+        );
+      }
+      if (!res?.ok) {
+        throw new steps.DeployError(
+          "install_failed",
+          `GitHub releases lookup failed (HTTP ${res?.status ?? 0}). Set CLOWDER_SERVER_RELEASE_URL or provide a custom release URL.`,
+          { step: "install", details: "release_lookup_failed" },
+        );
+      }
+      let releases;
+      try {
+        releases = await res.json();
+      } catch {
+        throw new steps.DeployError(
+          "install_failed",
+          "GitHub releases API returned invalid JSON. Set CLOWDER_SERVER_RELEASE_URL or provide a custom release URL.",
+          { step: "install", details: "release_lookup_failed" },
+        );
+      }
+      if (!Array.isArray(releases)) {
+        throw new steps.DeployError(
+          "install_failed",
+          "GitHub releases API returned an unexpected payload. Set CLOWDER_SERVER_RELEASE_URL or provide a custom release URL.",
+          { step: "install", details: "release_lookup_failed" },
+        );
+      }
+      for (const rel of releases) {
+        if (
+          rel
+          && typeof rel === "object"
+          && !rel.draft
+          && !rel.prerelease
+          && typeof rel.tag_name === "string"
+          && SERVER_RELEASE_TAG_RE.test(rel.tag_name)
+          && Array.isArray(rel.assets)
+          && rel.assets.some((asset) => asset && asset.name === "SHA256SUMS.sig")
+        ) {
+          candidates.push(rel);
+        }
+      }
+      if (candidates.length > 0) break;
+      if (releases.length === 0) break;
+      if (releases.length < expectedPerPage && !hasNextPageLink(res)) break;
+    }
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener?.("abort", onParentAbort);
   }
-  if (!res?.ok) {
-    throw new steps.DeployError(
-      "install_failed",
-      `GitHub releases lookup failed (HTTP ${res?.status ?? 0}). Set CLOWDER_SERVER_RELEASE_URL or provide a custom release URL.`,
-      { step: "install", details: "release_lookup_failed" },
-    );
-  }
-  let releases;
-  try {
-    releases = await res.json();
-  } catch {
-    throw new steps.DeployError(
-      "install_failed",
-      "GitHub releases API returned invalid JSON. Set CLOWDER_SERVER_RELEASE_URL or provide a custom release URL.",
-      { step: "install", details: "release_lookup_failed" },
-    );
-  }
-  if (!Array.isArray(releases)) {
-    throw new steps.DeployError(
-      "install_failed",
-      "GitHub releases API returned an unexpected payload. Set CLOWDER_SERVER_RELEASE_URL or provide a custom release URL.",
-      { step: "install", details: "release_lookup_failed" },
-    );
-  }
-  const candidates = releases.filter((rel) => (
-    rel
-    && typeof rel === "object"
-    && !rel.draft
-    && !rel.prerelease
-    && typeof rel.tag_name === "string"
-    && SERVER_RELEASE_TAG_RE.test(rel.tag_name)
-    && Array.isArray(rel.assets)
-    && rel.assets.some((asset) => asset && asset.name === "SHA256SUMS.sig")
-  ));
   if (candidates.length === 0) {
     throw new steps.DeployError(
       "install_failed",
@@ -665,12 +708,11 @@ function createVpsDeployer({
     return await openClowderSshSession(target, { signal, event });
   }
 
-  function loadInstallScript(overridePath) {
-    if (typeof installScriptContent === "string" && installScriptContent.length > 0 && !overridePath) {
+  function loadInstallScript() {
+    if (typeof installScriptContent === "string" && installScriptContent.length > 0) {
       return installScriptContent;
     }
     return readInstallScriptFile({
-      overridePath,
       installScriptPath,
       resourcesPath: resourcesPath !== undefined ? resourcesPath : process.resourcesPath,
     });
@@ -716,13 +758,23 @@ function createVpsDeployer({
     timeoutMs = DEFAULT_HEALTH_TIMEOUT_MS,
     pollIntervalMs = DEFAULT_HEALTH_POLL_MS,
   }) {
+    let normalizedHealthUrl;
+    try {
+      normalizedHealthUrl = normalizeServerUrl(healthUrl);
+    } catch {
+      throw new steps.DeployError(
+        "bad_input",
+        "Health check URL must be a valid HTTPS or localhost HTTP origin.",
+        { step: "https" },
+      );
+    }
     const deadline = now() + timeoutMs;
     let lastErr = null;
     while (true) {
       throwIfAborted(signal);
       try {
         const raw = await request({
-          url: healthUrl.replace(/\/+$/, ""),
+          url: normalizedHealthUrl,
           method: "GET",
           path: "/v1/info",
           timeoutMs: Math.min(10_000, Math.max(1_000, deadline - now())),
@@ -737,7 +789,7 @@ function createVpsDeployer({
         if (now() >= deadline) {
           throw new steps.DeployError(
             "https_failed",
-            `Clowder server at ${healthUrl} did not pass /v1/info health check: ${lastErr?.message || "unreachable"}`,
+            `Clowder server at ${normalizedHealthUrl} did not pass /v1/info health check: ${lastErr?.message || "unreachable"}`,
             { step: "https" },
           );
         }
@@ -967,6 +1019,18 @@ function createVpsDeployer({
       });
     const installRoot = config.installRoot ? steps.validateSafePath(config.installRoot, "installRoot") : "";
     const extraPath = config.extraPath ? steps.validateSafePath(config.extraPath, "extraPath") : "";
+    let validatedHealthCheckUrl = "";
+    if (config.healthCheckUrl !== undefined && config.healthCheckUrl !== null && config.healthCheckUrl !== "") {
+      try {
+        validatedHealthCheckUrl = normalizeServerUrl(config.healthCheckUrl);
+      } catch {
+        throw new steps.DeployError(
+          "bad_input",
+          "healthCheckUrl must be a valid HTTPS or localhost HTTP origin.",
+          { step: "preflight" },
+        );
+      }
+    }
 
     let session = null;
     const tempFilesToClean = [];
@@ -1037,7 +1101,7 @@ function createVpsDeployer({
         emit(parser.setStep("install", "skipped", "clowder-server is already installed; keeping existing data"));
 
         const publicServerUrl = meta.existingUrl
-          || (pre.existingDomain ? `https://${pre.existingDomain}` : config.healthCheckUrl || null);
+          || (pre.existingDomain ? `https://${pre.existingDomain}` : validatedHealthCheckUrl || null);
         if (!publicServerUrl) {
           throw new steps.DeployError(
             "already_installed",
@@ -1048,7 +1112,7 @@ function createVpsDeployer({
 
         emit(parser.setStep("https", "running", "Verifying existing server health"));
         const info = await verifyHealth({
-          healthUrl: config.healthCheckUrl || publicServerUrl,
+          healthUrl: validatedHealthCheckUrl || publicServerUrl,
           signal,
           timeoutMs: config.healthTimeoutMs || DEFAULT_HEALTH_TIMEOUT_MS,
           pollIntervalMs: config.healthPollMs || DEFAULT_HEALTH_POLL_MS,
@@ -1158,7 +1222,7 @@ function createVpsDeployer({
       }
       throwIfAborted(signal);
       emit(parser.setStep("install", "running", "Uploading and verifying Clowder installer"));
-      const scriptContent = loadInstallScript(config.installScriptPath);
+      const scriptContent = loadInstallScript();
       const tmpBase = installRoot ? `${installRoot}/tmp` : "/tmp";
       const randId = nodeCrypto.randomBytes(12).toString("hex");
       const remoteWorkDir = `${tmpBase}/clowder-deploy-${randId}`;
@@ -1246,7 +1310,7 @@ function createVpsDeployer({
 
       // Step 4: Verify server health (/v1/info)
       throwIfAborted(signal);
-      const healthTargetUrl = config.healthCheckUrl || expectedServerUrl;
+      const healthTargetUrl = validatedHealthCheckUrl || expectedServerUrl;
       emit(parser.setStep("https", "running", `Verifying health at ${expectedServerUrl}/v1/info`));
       const info = await verifyHealth({
         healthUrl: healthTargetUrl,

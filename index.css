@@ -196,8 +196,8 @@ html.platform-win32 {
    Clowder Motion System & Tailwind v4 animate-in/out support
    ============================================ */
 :root {
-  --clowder-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
-  --clowder-ease-spring: cubic-bezier(0.2, 0.9, 0.28, 1.03);
+  --clowder-ease-out: cubic-bezier(0.19, 1, 0.22, 1);
+  --clowder-ease-spring: cubic-bezier(0.22, 1.15, 0.36, 1);
   --clowder-ease-exit: cubic-bezier(0.4, 0, 1, 1);
 }
 
@@ -235,7 +235,7 @@ html.platform-win32 {
 
 @utility animate-in {
   animation-name: clowder-enter;
-  animation-duration: 240ms;
+  animation-duration: 300ms;
   animation-timing-function: var(--clowder-ease-out);
   animation-fill-mode: backwards;
   --tw-enter-opacity: initial;
@@ -246,7 +246,7 @@ html.platform-win32 {
 
 @utility animate-out {
   animation-name: clowder-exit;
-  animation-duration: 160ms;
+  animation-duration: 190ms;
   animation-timing-function: var(--clowder-ease-exit);
   animation-fill-mode: forwards;
   --tw-exit-opacity: initial;
@@ -261,20 +261,20 @@ html.platform-win32 {
 @utility fade-in-80 { --tw-enter-opacity: 0.8; }
 @utility fade-out { --tw-exit-opacity: 0; }
 @utility fade-out-0 { --tw-exit-opacity: 0; }
-@utility zoom-in-95 { --tw-enter-scale: 0.93; }
-@utility zoom-out-95 { --tw-exit-scale: 0.94; }
-@utility slide-in-from-top-2 { --tw-enter-translate-y: -0.75rem; }
-@utility slide-out-to-top-2 { --tw-exit-translate-y: -0.5rem; }
-@utility slide-in-from-bottom-1 { --tw-enter-translate-y: 0.5rem; }
-@utility slide-in-from-bottom-2 { --tw-enter-translate-y: 0.75rem; }
-@utility slide-in-from-left-2 { --tw-enter-translate-x: -0.75rem; }
-@utility slide-in-from-right-2 { --tw-enter-translate-x: 0.75rem; }
-@utility slide-in-from-right-5 { --tw-enter-translate-x: 1.75rem; }
+@utility zoom-in-95 { --tw-enter-scale: 0.91; }
+@utility zoom-out-95 { --tw-exit-scale: 0.93; }
+@utility slide-in-from-top-2 { --tw-enter-translate-y: -1.25rem; }
+@utility slide-out-to-top-2 { --tw-exit-translate-y: -0.75rem; }
+@utility slide-in-from-bottom-1 { --tw-enter-translate-y: 0.75rem; }
+@utility slide-in-from-bottom-2 { --tw-enter-translate-y: 1.25rem; }
+@utility slide-in-from-left-2 { --tw-enter-translate-x: -1rem; }
+@utility slide-in-from-right-2 { --tw-enter-translate-x: 1rem; }
+@utility slide-in-from-right-5 { --tw-enter-translate-x: 2.25rem; }
 
 @keyframes clowder-surface-enter {
   from {
     opacity: 0;
-    transform: translate3d(0, 14px, 0) scale(0.992);
+    transform: translate3d(0, 24px, 0) scale(0.982);
   }
   to {
     opacity: 1;
@@ -287,10 +287,25 @@ html.platform-win32 {
   to { opacity: 1; }
 }
 
+@keyframes clowder-fade-out-only {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
+@keyframes clowder-backdrop-enter {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes clowder-backdrop-exit {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
 @keyframes clowder-settings-enter {
   from {
     opacity: 0;
-    transform: translate3d(0, 26px, 0) scale(0.972);
+    transform: translate3d(0, 44px, 0) scale(0.955);
   }
   to {
     opacity: 1;
@@ -298,10 +313,21 @@ html.platform-win32 {
   }
 }
 
+@keyframes clowder-settings-exit {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, 28px, 0) scale(0.965);
+  }
+}
+
 @keyframes clowder-section-enter {
   from {
     opacity: 0;
-    transform: translate3d(0, 20px, 0) scale(0.99);
+    transform: translate3d(32px, 0, 0) scale(0.992);
   }
   to {
     opacity: 1;
@@ -312,18 +338,7 @@ html.platform-win32 {
 @keyframes clowder-view-enter {
   from {
     opacity: 0;
-    transform: translate3d(0, 14px, 0);
-  }
-  to {
-    opacity: 1;
-    transform: translate3d(0, 0, 0);
-  }
-}
-
-@keyframes clowder-tab-enter {
-  from {
-    opacity: 0;
-    transform: translate3d(0, 16px, 0) scale(0.992);
+    transform: translate3d(0, 22px, 0) scale(0.99);
   }
   to {
     opacity: 1;
@@ -331,10 +346,32 @@ html.platform-win32 {
   }
 }
 
+@keyframes clowder-card-stagger {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes clowder-tab-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(28px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
 @keyframes clowder-aside-overlay-enter {
   from {
     opacity: 0;
-    transform: translate3d(56px, 0, 0);
+    transform: translate3d(72px, 0, 0);
   }
   to {
     opacity: 1;
@@ -345,18 +382,29 @@ html.platform-win32 {
 @keyframes clowder-popover-enter {
   from {
     opacity: 0;
-    transform: translate3d(0, -8px, 0) scale(0.94);
+    transform: translate3d(0, -12px, 0) scale(0.92);
   }
   to {
     opacity: 1;
     transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes clowder-popover-exit {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, -8px, 0) scale(0.94);
   }
 }
 
 @keyframes clowder-palette-enter {
   from {
     opacity: 0;
-    transform: translate3d(0, -18px, 0) scale(0.95);
+    transform: translate3d(0, -28px, 0) scale(0.94);
   }
   to {
     opacity: 1;
@@ -364,10 +412,21 @@ html.platform-win32 {
   }
 }
 
+@keyframes clowder-palette-exit {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, -18px, 0) scale(0.95);
+  }
+}
+
 @keyframes clowder-bar-enter {
   from {
     opacity: 0;
-    transform: translate3d(0, -10px, 0);
+    transform: translate3d(0, -14px, 0);
   }
   to {
     opacity: 1;
@@ -376,51 +435,92 @@ html.platform-win32 {
 }
 
 .clowder-surface-enter {
-  animation: clowder-surface-enter 260ms var(--clowder-ease-out) backwards;
+  animation: clowder-surface-enter 340ms var(--clowder-ease-out) backwards;
+}
+
+.clowder-backdrop-enter {
+  animation: clowder-backdrop-enter 260ms ease-out backwards;
+}
+
+.clowder-backdrop-exit {
+  animation: clowder-backdrop-exit 200ms var(--clowder-ease-exit) forwards;
 }
 
 .clowder-settings-enter {
-  animation: clowder-settings-enter 310ms var(--clowder-ease-out) backwards;
+  animation: clowder-settings-enter 360ms var(--clowder-ease-out) backwards;
+}
+
+.clowder-settings-exit {
+  animation: clowder-settings-exit 220ms var(--clowder-ease-exit) forwards;
 }
 
 .clowder-section-enter {
-  animation: clowder-section-enter 280ms var(--clowder-ease-out) backwards;
+  animation: clowder-section-enter 340ms var(--clowder-ease-out) backwards;
 }
 
 .clowder-view-enter {
-  animation: clowder-view-enter 250ms var(--clowder-ease-out) backwards;
+  animation: clowder-view-enter 300ms var(--clowder-ease-out) backwards;
 }
+
+.clowder-view-enter [data-vault-grid-item] {
+  animation: clowder-card-stagger 300ms var(--clowder-ease-out) backwards;
+}
+.clowder-view-enter [data-vault-grid-item]:nth-child(2) { animation-delay: 22ms; }
+.clowder-view-enter [data-vault-grid-item]:nth-child(3) { animation-delay: 44ms; }
+.clowder-view-enter [data-vault-grid-item]:nth-child(4) { animation-delay: 66ms; }
+.clowder-view-enter [data-vault-grid-item]:nth-child(5) { animation-delay: 88ms; }
+.clowder-view-enter [data-vault-grid-item]:nth-child(6) { animation-delay: 110ms; }
+.clowder-view-enter [data-vault-grid-item]:nth-child(7) { animation-delay: 132ms; }
+.clowder-view-enter [data-vault-grid-item]:nth-child(n+8) { animation-delay: 154ms; }
 
 .clowder-tab-enter,
 .clowder-tab-content[data-state="active"] {
-  animation: clowder-tab-enter 260ms var(--clowder-ease-out) backwards;
+  animation: clowder-tab-enter 320ms var(--clowder-ease-out) backwards;
 }
 
 .clowder-aside-overlay-enter {
-  animation: clowder-aside-overlay-enter 300ms var(--clowder-ease-out) backwards;
+  animation: clowder-aside-overlay-enter 340ms var(--clowder-ease-out) backwards;
 }
 
 .clowder-popover-enter {
-  animation: clowder-popover-enter 210ms var(--clowder-ease-spring) backwards;
+  animation: clowder-popover-enter 240ms var(--clowder-ease-spring) backwards;
+}
+
+.clowder-popover-exit {
+  animation: clowder-popover-exit 160ms var(--clowder-ease-exit) forwards;
 }
 
 .clowder-select-enter {
-  animation: clowder-bar-enter 190ms var(--clowder-ease-out) backwards;
+  animation: clowder-bar-enter 220ms var(--clowder-ease-out) backwards;
 }
 
 .clowder-palette-enter {
-  animation: clowder-palette-enter 240ms var(--clowder-ease-spring) backwards;
+  animation: clowder-palette-enter 300ms var(--clowder-ease-spring) backwards;
+}
+
+.clowder-palette-exit {
+  animation: clowder-palette-exit 180ms var(--clowder-ease-exit) forwards;
 }
 
 .clowder-bar-enter {
-  animation: clowder-bar-enter 220ms var(--clowder-ease-out) backwards;
+  animation: clowder-bar-enter 240ms var(--clowder-ease-out) backwards;
+}
+
+.clowder-nav-pill {
+  transition:
+    transform 320ms cubic-bezier(0.22, 1.08, 0.36, 1),
+    height 240ms var(--clowder-ease-out),
+    opacity 180ms ease;
+  will-change: transform, height;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .clowder-surface-enter,
+  .clowder-backdrop-enter,
   .clowder-settings-enter,
   .clowder-section-enter,
   .clowder-view-enter,
+  .clowder-view-enter [data-vault-grid-item],
   .clowder-tab-enter,
   .clowder-tab-content[data-state="active"],
   .clowder-aside-overlay-enter,
@@ -429,6 +529,18 @@ html.platform-win32 {
   .clowder-palette-enter,
   .clowder-bar-enter {
     animation: clowder-fade-only 90ms ease-out backwards;
+    animation-delay: 0ms !important;
+  }
+
+  .clowder-backdrop-exit,
+  .clowder-settings-exit,
+  .clowder-popover-exit,
+  .clowder-palette-exit {
+    animation: clowder-fade-out-only 90ms ease-out forwards;
+  }
+
+  .clowder-nav-pill {
+    transition: none;
   }
 
   .animate-in,
@@ -701,7 +813,7 @@ html.platform-win32 {
 }
 
 .split-panel-enter {
-  animation: split-panel-enter 290ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  animation: split-panel-enter 340ms cubic-bezier(0.19, 1, 0.22, 1) backwards;
   will-change: transform, opacity;
 }
 
@@ -986,11 +1098,11 @@ html[data-theme-transition] *::after {
 }
 
 .elevate {
-  transition: transform 140ms ease, border-color 140ms ease;
+  transition: transform 220ms var(--clowder-ease-out), border-color 180ms ease, box-shadow 220ms ease;
 }
 
 .elevate:hover {
-  transform: translateY(-2px);
+  transform: translateY(-2.5px);
 }
 
 ::selection {
@@ -1052,9 +1164,46 @@ html.platform-win32 [data-top-tabs-root][data-remove-top-tabs-drag-area="true"] 
    unset custom properties fall through to the existing chrome colors. The
    border is a 1px inset outline and stays invisible until
    --top-tab-active-border is set (Settings → Appearance → Custom CSS). */
+[data-section="top-tabs"] .top-tab {
+  position: relative;
+  transition:
+    background-color 220ms ease,
+    color 200ms ease,
+    transform 180ms var(--clowder-ease-out);
+}
+
+[data-section="top-tabs"] .top-tab::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 999px;
+  background: hsl(var(--primary));
+  opacity: 0;
+  transform: scaleX(0.25);
+  transition:
+    transform 280ms var(--clowder-ease-out),
+    opacity 200ms ease;
+  pointer-events: none;
+}
+
 [data-section="top-tabs"] .top-tab[data-active="true"] {
   outline: 1px solid var(--top-tab-active-border, transparent);
   outline-offset: -1px;
+}
+
+[data-section="top-tabs"] .top-tab[data-active="true"]::after {
+  opacity: 0.9;
+  transform: scaleX(1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-section="top-tabs"] .top-tab,
+  [data-section="top-tabs"] .top-tab::after {
+    transition: none;
+  }
 }
 
 /* Window controls: icons sit in the h-7 tab row; hover fills the full h-9 title bar */

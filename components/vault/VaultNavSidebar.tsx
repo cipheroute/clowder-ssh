@@ -5,7 +5,7 @@ import {
   RotateCcw,
   SlidersHorizontal,
 } from 'lucide-react';
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useLayoutEffect, useRef, useState } from 'react';
 
 import {
   formatPluginViewBadgeAriaText,
@@ -82,13 +82,48 @@ export const VaultNavSidebarList: React.FC<VaultNavSidebarListProps> = ({
   onReset,
   t,
 }) => {
+  const navRef = useRef<HTMLElement | null>(null);
   const draggedIdRef = useRef<VaultNavItemId | null>(null);
   const openingCustomizeRef = useRef(false);
   const [draggedId, setDraggedId] = useState<VaultNavItemId | null>(null);
+  const [activePill, setActivePill] = useState<{ top: number; height: number } | null>(null);
   const [dropTarget, setDropTarget] = useState<{
     id: VaultNavItemId;
     position: VaultNavDropPosition;
   } | null>(null);
+
+  const updateActivePill = useCallback(() => {
+    const navEl = navRef.current;
+    if (!navEl) return;
+    const itemsEls = navEl.querySelectorAll<HTMLElement>('[data-vault-nav-item]');
+    let match: HTMLElement | null = null;
+    for (const el of itemsEls) {
+      if (el.getAttribute('data-vault-nav-item') === activeSection) {
+        match = el;
+        break;
+      }
+    }
+    if (!match || match.offsetHeight <= 0) {
+      setActivePill(null);
+      return;
+    }
+    const nextTop = match.offsetTop;
+    const nextHeight = match.offsetHeight;
+    setActivePill((prev) =>
+      prev && prev.top === nextTop && prev.height === nextHeight
+        ? prev
+        : { top: nextTop, height: nextHeight },
+    );
+  }, [activeSection]);
+
+  useLayoutEffect(() => {
+    updateActivePill();
+    const navEl = navRef.current;
+    if (!navEl || typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(updateActivePill);
+    observer.observe(navEl);
+    return () => observer.disconnect();
+  }, [items, collapsed, updateActivePill]);
 
   const clearDragState = useCallback(() => {
     draggedIdRef.current = null;
@@ -108,10 +143,11 @@ export const VaultNavSidebarList: React.FC<VaultNavSidebarListProps> = ({
 
   return (
     <nav
+      ref={navRef}
       aria-label="Vault"
       data-section="vault-nav-list"
       className={cn(
-        'min-h-0 flex-1 overflow-y-auto space-y-1',
+        'relative min-h-0 flex-1 overflow-y-auto space-y-1',
         collapsed ? 'px-1.5' : 'px-2.5',
       )}
     >
@@ -184,7 +220,7 @@ export const VaultNavSidebarList: React.FC<VaultNavSidebarListProps> = ({
                 }}
                 onDragEnd={clearDragState}
                 className={cn(
-                  'relative transition-opacity duration-150',
+                  'relative z-[1] transition-opacity duration-150',
                   isBeingDragged && 'opacity-45',
                 )}
               >
@@ -206,7 +242,7 @@ export const VaultNavSidebarList: React.FC<VaultNavSidebarListProps> = ({
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <RippleButton
-                      variant={isActive ? 'secondary' : 'ghost'}
+                      variant={isActive && !activePill ? 'secondary' : 'ghost'}
                       data-plugin-vault-fallback={item.isPluginFallback ? '' : undefined}
                       aria-label={accessibleLabel}
                       aria-current={isActive ? 'page' : undefined}
@@ -214,8 +250,9 @@ export const VaultNavSidebarList: React.FC<VaultNavSidebarListProps> = ({
                       className={cn(
                         'w-full h-10',
                         collapsed ? 'justify-center p-0' : 'justify-start gap-3',
-                        isActive
-                          && 'bg-foreground/10 text-foreground hover:bg-foreground/15 border-border/40',
+                        isActive && (activePill
+                          ? 'text-foreground hover:bg-foreground/5'
+                          : 'bg-foreground/10 text-foreground hover:bg-foreground/15 border-border/40'),
                       )}
                       onMouseEnter={
                         item.pluginViewId
@@ -309,6 +346,22 @@ export const VaultNavSidebarList: React.FC<VaultNavSidebarListProps> = ({
           </ContextMenu>
         );
       })}
+      {activePill && (
+        <div
+          aria-hidden="true"
+          data-vault-nav-indicator="true"
+          className={cn(
+            'clowder-nav-pill pointer-events-none absolute top-0 z-0 rounded-md bg-foreground/10 border border-border/40',
+            collapsed ? 'left-1.5 right-1.5' : 'left-2.5 right-2.5',
+          )}
+          style={{
+            transform: `translate3d(0, ${activePill.top}px, 0)`,
+            height: activePill.height,
+          }}
+        >
+          <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-full bg-primary" />
+        </div>
+      )}
     </nav>
   );
 };

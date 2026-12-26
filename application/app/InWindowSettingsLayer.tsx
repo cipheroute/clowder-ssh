@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, memo, useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
+import React, { Suspense, lazy, memo, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 
 import { activeTabStore } from '../state/activeTabStore';
 import {
@@ -18,7 +18,9 @@ import { LazyLoadBoundary } from '../../components/ui/lazy-load-boundary';
 
 const LazySettingsPage = lazy(() => import('../../components/SettingsPage'));
 
-const InWindowSettingsContent: React.FC = () => {
+const SETTINGS_EXIT_DURATION_MS = 220;
+
+const InWindowSettingsContent: React.FC<{ isClosing: boolean }> = ({ isClosing }) => {
   const settings = useAppSettingsRuntime();
   const appLock = useSyncExternalStore(
     subscribeAppAppLockRuntime,
@@ -28,6 +30,7 @@ const InWindowSettingsContent: React.FC = () => {
   const containerRef = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
+    if (isClosing) return;
     const container = containerRef.current;
     if (!container || isAppLockOverlayActive()) return;
     const active = document.activeElement;
@@ -37,7 +40,7 @@ const InWindowSettingsContent: React.FC = () => {
     } catch {
       // ignore focus failures in non-interactive hosts
     }
-  }, [appLock]);
+  }, [appLock, isClosing]);
 
   if (!appLock) return null;
 
@@ -45,28 +48,63 @@ const InWindowSettingsContent: React.FC = () => {
     <div
       ref={containerRef}
       tabIndex={-1}
-      className="absolute inset-0 z-[45] flex flex-col min-h-0 bg-background focus:outline-none"
+      className={
+        isClosing
+          ? "absolute inset-0 z-[45] flex flex-col min-h-0 focus:outline-none pointer-events-none"
+          : "absolute inset-0 z-[45] flex flex-col min-h-0 focus:outline-none"
+      }
       data-in-window-settings-layer="true"
     >
-      <LazyLoadBoundary name="Settings" resetKey="in-window-settings">
-        <Suspense fallback={<div className="h-full w-full bg-background" aria-hidden="true" />}>
-          <LazySettingsPage
-            settings={settings}
-            appLock={appLock}
-            embedded
-            onClose={closeInWindowSettings}
-          />
-        </Suspense>
-      </LazyLoadBoundary>
+      <div
+        aria-hidden="true"
+        className={
+          isClosing
+            ? "clowder-backdrop-exit absolute inset-0 bg-background/55 backdrop-blur-md"
+            : "clowder-backdrop-enter absolute inset-0 bg-background/55 backdrop-blur-md"
+        }
+      />
+      <div
+        className={
+          isClosing
+            ? "clowder-settings-exit relative z-10 flex flex-1 flex-col min-h-0 overflow-hidden"
+            : "clowder-settings-enter relative z-10 flex flex-1 flex-col min-h-0 overflow-hidden"
+        }
+        aria-hidden={isClosing || undefined}
+      >
+        <LazyLoadBoundary name="Settings" resetKey="in-window-settings">
+          <Suspense fallback={<div className="h-full w-full bg-background" aria-hidden="true" />}>
+            <LazySettingsPage
+              settings={settings}
+              appLock={appLock}
+              embedded
+              isClosing={isClosing}
+              onClose={closeInWindowSettings}
+            />
+          </Suspense>
+        </LazyLoadBoundary>
+      </div>
     </div>
   );
 };
 
 export const InWindowSettingsLayer: React.FC = memo(() => {
   const isOpen = useInWindowSettingsOpen();
+  const [rendered, setRendered] = useState(isOpen);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
   const openedActiveTabIdRef = useRef<string | null>(null);
   const wasOpenRef = useRef(false);
+
+  useEffect(() => {
+    if (isOpen) {
+      setRendered(true);
+      return;
+    }
+    if (!rendered) return;
+    const timer = window.setTimeout(() => {
+      setRendered(false);
+    }, SETTINGS_EXIT_DURATION_MS);
+    return () => window.clearTimeout(timer);
+  }, [isOpen, rendered]);
 
   useLayoutEffect(() => {
     return registerInWindowSettingsHost();
@@ -137,7 +175,7 @@ export const InWindowSettingsLayer: React.FC = memo(() => {
     });
   }, []);
 
-  if (!isOpen) return null;
-  return <InWindowSettingsContent />;
+  if (!rendered) return null;
+  return <InWindowSettingsContent isClosing={!isOpen} />;
 });
 InWindowSettingsLayer.displayName = 'InWindowSettingsLayer';

@@ -1,5 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import React, { memo } from 'react';
+import React, { memo, useEffect, useRef } from 'react';
+
+import { activeTabStore } from '../../application/state/activeTabStore';
 
 import { TerminalLayerFocusSidebarSection } from './TerminalLayerFocusSidebarSection';
 import { TerminalLayerSidePanelSection } from './TerminalLayerSidePanelSection';
@@ -42,6 +44,30 @@ export function getTerminalLayerViewStyle({
 function TerminalLayerViewInner({ ctx }: { ctx: TerminalLayerViewContext }) {
   const hostTreeLayoutWidth = useTerminalHostTreeLayoutWidth();
   const hostTreeLayoutAnimated = useTerminalHostTreeLayoutTransitionAnimated();
+  const workspaceRowRef = useRef<HTMLDivElement | null>(null);
+  const isVisibleRef = useRef(Boolean(ctx.isTerminalLayerVisible));
+  isVisibleRef.current = Boolean(ctx.isTerminalLayerVisible);
+
+  useEffect(() => {
+    let lastTabId = activeTabStore.getActiveTabId();
+    return activeTabStore.subscribe(() => {
+      const nextTabId = activeTabStore.getActiveTabId();
+      if (nextTabId === lastTabId) return;
+      const prevWasTerminal = lastTabId !== 'vault' && lastTabId !== 'sftp';
+      lastTabId = nextTabId;
+      if (!isVisibleRef.current || !prevWasTerminal || nextTabId === 'vault' || nextTabId === 'sftp') return;
+      if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+      const el = workspaceRowRef.current;
+      if (!el || typeof el.animate !== 'function') return;
+      el.animate(
+        [
+          { opacity: 0.45, transform: 'translate3d(20px, 0, 0) scale(0.994)' },
+          { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+        ],
+        { duration: 240, easing: 'cubic-bezier(0.19, 1, 0.22, 1)' },
+      );
+    });
+  }, []);
 
   const isBottomDock = ctx.sidePanelPosition === 'bottom';
   const workspaceTouchesBottom = !ctx.isComposeBarOpen && !(ctx.isSidePanelOpenForCurrentTab && isBottomDock);
@@ -78,8 +104,9 @@ function TerminalLayerViewInner({ ctx }: { ctx: TerminalLayerViewContext }) {
           the outer flex row exactly like direct children. */}
       <TerminalLayerSidePanelSection ctx={ctx} />
       <div
+        ref={workspaceRowRef}
         data-section="terminal-workspace-row"
-        className={isBottomDock ? 'flex min-h-0 w-full flex-1' : 'contents'}
+        className={isBottomDock ? 'flex min-h-0 w-full flex-1' : 'flex min-h-0 min-w-0 flex-1'}
       >
         <TerminalLayerFocusSidebarSection ctx={ctx} />
         <TerminalLayerWorkspaceSection ctx={ctx} />

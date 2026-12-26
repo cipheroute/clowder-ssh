@@ -854,7 +854,7 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
             "relative shrink-0 bg-secondary flex flex-col",
             isSidebarResizing
               ? "transition-none"
-              : "transition-[width] duration-200",
+              : "transition-[width] duration-300 ease-[cubic-bezier(0.19,1,0.22,1)]",
           )}
           style={{ width: effectiveSidebarWidth }}
           data-section="vault-sidebar"

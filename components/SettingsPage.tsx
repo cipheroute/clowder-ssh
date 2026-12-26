@@ -5,7 +5,7 @@ import { selectPluginThemeTokens } from "../application/state/pluginContribution
  * This component is rendered in a separate Electron window
  */
 import { AppWindow, Cloud, FileType, HardDrive, Keyboard, Palette, Puzzle, Sparkles, TerminalSquare, X } from "lucide-react";
-import React, { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import React, { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useAISettingsState } from "../application/state/useAISettingsState";
 import { useAppVaultRuntime } from "../application/state/appRuntimeBridge";
 import { useAvailableFonts } from "../application/state/fontStore";
@@ -76,7 +76,7 @@ type SettingsState = AppLockGateRenderContext["settings"];
 type AppLockState = AppLockGateRenderContext["appLock"];
 
 const settingsTabTriggerClassName =
-    "w-full justify-center sm:justify-start gap-2 px-2 sm:px-3 py-2 text-sm data-[state=active]:bg-background hover:bg-background/60 rounded-md transition-colors overflow-hidden";
+    "relative z-[1] w-full justify-center sm:justify-start gap-2 px-2 sm:px-3 py-2 text-sm data-[state=active]:bg-transparent data-[state=active]:shadow-none data-[state=active]:text-foreground hover:bg-background/50 rounded-md transition-colors duration-200 overflow-hidden";
 const settingsTabIconClassName = "shrink-0";
 const settingsTabLabelClassName = "hidden sm:inline min-w-0 truncate";
 
@@ -446,8 +446,9 @@ const SettingsPageContent: React.FC<{
     settings: SettingsState;
     appLock?: AppLockState;
     embedded?: boolean;
+    isClosing?: boolean;
     onClose?: () => void;
-}> = ({ settings, appLock, embedded = false, onClose }) => {
+}> = ({ settings, appLock, embedded = false, isClosing = false, onClose }) => {
     const { t } = useI18n();
     const { request, clearFocus, openSearch } = useSettingsFocus();
     const { closeSettingsWindow, hideWindowControls } = useWindowControls();
@@ -542,6 +543,33 @@ const SettingsPageContent: React.FC<{
         setActiveTab(tab);
     }, [clearFocus]);
 
+    const tabsListRef = useRef<HTMLDivElement | null>(null);
+    const [tabIndicator, setTabIndicator] = useState<{ top: number; height: number } | null>(null);
+
+    const updateTabIndicator = useCallback(() => {
+        const listEl = tabsListRef.current;
+        if (!listEl) return;
+        const activeEl = listEl.querySelector<HTMLElement>('[role="tab"][data-state="active"]');
+        if (!activeEl) {
+            setTabIndicator(null);
+            return;
+        }
+        setTabIndicator((prev) =>
+            prev && prev.top === activeEl.offsetTop && prev.height === activeEl.offsetHeight
+                ? prev
+                : { top: activeEl.offsetTop, height: activeEl.offsetHeight },
+        );
+    }, []);
+
+    useLayoutEffect(() => {
+        updateTabIndicator();
+        const listEl = tabsListRef.current;
+        if (!listEl || typeof ResizeObserver === "undefined") return undefined;
+        const observer = new ResizeObserver(updateTabIndicator);
+        observer.observe(listEl);
+        return () => observer.disconnect();
+    }, [activeTab, pluginRuntimeAvailable, updateTabIndicator]);
+
     const showCloseButton = embedded || (!isMac && !hideWindowControls);
 
     return (
@@ -549,10 +577,10 @@ const SettingsPageContent: React.FC<{
         <div
             className={
                 embedded
-                    ? "settings-window clowder-settings-enter h-full flex flex-col bg-background text-foreground font-sans border-t border-border"
+                    ? "settings-window h-full flex flex-col bg-background text-foreground font-sans border-t border-border"
                     : getSettingsWindowClassName(isMac)
             }
-            data-in-window-settings={embedded ? "true" : undefined}
+            data-in-window-settings={embedded && !isClosing ? "true" : undefined}
         >
             <div className={embedded ? "shrink-0 border-b border-border" : "shrink-0 border-b border-border app-drag"}>
                 {!embedded && (
@@ -588,7 +616,20 @@ const SettingsPageContent: React.FC<{
                     <div>
                         <SettingsSearchControl includePlugins={pluginRuntimeAvailable} />
                     </div>
-                    <TabsList className="flex flex-col h-auto bg-transparent gap-1 p-0 justify-start">
+                    <TabsList ref={tabsListRef} className="relative flex flex-col h-auto bg-transparent gap-1 p-0 justify-start">
+                        {tabIndicator && (
+                            <div
+                                aria-hidden="true"
+                                data-settings-nav-indicator="true"
+                                className="clowder-nav-pill pointer-events-none absolute left-0 right-0 top-0 z-0 rounded-md bg-background shadow-sm border border-border/60"
+                                style={{
+                                    transform: `translate3d(0, ${tabIndicator.top}px, 0)`,
+                                    height: tabIndicator.height,
+                                }}
+                            >
+                                <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-full bg-primary" />
+                            </div>
+                        )}
                         <TabsTrigger
                             value="application"
                             title={t("settings.tab.application")}
@@ -883,11 +924,13 @@ export default function SettingsPage({
     settings,
     appLock,
     embedded = false,
+    isClosing = false,
     onClose,
 }: {
     settings: SettingsState;
     appLock: AppLockState;
     embedded?: boolean;
+    isClosing?: boolean;
     onClose?: () => void;
 }) {
     const content = (
@@ -896,6 +939,7 @@ export default function SettingsPage({
                 settings={settings}
                 appLock={appLock}
                 embedded={embedded}
+                isClosing={isClosing}
                 onClose={onClose}
             />
         </SettingsFocusProvider>

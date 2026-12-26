@@ -141,11 +141,25 @@ const DropdownContent: React.FC<DropdownContentProps> = ({
   const { open, setOpen, triggerRef } = useDropdown();
   const contentRef = useRef<HTMLDivElement>(null);
   const didFocusOnOpen = useRef(false);
+  const [rendered, setRendered] = useState(open);
   const [position, setPosition] = useState<{
     top: number;
     left: number;
     maxHeight?: number;
   } | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setRendered(true);
+      return;
+    }
+    if (!rendered) return;
+    const timer = window.setTimeout(() => {
+      setRendered(false);
+      setPosition(null);
+    }, 160);
+    return () => window.clearTimeout(timer);
+  }, [open, rendered]);
 
   // Calculate position function
   const calculatePosition = useCallback(() => {
@@ -234,22 +248,20 @@ const DropdownContent: React.FC<DropdownContentProps> = ({
 
   // Calculate position synchronously after DOM updates
   useLayoutEffect(() => {
-    if (open) {
-      // Reset position first to hide content while calculating
-      setPosition(null);
-
-      // Use double requestAnimationFrame to ensure content is fully rendered
-      // First frame: content is added to DOM
-      // Second frame: layout is calculated, offsetWidth is available
-      requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
-          const pos = calculatePosition();
-          if (pos) setPosition(pos);
-        });
+    if (!open) return;
+    setPosition(null);
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        const pos = calculatePosition();
+        if (pos) setPosition(pos);
       });
-    } else {
-      setPosition(null);
-    }
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+    };
   }, [open, calculatePosition]);
 
   useLayoutEffect(() => {
@@ -297,14 +309,16 @@ const DropdownContent: React.FC<DropdownContentProps> = ({
     };
   }, [open, setOpen, triggerRef]);
 
-  if (!open) return null;
+  if (!rendered) return null;
+
+  const isClosing = !open;
 
   return createPortal(
     <div
       ref={contentRef}
       className={cn(
         "fixed z-[999999] rounded-md border border-border/60 bg-popover p-1 text-popover-foreground shadow-md",
-        position && "clowder-popover-enter",
+        position && (isClosing ? "clowder-popover-exit pointer-events-none" : "clowder-popover-enter"),
         className,
       )}
       onMouseEnter={onMouseEnter}

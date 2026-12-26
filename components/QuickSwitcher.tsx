@@ -463,7 +463,23 @@ const QuickSwitcherInner: React.FC<QuickSwitcherProps> = ({
     [],
   );
 
-  if (!isOpen) return null;
+  const [rendered, setRendered] = useState(isOpen);
+
+  useEffect(() => {
+    if (isOpen) {
+      setRendered(true);
+      return;
+    }
+    if (!rendered) return;
+    const timer = window.setTimeout(() => {
+      setRendered(false);
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [isOpen, rendered]);
+
+  if (!rendered) return null;
+
+  const isClosing = !isOpen;
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "ArrowDown") {
@@ -536,16 +552,30 @@ const QuickSwitcherInner: React.FC<QuickSwitcherProps> = ({
   };
 
   return (
-    <div
-      className="fixed inset-x-0 top-12 z-50 flex justify-center pt-2"
-      style={{ pointerEvents: "none" }}
-    >
+    <>
       <div
-        ref={containerRef}
-        className="clowder-palette-enter w-full max-w-2xl mx-4 bg-background border border-border rounded-xl shadow-2xl overflow-hidden max-h-[520px] flex flex-col"
-        style={{ pointerEvents: "auto" }}
-        onMouseMove={(event) => handlePointerHover(event.movementX, event.movementY)}
+        aria-hidden="true"
+        onClick={isClosing ? undefined : onClose}
+        className={
+          isClosing
+            ? "clowder-backdrop-exit fixed inset-0 z-40 bg-black/30 backdrop-blur-[2px] pointer-events-none"
+            : "clowder-backdrop-enter fixed inset-0 z-40 bg-black/30 backdrop-blur-[2px]"
+        }
+      />
+      <div
+        className="fixed inset-x-0 top-12 z-50 flex justify-center pt-2"
+        style={{ pointerEvents: "none" }}
       >
+        <div
+          ref={containerRef}
+          className={
+            isClosing
+              ? "clowder-palette-exit w-full max-w-2xl mx-4 bg-background border border-border rounded-xl shadow-2xl overflow-hidden max-h-[520px] flex flex-col pointer-events-none"
+              : "clowder-palette-enter w-full max-w-2xl mx-4 bg-background border border-border rounded-xl shadow-2xl overflow-hidden max-h-[520px] flex flex-col"
+          }
+          style={{ pointerEvents: isClosing ? "none" : "auto" }}
+          onMouseMove={(event) => handlePointerHover(event.movementX, event.movementY)}
+        >
         {/* Search Header */}
         <div className="flex items-center gap-3 px-4 py-3 border-b border-border">
           <Search size={16} className="text-muted-foreground" />
@@ -913,6 +943,7 @@ const QuickSwitcherInner: React.FC<QuickSwitcherProps> = ({
         </div>
       </div>
     </div>
+    </>
   );
 };
 

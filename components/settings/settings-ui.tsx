@@ -27,7 +27,7 @@ export const Toggle: React.FC<ToggleProps> = ({ checked, onChange, disabled, ari
   >
     <span
       className={cn(
-        "pointer-events-none block h-4 w-4 rounded-full bg-background shadow-lg ring-0 transition-transform duration-150 ease-[cubic-bezier(0.16,1,0.3,1)]",
+        "pointer-events-none block h-4 w-4 rounded-full bg-background shadow-lg ring-0 transition-transform duration-250 ease-[cubic-bezier(0.22,1.15,0.36,1)]",
         checked ? "translate-x-4" : "translate-x-0",
       )}
     />
@@ -268,7 +268,7 @@ export const SettingsTabContent: React.FC<{
       data-settings-scroll-pane
       className="h-full overflow-y-auto overflow-x-hidden"
     >
-      <div className="clowder-tab-enter p-4 sm:p-6 space-y-5 sm:space-y-6">{children}</div>
+      <div className="p-4 sm:p-6 space-y-5 sm:space-y-6">{children}</div>
     </div>
   </TabsContent>
 );

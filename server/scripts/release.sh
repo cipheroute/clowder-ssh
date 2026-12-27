@@ -29,10 +29,11 @@ SOURCE_REPO="cipheroute/clowder-ssh"
 RELEASES_REPO="cipheroute/clowder-ssh"
 WORKFLOW="clowder-server-build.yml"
 DEFAULT_KEY="${HOME}/.clowder-release/signing-key.pem"
-# Where the owner published the release key's fingerprint, outside both
-# repositories (a site, a profile): the release notes send readers there
-# (R2-12). The page of a release cannot vouch for its own key.
-FINGERPRINT_AT=""
+# Where the owner published the release key's fingerprint, outside the release
+# page (override with --fingerprint-at if published on an external site/profile):
+# the release notes send readers there (R2-12). The page of a release cannot
+# vouch for its own key.
+FINGERPRINT_AT="https://github.com/cipheroute/clowder-ssh/blob/main/docs/sync-and-security.md#clowder-server-release-signing-key"
 # The files of a release; SHA256SUMS lists exactly these.
 RELEASE_FILES=(clowder-server-linux-amd64 clowder-server-linux-arm64 install.sh RELEASE)
 

@@ -21,8 +21,9 @@ Self-hosted `clowder-server` binaries are built reproducibly on GitHub Actions (
 - Each server release includes `SHA256SUMS` (covering `clowder-server-linux-amd64`, `clowder-server-linux-arm64`, `install.sh`, and `RELEASE`) accompanied by an Ed25519 detached signature (`SHA256SUMS.sig`).
 - The pinned Ed25519 public verification key (base64 DER SubjectPublicKeyInfo) is embedded in both [server/install.sh](server/install.sh) (`RELEASE_PUBKEY`) and [server/internal/release/key.go](server/internal/release/key.go) (`publicKey`):
   ```text
-  MCowBQYDK2VwAyEAJrk0TBsy8FGFNr47sZewn/ORkNrroqieUAwL6xyBTVQ=
+  MCowBQYDK2VwAyEAU4wjGO9fVk+Dcp17adCxZW+cDzf7HOjr8QCEDLRw3z4=
   ```
+  SHA-256 fingerprint (hex of DER SPKI): `1e8928dfe5982a6bbf0909ad9f1fd6fc152c77d2ba19099cc3db6c0a0a1d51ba`.
 - During installation and updates, `server/install.sh` verifies `SHA256SUMS.sig` against the pinned public key using OpenSSL 3 (`pkeyutl -verify -rawin`) and verifies SHA-256 checksums of every downloaded artifact before execution. Automated tests enforce that `server/install.sh` and `server/internal/release/key.go` carry the exact same key.
 
 ## Source and Release Provenance

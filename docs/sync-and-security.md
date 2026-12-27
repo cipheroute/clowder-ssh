@@ -65,6 +65,14 @@ All cryptographic operations and secret key custody live strictly inside the Ele
 | **Account & Recovery Custody** | Random 256-bit `accountKey` sealed separately under `wrapKey` and a 128-bit base32 recovery code; `X25519` and `Ed25519` private keys are sealed under `accountKey`. |
 | **Project Keys & Key Bindings** | Per-project keys use member `X25519` wraps plus authenticated self-wraps (`0x02`), key bindings (`{ accountId, boxPub, signPub }`), and monotonic local key pins. Server-side schema v7 prevents concurrent removal of the last key owner (`409 last_owner`). |
 
+#### `clowder-server` Release Signing Key
+
+Official `clowder-server` binary releases (`server-v*`) ship with a `SHA256SUMS` manifest and a detached offline `Ed25519` signature (`SHA256SUMS.sig`) verified by both `server/install.sh` (`RELEASE_PUBKEY`) and the server binary (`server/internal/release/key.go`) before execution:
+
+- **Ed25519 Public Key (base64 DER SPKI):** `MCowBQYDK2VwAyEAU4wjGO9fVk+Dcp17adCxZW+cDzf7HOjr8QCEDLRw3z4=`
+- **SHA-256 Fingerprint (hex of DER):** `1e8928dfe5982a6bbf0909ad9f1fd6fc152c77d2ba19099cc3db6c0a0a1d51ba`
+- **Local Verification:** `printf '%s' "MCowBQYDK2VwAyEAU4wjGO9fVk+Dcp17adCxZW+cDzf7HOjr8QCEDLRw3z4=" | base64 -d | sha256sum`
+
 ---
 
 ## 3. Selectable Sync Categories & Workspace Isolation

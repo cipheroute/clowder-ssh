@@ -79,7 +79,7 @@ APT_CONF="${ROOT}/etc/apt/apt.conf.d"
 # Release key: base64 of the Ed25519 public key (DER SubjectPublicKeyInfo).
 # Empty: no key yet, --release-url then needs --sha256. server/scripts/release.sh
 # keygen writes it here and into internal/release/key.go (a test keeps them equal).
-RELEASE_PUBKEY="MCowBQYDK2VwAyEAJrk0TBsy8FGFNr47sZewn/ORkNrroqieUAwL6xyBTVQ="
+RELEASE_PUBKEY="MCowBQYDK2VwAyEAU4wjGO9fVk+Dcp17adCxZW+cDzf7HOjr8QCEDLRw3z4="
 OS_RELEASE="${ROOT}/etc/os-release"
 
 info() { printf '%s\n' "$*"; }

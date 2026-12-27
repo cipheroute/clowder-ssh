@@ -35,7 +35,7 @@ Caddyfile, в котором уже есть чужие сайты, не пер�
 
 ## Релизы
 
-**Ключ релизов** (отпечаток — hex SHA-256 открытого ключа): `f6e5f93413b5ef86cbfbc3949e8d329aa0e56ffb1733c555398ecb1bffa8e8d6`. Тот же отпечаток публикуется независимо вне репозитория (адрес — в заметках к каждому релизу); с ним сверяйте `install.sh` перед первой установкой.
+**Ключ релизов** (отпечаток — hex SHA-256 открытого ключа): `1e8928dfe5982a6bbf0909ad9f1fd6fc152c77d2ba19099cc3db6c0a0a1d51ba`. Тот же отпечаток публикуется независимо вне репозитория (адрес — в заметках к каждому релизу); с ним сверяйте `install.sh` перед первой установкой.
 
 Закрытый ключ подписи (Ed25519) хранится только локально у сопровождающего: его нет ни в GitHub Secrets, ни в workflow. Workflow `clowder-server-build` (`.github/workflows/clowder-server-build.yml`) запускается вручную (`workflow_dispatch`) и только тестирует и собирает артефакты (`clowder-server-linux-amd64`, `clowder-server-linux-arm64`, `install.sh`, `RELEASE` и `SHA256SUMS`). Подписывает и публикует релиз `server/scripts/release.sh` (нужны OpenSSL 3 и `gh` с `gh auth login`).
 

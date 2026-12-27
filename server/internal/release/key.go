@@ -7,4 +7,4 @@ package release
 // server/scripts/release.sh keygen writes it here and into install.sh
 // (RELEASE_PUBKEY); TestInstallShCarriesTheSameKey keeps the two equal.
 // Tests build programs with their own key: -ldflags "-X …/release.publicKey=…".
-var publicKey = "MCowBQYDK2VwAyEAJrk0TBsy8FGFNr47sZewn/ORkNrroqieUAwL6xyBTVQ="
+var publicKey = "MCowBQYDK2VwAyEAU4wjGO9fVk+Dcp17adCxZW+cDzf7HOjr8QCEDLRw3z4="
